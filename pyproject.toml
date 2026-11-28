@@ -37,6 +37,9 @@ gameworld = [
 aigamestore = [
   "playwright==1.45.0",
 ]
+cloudphone = [
+  "playwright==1.45.0",
+]
 babyvision = [
   # The official answer extraction uses the `regex` engine's recursive groups.
   "regex>=2024.11",
@@ -49,6 +52,7 @@ dev = [
 vista = "vista.cli:main"
 vista-gameworld = "vista.benchmarks.gameworld.cli:main"
 vista-aigamestore = "vista.benchmarks.aigamestore.cli:main"
+vista-cloudphone = "vista.benchmarks.cloudphone.cli:main"
 vista-babyvision = "vista.benchmarks.babyvision.cli:main"
 
 [project.urls]

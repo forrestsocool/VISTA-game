@@ -172,6 +172,51 @@ export AIGAMESTORE_GAMES_ROOT="$PWD/local/aigamestore/games"
   --model gpt-5.6-sol --effort max -j 2
 ```
 
+### Browser Cloud Phone
+
+The `cloudphone` profile drives a browser-hosted cloud-phone client with
+Playwright. It is intended for vendors that expose an Android/cloud device
+through a normal web page (canvas, video, or a custom remote-control UI).
+
+Prepare Playwright and Chromium:
+
+```bash
+bash scripts/env_setup/cloudphone.sh
+```
+
+Plan a run without launching the model:
+
+```bash
+.venv/bin/vista --profile cloudphone --backend codex plan \
+  --url https://your-cloud-phone.example/device/123 \
+  --goal "Open the game and complete the first level" \
+  --model gpt-5.6-sol --effort max
+```
+
+Run it:
+
+```bash
+.venv/bin/vista --profile cloudphone --backend codex run \
+  --url https://your-cloud-phone.example/device/123 \
+  --goal "Open the game and complete the first level" \
+  --model gpt-5.6-sol --effort max \
+  --capture-selector "canvas" \
+  --headed \
+  --output runs/cloudphone-single
+```
+
+The agent can call `tap`, `swipe`, `key`, `text`, `wait`, and `reload`, plus
+VISTA's `inspect`, `read_pixels`, history, and memory tools. Coordinates are in
+the coordinate space of the latest screenshot; the host maps them to the page
+or capture element. Use `--user-data-dir` to preserve a cloud-phone login,
+`--storage-state` to load Playwright authentication state, or `--cdp-url` to
+attach to an already-running Chromium instance. Use `--login-wait-ms 60000`
+to keep the headed browser open for a minute before the first capture so you can
+log in or start the cloud device. `--done-selector` and
+`--score-selector` optionally mark completion and record a host-side score.
+URL credentials and query strings are redacted from run manifests; the browser
+still navigates to the original URL.
+
 ### BabyVision
 
 [BabyVision](https://github.com/UniPat-AI/BabyVision) answers questions about static images using `inspect` and `read_pixels`.

@@ -14,7 +14,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--profile",
-        choices=("arc3", "gameworld", "aigamestore", "babyvision"),
+        choices=("arc3", "gameworld", "aigamestore", "cloudphone", "babyvision"),
         required=True,
     )
     parser.add_argument("--backend", choices=("codex", "claude"), required=True)
@@ -38,6 +38,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .benchmarks.aigamestore.cli import main as aigamestore_main
 
         return aigamestore_main(["--backend", selection.backend, *remaining])
+    if selection.profile == "cloudphone":
+        from .benchmarks.cloudphone.cli import main as cloudphone_main
+
+        return cloudphone_main(["--backend", selection.backend, *remaining])
     from .benchmarks.gameworld.cli import main as gameworld_main
 
     return gameworld_main(["--backend", selection.backend, *remaining])
