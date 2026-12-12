@@ -1,0 +1,334 @@
+from __future__ import annotations
+
+import io
+import json
+import os
+import tempfile
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image
+
+from vista.backends.binding import recovery_prompts, tool_interface
+from vista.backends.session import BackendResult
+from vista.benchmarks.cloudphone import auditor
+from vista.benchmarks.cloudphone.environment import BrowserStep, Frame
+from vista.benchmarks.cloudphone.profiles import make_experiment, make_profile
+from vista.benchmarks.cloudphone.run import play_loop
+from vista.benchmarks.cloudphone.session import CloudPhoneSession
+from vista.core.audit_todos import AuditTodoLedger
+from vista.core.runtime import TaskRuntime
+
+
+class Browser:
+    def __init__(self) -> None:
+        image = io.BytesIO()
+        Image.new("RGB", (16, 16), "white").save(image, format="PNG")
+        self.frame = Frame.from_png(image.getvalue())
+
+    def start(self) -> BrowserStep:
+        return BrowserStep((self.frame,), {})
+
+    def act(self, name, arguments) -> BrowserStep:
+        return self.start()
+
+    def close(self) -> None:
+        pass
+
+
+class AuditTodoTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.artifact_dir = self.root / "run/artifacts"
+        self.ledger = AuditTodoLedger(self.artifact_dir)
+        self.control_dir = self.root / "control"
+
+    def make_runtime(self, *, max_decisions=12, backend="codex") -> TaskRuntime:
+        session = CloudPhoneSession(
+            Browser(), game_id="test", goal="Complete the objective", max_decisions=max_decisions
+        )
+        profile = make_profile(goal=session.goal, backend=backend, max_decisions=max_decisions)
+        experiment = make_experiment(
+            profile,
+            backend=backend,
+            model="test",
+            effort="low",
+            url=None,
+            game_id="test",
+            goal=session.goal,
+            viewport_width=16,
+            viewport_height=16,
+            input_mode="touch",
+            capture_mode="auto",
+            capture_selector=None,
+            max_decisions=max_decisions,
+        )
+        runtime = TaskRuntime(session, experiment, artifact_dir=self.artifact_dir)
+        self.addCleanup(runtime.close)
+        return runtime
+
+    def write_control(self, **control) -> None:
+        self.control_dir.mkdir(exist_ok=True)
+        with (self.control_dir / "inbox.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(control) + "\n")
+
+    @staticmethod
+    def result(*directives) -> dict:
+        return {
+            "diagnosis": "Review the current objective.",
+            "directives": list(directives) or ["1. Inspect the current state.", "2. Confirm the result."],
+            "updated_guide": None,
+            "stale_or_wrong_guide_claims": [],
+        }
+
+    def test_publish_persists_ids_supersedes_unfinished_and_bounds_history(self) -> None:
+        first = auditor.apply_audit_result(
+            self.root, self.result("Inspect the current state.", "Record progress.", "Confirm the result.", "Observe the change.")
+        )
+        reopened = AuditTodoLedger(self.artifact_dir)
+        todos = reopened.read()
+        self.assertEqual(todos, json.loads(self.ledger.path.read_text(encoding="utf-8")))
+        self.assertEqual([item["priority"] for item in todos], [1, 2, 3, 4])
+        for item in todos:
+            self.assertEqual(item["audit_id"], first["control"]["id"])
+            self.assertEqual(item["status"], "open")
+            self.assertEqual(item["defer_count"], 0)
+            self.assertEqual(item["max_defers"], 3)
+            self.assertIsInstance(item["created_at"], float)
+            self.assertEqual(item["created_at"], item["updated_at"])
+            self.assertIn(f'[{item["id"]}] {item["text"]}', first["instruction"])
+        self.assertIn("observable evidence", first["control"]["text"])
+        for item, status in zip(todos[1:], ("in_progress", "verified", "deferred"), strict=True):
+            self.assertTrue(reopened.update({"todo_id": item["id"], "status": status, "evidence": "Observed confirmation."})["ok"])
+        before_second = reopened.read()
+        second = auditor.apply_audit_result(self.root, self.result())
+        history = reopened.read()
+        self.assertEqual([item["status"] for item in history], ["superseded", "superseded", "verified", "superseded", "open", "open"])
+        self.assertEqual(history[2], before_second[2])
+        self.assertEqual(history[3]["defer_count"], 1)
+        self.assertEqual(history[3]["evidence"], "Observed confirmation.")
+        self.assertGreaterEqual(history[3]["updated_at"], before_second[3]["updated_at"])
+        self.assertEqual(history[-1]["audit_id"], second["control"]["id"])
+        self.assertEqual(history[-1]["id"], "A2-2")
+        for seq in range(3, 20):
+            reopened.publish(f"audit-test-{seq}", ["Observe the current state.", "Confirm the result."])
+        self.assertEqual(len(reopened.read()), 30)
+        self.assertEqual(reopened.read()[-1]["id"], "A19-2")
+
+    def test_dry_run_preserves_existing_ledger(self) -> None:
+        self.ledger.publish("audit-existing", ["Observe the current state."])
+        before = self.ledger.path.read_bytes()
+        preview = auditor.apply_audit_result(self.root, self.result(), dry_run=True)
+        self.assertIsNone(preview["control"])
+        self.assertEqual(self.ledger.path.read_bytes(), before)
+        self.assertFalse(self.control_dir.exists())
+
+    def test_tool_guards_evidence_status_and_deferral_budget(self) -> None:
+        runtime = self.make_runtime()
+        executor = tool_interface(runtime, "codex").executor
+        first, second = self.ledger.publish("audit-test", ["Observe the state.", "Confirm the result."])
+
+        def update(call_id, todo_id, status, evidence=""):
+            result = executor.execute(
+                "update_audit_todo", {"todo_id": todo_id, "status": status, "evidence": evidence}, call_id
+            )
+            runtime.acknowledge(call_id)
+            return result, json.loads(result.text)
+
+        for idx, (status, evidence) in enumerate((("verified", "    "), ("blocked", "  vague  "))):
+            result, receipt = update(f"invalid-{idx}", first["id"], status, evidence)
+            self.assertFalse(result.success)
+            self.assertIn("observable evidence", receipt["error"])
+            self.assertEqual(receipt["remaining_active"], 2)
+        denied = executor.execute(
+            "update_audit_todo", {"todo_id": first["id"], "status": "superseded", "evidence": ""}, "denied"
+        )
+        self.assertFalse(denied.success)
+        self.assertEqual(self.ledger.read(), [first, second])
+        unknown, receipt = update("unknown", "A99-1", "in_progress")
+        self.assertFalse(unknown.success)
+        self.assertIn("Unknown", receipt["error"])
+        for count in range(1, 4):
+            result, receipt = update(f"defer-{count}", first["id"], "deferred")
+            self.assertTrue(result.success)
+            self.assertEqual(receipt["defer_count"], count)
+            self.assertEqual("warning" in receipt, count == 3)
+        result, receipt = update("exhausted", first["id"], "deferred")
+        self.assertFalse(result.success)
+        self.assertEqual(receipt["defer_count"], 3)
+        self.assertIn("budget exhausted", receipt["warning"])
+        self.assertTrue(update("progress", first["id"], "in_progress")[0].success)
+        self.assertFalse(update("bypass", first["id"], "deferred")[0].success)
+        result, receipt = update("verified", first["id"], "verified", "  Observed confirmation.  ")
+        self.assertTrue(result.success)
+        self.assertEqual(receipt["remaining_active"], 1)
+        self.assertEqual(self.ledger.read()[0]["evidence"], "Observed confirmation.")
+        self.assertFalse(update("closed", first["id"], "in_progress")[0].success)
+        self.assertTrue(update("blocked", second["id"], "blocked", "Observed a permission error.")[0].success)
+        self.assertEqual([item["status"] for item in self.ledger.read()], ["verified", "blocked"])
+
+    def test_concurrent_updates_preserve_all_deferrals(self) -> None:
+        [todo] = self.ledger.publish("audit-test", ["Observe the current state."])
+        arguments = {"todo_id": todo["id"], "status": "deferred", "evidence": ""}
+        with ThreadPoolExecutor(max_workers=5) as workers:
+            receipts = list(workers.map(lambda _: self.ledger.update(arguments), range(5)))
+        self.assertEqual(sorted(r["defer_count"] for r in receipts if r["ok"]), [1, 2, 3])
+        self.assertEqual(self.ledger.read()[0]["defer_count"], 3)
+
+    def test_expired_lock_recovers_and_fences_out_previous_writer(self) -> None:
+        [todo] = self.ledger.publish("audit-test", ["Observe the current state."])
+        with self.ledger._locked() as (staging, owner):
+            old = time.time() - 60
+            os.utime(owner.parent, (old, old))
+            result = self.ledger.update({"todo_id": todo["id"], "status": "in_progress", "evidence": ""})
+            self.assertTrue(result["ok"])
+            with self.assertRaises(FileNotFoundError):
+                self.ledger._write([todo], staging, owner)
+        self.assertEqual(self.ledger.read()[0]["status"], "in_progress")
+
+    def test_compact_and_fresh_recovery_read_the_current_ledger(self) -> None:
+        runtime = self.make_runtime(backend="claude")
+        active, closed = self.ledger.publish("audit-test", ["Observe the current state.", "Confirm the result."])
+        executor = tool_interface(runtime, "claude").executor
+        self.assertTrue(executor.execute(
+            "update_audit_todo", {"todo_id": closed["id"], "status": "verified", "evidence": "Observed confirmation."}, "receipt"
+        ).success)
+        runtime.acknowledge("receipt")
+        self.ledger.update({"todo_id": active["id"], "status": "deferred", "evidence": ""})
+        context = runtime.context
+        context.request_compact_checkpoint(reason="test handoff")
+        self.assertTrue(executor.execute("write_working", {"content": "Temporary notes."}, "checkpoint").success)
+        recovery = context.begin_compact_recovery()
+        prompts = recovery_prompts(runtime)
+        prompt = prompts.compact(recovery)
+        self.assertIn("Temporary notes.", prompt)
+        self.assertIn(f'ACTIVE_AUDIT_TODOS\n[{active["id"]}] deferred (defer_count=1/3) {active["text"]}', prompt)
+        self.assertNotIn(closed["id"], prompt)
+        self.assertEqual(recovery.working_memory.strip(), "Temporary notes.")
+        context.complete_compact_recovery(recovery)
+        fresh = context.begin_runtime_recovery()
+        self.assertIn("ACTIVE_AUDIT_TODOS", prompts.fresh_runtime(fresh))
+        self.ledger.update({"todo_id": active["id"], "status": "blocked", "evidence": "Observed a permission error."})
+        self.assertNotIn("ACTIVE_AUDIT_TODOS", prompts.fresh_runtime(fresh))
+
+    def run_turns(self, runtime, actions, *, before_action=None) -> list[str]:
+        received = []
+
+        class Backend:
+            def set_reasoning_effort(self, effort):
+                pass
+
+            def run(self, task_input):
+                turn = len(received)
+                received.append(task_input.text)
+                runtime.begin_turn(task_input)
+                if before_action is not None:
+                    before_action(turn)
+                action = actions[turn]
+                if action is None:
+                    return BackendResult(0, "Continue the task.", "test-session")
+                arguments = {} if action == "wait" else {"text": "test"}
+                call_id = f"action-{turn}"
+                runtime.execute(action, arguments, call_id)
+                runtime.acknowledge(call_id)
+                return BackendResult(0, "", "test-session", "decision_complete")
+
+        play_loop(runtime.session, runtime, Backend(), control_dir=self.control_dir)
+        self.assertEqual(runtime.session.decisions, sum(action is not None for action in actions))
+        return received
+
+    def test_periodic_reminder_waits_for_user_redirect_and_skips_closed_items(self) -> None:
+        runtime = self.make_runtime(max_decisions=5)
+        first, second = self.ledger.publish("audit-test", ["Observe the state.", "Confirm the result."])
+
+        def before_action(turn):
+            if turn == 1:
+                self.write_control(id="user", text="/instruct Follow the current objective.")
+                self.ledger.update({"todo_id": second["id"], "status": "verified", "evidence": "Observed confirmation."})
+
+        with patch.dict(os.environ, {"VISTA_TODO_REMIND_INTERVAL": "2"}):
+            received = self.run_turns(runtime, ["text"] * 5, before_action=before_action)
+        self.assertIn("ACTIVE_AUDIT_TODOS", received[0])
+        self.assertNotIn("ACTIVE_AUDIT_TODOS", received[1])
+        self.assertIn("Follow the current objective.", received[2])
+        self.assertNotIn("ACTIVE_AUDIT_TODOS", received[2])
+        self.assertIn(first["id"], received[3])
+        self.assertNotIn(second["id"], received[3])
+        self.assertNotIn("ACTIVE_AUDIT_TODOS", received[4])
+
+    def test_wait_reminder_fires_on_third_consecutive_wait(self) -> None:
+        runtime = self.make_runtime(max_decisions=8)
+        [todo] = self.ledger.publish("audit-test", ["Observe the state."])
+        for _ in range(3):
+            self.ledger.update({"todo_id": todo["id"], "status": "deferred", "evidence": ""})
+        with patch.dict(os.environ, {"VISTA_TODO_REMIND_INTERVAL": "12"}):
+            received = self.run_turns(runtime, ["wait", "text", "wait", "wait", "wait", "wait", "wait", "wait"])
+        self.assertEqual([i for i, text in enumerate(received) if "ACTIVE_AUDIT_TODOS" in text], [0, 5])
+        self.assertIn("budget exhausted", received[5])
+
+    def test_reminder_interval_counts_turns_without_an_environment_action(self) -> None:
+        runtime = self.make_runtime(max_decisions=3)
+        self.ledger.publish("audit-test", ["Observe the state."])
+        with patch.dict(os.environ, {"VISTA_TODO_REMIND_INTERVAL": "2"}):
+            received = self.run_turns(runtime, [None, None, "text", "text", "text"])
+        self.assertEqual(
+            [i for i, text in enumerate(received) if "ACTIVE_AUDIT_TODOS" in text],
+            [0, 2, 4],
+        )
+
+    def test_user_redirect_delays_audit_and_stale_audits_are_skipped(self) -> None:
+        runtime = self.make_runtime(max_decisions=3)
+        old = auditor.apply_audit_result(self.root, self.result("Outdated action.", "Outdated check."))
+        new = auditor.apply_audit_result(self.root, self.result("Current action.", "Current check."))
+        # Concurrent publishers can append in a different order from ledger commits.
+        inbox = self.control_dir / "inbox.jsonl"
+        inbox.write_text("", encoding="utf-8")
+        self.write_control(**new["control"])
+        self.write_control(**old["control"])
+        self.write_control(id="user", text="/goal Updated objective")
+        received = self.run_turns(runtime, ["text"] * 3)
+        self.assertIn("Updated objective", received[0])
+        self.assertNotIn("Current action.", received[0])
+        self.assertIn("[System-2 Strategic Review]", received[1])
+        self.assertIn("[A2-1] Current action.", received[1])
+        self.assertTrue(all("Outdated action." not in turn for turn in received))
+
+    def test_unqueued_audit_is_recovered_from_the_published_ledger(self) -> None:
+        runtime = self.make_runtime(max_decisions=1)
+        self.control_dir.write_text("Temporarily unavailable", encoding="utf-8")
+        with self.assertRaises(FileExistsError):
+            auditor.apply_audit_result(self.root, self.result())
+        received = self.run_turns(runtime, ["text"])
+        self.assertIn("ACTIVE_AUDIT_TODOS", received[0])
+        self.assertIn("[A1-1]", received[0])
+
+    def test_next_system2_review_and_archive_include_status_receipts(self) -> None:
+        statuses = ("open", "in_progress", "verified", "blocked", "deferred")
+        todos = self.ledger.publish("audit-test", [f"Directive {idx}." for idx in range(5)])
+        for item, status in zip(todos[1:], statuses[1:], strict=True):
+            self.ledger.update({"todo_id": item["id"], "status": status, "evidence": f"Observed {status} result."})
+        with (
+            patch.object(auditor, "load_provider_env", return_value=("provider", "token")),
+            patch.object(auditor, "capture_audit_images", return_value=[("full_screen", b"test")]),
+            patch.object(auditor, "call_dsh_headless", return_value=(json.dumps(self.result()), {})) as call,
+        ):
+            result = auditor.run_audit_once(self.root)
+        prompt = call.call_args.args[4]
+        self.assertIn("Challenge weak claims", prompt)
+        evidence = json.loads("{" + prompt.split("\n{", 1)[1])
+        receipts = evidence["audit_todo_receipts"]
+        self.assertEqual([item["status"] for item in receipts], list(statuses))
+        self.assertEqual(receipts[2]["evidence"], "Observed verified result.")
+        self.assertEqual(receipts[3]["evidence"], "Observed blocked result.")
+        self.assertEqual(receipts[4]["defer_count"], 1)
+        archive = json.loads(Path(result["audit_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(receipts, archive["audit_todo_receipts"])
+
+
+if __name__ == "__main__":
+    unittest.main()

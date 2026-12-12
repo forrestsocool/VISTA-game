@@ -5,14 +5,18 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
+import os
 import threading
 from functools import partial
 from html import escape
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from vista.core.audit_todos import AuditTodoLedger, format_active_todos
 from vista.core.dispatcher import GameToolDispatcher
+from vista.core.playbook import PLAYBOOK_NAME, Playbook, persistent_playbook_path
 from vista.core.session import (
+    MAX_GUIDE_CHARS,
     MAX_INSPECTION_QUESTION_CHARS,
     MAX_PIXEL_READOUT_SAMPLES,
     MAX_PIXEL_READOUT_VIEWS,
@@ -20,7 +24,7 @@ from vista.core.session import (
     SessionController,
     atomic_write_text,
 )
-from vista.core.tools import build_tools
+from vista.core.tools import UPDATE_AUDIT_TODO_TOOL, build_tools
 
 from .contracts import (
     Capability,
@@ -74,6 +78,8 @@ class TaskContext(SessionController):
         self.backend = backend
         self.runtime: TaskRuntime | None = None
         self.directory: Path | None = None
+        self.audit_todos: AuditTodoLedger | None = None
+        self.playbook: Playbook | None = None
         self._lock = threading.RLock()
         self._retry_boundary_step = None
         self.retry_boundary_marker = None
@@ -92,6 +98,17 @@ class TaskContext(SessionController):
         self._view_size: tuple[int, int] | None = None
         self._dispatcher = None
         self._calls = 0
+        default_cooldown = 5 if task.task_id.startswith("cloudphone/") else 0
+        raw_cooldown = os.getenv("VISTA_INSPECTION_COOLDOWN", "").strip()
+        if raw_cooldown:
+            try:
+                self._inspection_cooldown = max(0, int(raw_cooldown))
+            except ValueError:
+                self._inspection_cooldown = default_cooldown
+        else:
+            self._inspection_cooldown = default_cooldown
+        self.inspection_count = 0
+        self.last_inspection_event = -self._inspection_cooldown
         self.checkpoints = 0
         self.current = ObservationBundle()
         visuals = [
@@ -110,11 +127,19 @@ class TaskContext(SessionController):
             raise RuntimeError("A task context can only be bound once")
         self.runtime = runtime
         self.directory = directory.resolve()
+        if runtime.spec("update_audit_todo") is not None:
+            self.audit_todos = AuditTodoLedger(self.directory.parent)
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=False)
         self.frames_dir = self.directory / "visuals"
         self.frames_dir.mkdir(mode=0o700)
         self.guide_path = self.directory / "GUIDE.md"
         self.working_path = self.directory / "WORKING.md"
+        if runtime.spec("read_playbook") is not None:
+            self.playbook = Playbook(
+                persistent_playbook_path(), (self.directory / PLAYBOOK_NAME,)
+            )
+            self._check_playbook_paths(self.guide_path, self.working_path)
+            self.playbook.seed()
         self.working_provenance_path = self.directory / "working_memory_provenance.json"
         self.recovery_log_path = self.directory / "compact_recovery.jsonl"
         self.compact_checkpoint_marker = self.directory / "compact_checkpoint.requested"
@@ -122,10 +147,34 @@ class TaskContext(SessionController):
         self.compact_restore_marker = self.directory / "compact_restore.pending"
         self.compact_guide_snapshot = self.directory / "compact_guide.snapshot"
         self.retry_boundary_marker = self.directory / "retry_boundary.pending"
-        atomic_write_text(self.guide_path, "No reliable model yet.\n", mode=0o600)
+        seed_text = "No reliable model yet.\n"
+        seed_env = os.getenv("VISTA_SEED_GUIDE_PATH", "").strip()
+        if seed_env:
+            seed_path = Path(seed_env)
+            try:
+                if seed_path.is_file() and not self.playbook_write_conflict(seed_path):
+                    loaded = seed_path.read_text(encoding="utf-8", errors="replace").strip()
+                    if loaded and loaded != "No reliable model yet.":
+                        seed_text = loaded[:MAX_GUIDE_CHARS] + "\n"
+            except OSError:
+                pass
+        atomic_write_text(self.guide_path, seed_text, mode=0o600)
         self.record_event(self.task.observation, result=self.task.objective)
 
+    def active_audit_todos(self) -> str:
+        if self.audit_todos is None:
+            return ""
+        return format_active_todos(self.audit_todos.read())
+
     def configure(self, visible: Path, checkpoint_dir: Path) -> None:
+        if self.playbook is not None:
+            self.playbook = Playbook(
+                self.playbook.persistent, (visible / PLAYBOOK_NAME, *self.playbook.copies)
+            )
+            self._check_playbook_paths(
+                visible / self.guide_path.name, visible / self.working_path.name
+            )
+            self.playbook.seed()
         for name in ("guide_path", "working_path"):
             source = getattr(self, name)
             target = visible / source.name
@@ -140,6 +189,10 @@ class TaskContext(SessionController):
         self.compact_guide_snapshot = checkpoint_dir / "compact_guide.snapshot"
         self.retry_boundary_marker = checkpoint_dir / "retry_boundary.pending"
         self._dispatcher = None
+
+    def _check_playbook_paths(self, *memory_paths: Path) -> None:
+        if any(self.playbook_write_conflict(path) for path in memory_paths):
+            raise ValueError("PLAYBOOK.md must use a separate path from agent memory.")
 
     @property
     def terminal(self) -> bool:
@@ -221,6 +274,26 @@ class TaskContext(SessionController):
 
     def _metadata(self, *, action_applied: bool = False) -> dict[str, Any]:
         return {"observation": self._current_manifest(), "terminal": self.terminal}
+
+    def _no_change_streak(self) -> int:
+        session = getattr(self.runtime, "session", None)
+        streak = getattr(session, "no_change_streak", 0)
+        return int(streak) if isinstance(streak, (int, float)) else 0
+
+    def inspection_cooldown_remaining(self) -> int:
+        if self._inspection_cooldown <= 0 or self._no_change_streak() >= 1:
+            return 0
+        current = max(0, len(self._records) - 1)
+        return max(
+            0, self._inspection_cooldown - (current - self.last_inspection_event)
+        )
+
+    def inspection_allowed(self) -> bool:
+        return self.inspection_cooldown_remaining() == 0
+
+    def note_inspection(self) -> None:
+        self.inspection_count += 1
+        self.last_inspection_event = max(0, len(self._records) - 1)
 
     def _attempt_history(self) -> dict[str, Any]:
         if not self._records:
@@ -590,6 +663,7 @@ class TaskContext(SessionController):
                 guide_path=self.guide_path,
                 working_path=self.working_path,
                 checkpoint_via_working=self.backend == "claude",
+                audit_todos=self.audit_todos,
             )
         self._calls += 1
         execution = self._dispatcher.execute(name, arguments, f"memory-{self._calls}")
@@ -689,9 +763,10 @@ class TaskContext(SessionController):
 
     def _tools(self) -> tuple[ToolBinding, ...]:
         bindings = []
-        for original in build_tools(
+        definitions = build_tools(
             self.display_size, include_compact_checkpoint=self.backend == "codex"
-        ):
+        )
+        for original in (*definitions, UPDATE_AUDIT_TODO_TOOL):
             definition = copy.deepcopy(original)
             name = definition["name"]
             if name == "play":
@@ -764,7 +839,8 @@ class TaskContext(SessionController):
                 handler = partial(self._memory_reply, name)
             effect = (
                 Effect.MEMORY
-                if name.startswith("write_") or name == "save_compact_checkpoint"
+                if name.startswith("write_")
+                or name in {"save_compact_checkpoint", "update_audit_todo"}
                 else Effect.NONE
             )
             bindings.append(

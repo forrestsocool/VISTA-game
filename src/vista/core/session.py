@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -58,7 +59,16 @@ class RuntimeRecovery:
 
 
 class SessionController:
+    def playbook_write_conflict(self, path: Path) -> bool:
+        playbook = getattr(self, "playbook", None)
+        return playbook is not None and (
+            playbook.protects(path)
+            or playbook.protects(path.with_name(path.name + ".tmp"))
+        )
+
     def _atomic_write_text(self, path: Path, content: str, *, mode: int) -> None:
+        if self.playbook_write_conflict(path):
+            raise PermissionError("PLAYBOOK.md is read-only to the agent.")
         atomic_write_text(path, content, mode=mode)
 
     def visual_size(self) -> tuple[int, int]:
@@ -443,9 +453,20 @@ class SessionController:
 
         try:
             if guide is not None:
+                normalized_guide = guide.strip() + "\n"
                 self._atomic_write_text(
-                    self.guide_path, guide.strip() + "\n", mode=0o600
+                    self.guide_path, normalized_guide, mode=0o600
                 )
+                seed_env = os.getenv("VISTA_SEED_GUIDE_PATH", "").strip()
+                if seed_env:
+                    try:
+                        seed_path = Path(seed_env)
+                        seed_path.parent.mkdir(parents=True, exist_ok=True)
+                        self._atomic_write_text(
+                            seed_path, normalized_guide, mode=0o600
+                        )
+                    except OSError:
+                        pass
             if self.working_provenance_path.exists():
                 self.working_provenance_path.unlink()
             self._atomic_write_text(

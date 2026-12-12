@@ -42,9 +42,17 @@ PLAYER_IMAGE = "arc3-claude-player:0.1"
 CONTAINER_CLAUDE_BIN = "/opt/claude/claude"
 CONTAINER_MCP_BRIDGE = "/opt/arc3/claude_mcp_bridge.py"
 CONTAINER_COMPACT_HOOK = "/opt/arc3/claude_compact_hook.py"
-PINNED_CLAUDE_VERSION = "2.1.220"
+PINNED_CLAUDE_VERSION = "2.1.337"
 DEFAULT_PINNED_CLAUDE_BIN = (
-    Path.home() / ".local" / "share" / "claude" / "versions" / PINNED_CLAUDE_VERSION
+    Path.home()
+    / ".local"
+    / "share"
+    / "arc3-claude"
+    / PINNED_CLAUDE_VERSION
+    / "node_modules"
+    / "@anthropic-ai"
+    / "claude-code-linux-x64"
+    / "claude"
 )
 DEFAULT_CLAUDE_MODEL = "opus"
 DEFAULT_CLAUDE_EFFORT = "xhigh"
@@ -106,6 +114,7 @@ class ClaudeResult:
     decision_lease_failure: str | None = None
     unconfirmed_play_calls: int = 0
     rate_limit_events: tuple[ClaudeRateLimitEvent, ...] = ()
+    proactive_compact_needed: bool = False
 
 
 @dataclass
@@ -406,6 +415,9 @@ class ClaudeCodeRunner:
         if native_compaction:
             self.auto_compact_window = None
             self.auto_compact_percent = None
+        self.proactive_compact_limit = self._resolve_proactive_compact_limit(
+            native_compaction=native_compaction
+        )
         self.rate_limit_observer = rate_limit_observer
         self.credential_yield_requested = credential_yield_requested
         self._segment_index = 0
@@ -474,6 +486,17 @@ class ClaudeCodeRunner:
         )
 
     def resume_nonterminal_task(
+        self,
+        session_id: str,
+        prompt: str,
+    ) -> ClaudeResult:
+        return self._run_segment(
+            prompt=prompt,
+            initial_images=(),
+            resume_session_id=session_id,
+        )
+
+    def resume_checkpoint(
         self,
         session_id: str,
         prompt: str,
@@ -981,6 +1004,20 @@ class ClaudeCodeRunner:
         if observed_session_id is not None:
             self._session_image_blocks[observed_session_id] = session_image_blocks
         self._session_image_blocks[requested_session_id] = session_image_blocks
+        proactive_compact_needed = False
+        if (
+            returncode == 0
+            and not reset_boundary
+            and context_boundary == "decision_complete"
+            and not self.native_compaction
+            and self.proactive_compact_limit is not None
+            and observed_session_id is not None
+        ):
+            marker = getattr(self.controller, "compact_checkpoint_marker", None)
+            if marker is None or not marker.is_file():
+                ctx_tokens = self._latest_session_context_tokens(observed_session_id)
+                if ctx_tokens >= self.proactive_compact_limit:
+                    proactive_compact_needed = True
         return ClaudeResult(
             segment=segment,
             returncode=returncode,
@@ -1005,6 +1042,7 @@ class ClaudeCodeRunner:
             decision_lease_failure=decision_lease_failure,
             unconfirmed_play_calls=unconfirmed_play_calls,
             rate_limit_events=tuple(rate_limit_events),
+            proactive_compact_needed=proactive_compact_needed,
         )
 
     def _write_mcp_config(self, path: Path, token: str) -> None:
@@ -1229,6 +1267,20 @@ class ClaudeCodeRunner:
             command.extend(["--resume", session_id])
         else:
             command.extend(["--session-id", session_id])
+        dns_env = os.getenv("ARC3_CLAUDE_DOCKER_DNS") or os.getenv(
+            "ARC3_CODEX_DOCKER_DNS", ""
+        )
+        dns_servers = [value.strip() for value in dns_env.split(",") if value.strip()]
+        extra_hosts = [
+            value.strip()
+            for value in os.getenv("ARC3_DOCKER_EXTRA_HOSTS", "").split(",")
+            if value.strip()
+        ]
+        network_index = command.index("bridge") + 1
+        for host_entry in reversed(extra_hosts):
+            command[network_index:network_index] = ["--add-host", host_entry]
+        for server in reversed(dns_servers):
+            command[network_index:network_index] = ["--dns", server]
         return command
 
     def _provider_arguments(self, session_id: str) -> list[str]:
@@ -1254,14 +1306,63 @@ class ClaudeCodeRunner:
             arguments += ["--name", container]
         return arguments
 
+    @staticmethod
+    def _resolve_proactive_compact_limit(*, native_compaction: bool) -> int | None:
+        if native_compaction:
+            return None
+        raw = os.getenv("VISTA_AUTO_COMPACT_LIMIT", "").strip()
+        if not raw:
+            return None
+        try:
+            limit = int(raw)
+        except ValueError:
+            return None
+        return limit if limit >= 10_000 else None
+
+    def _latest_session_context_tokens(self, session_id: str) -> int:
+        projects_dir = self.claude_config_dir / "projects"
+        if not projects_dir.is_dir():
+            return 0
+        latest = 0
+        for path in projects_dir.rglob(f"{session_id}.jsonl"):
+            try:
+                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for line in reversed(lines):
+                if '"assistant"' not in line or '"usage"' not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if entry.get("type") != "assistant":
+                    continue
+                usage = (entry.get("message") or {}).get("usage")
+                if not isinstance(usage, dict):
+                    continue
+                total = (
+                    int(usage.get("input_tokens") or 0)
+                    + int(usage.get("cache_read_input_tokens") or 0)
+                    + int(usage.get("cache_creation_input_tokens") or 0)
+                )
+                if total > 0:
+                    latest = total
+                    break
+            if latest > 0:
+                break
+        return latest
+
     def _auto_compact_environment(self) -> list[str]:
         window = self.auto_compact_window
         percent = self.auto_compact_percent
         if window is None:
             return []
+        # Claude Code 2.1.337 rejects CLAUDE_CODE_AUTO_COMPACT_WINDOW < 100k.
+        effective_window = max(100_000, window)
         return [
             "-e",
-            f"CLAUDE_CODE_AUTO_COMPACT_WINDOW={window}",
+            f"CLAUDE_CODE_AUTO_COMPACT_WINDOW={effective_window}",
             "-e",
             f"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE={percent}",
         ]
@@ -1399,9 +1500,14 @@ def validate_instruction_envelope(
         or set(actual_tools) != expected_tools
     ):
         raise RuntimeError("Claude runtime exposed an unexpected tool surface.")
-    for key in ("skills", "plugins"):
-        if envelope.get(key) != []:
-            raise RuntimeError(f"Claude runtime exposed unexpected {key}.")
+    if envelope.get("skills") != []:
+        raise RuntimeError("Claude runtime exposed unexpected skills.")
+    plugins = envelope.get("plugins")
+    if not isinstance(plugins, list) or any(
+        not isinstance(plugin, dict) or plugin.get("path") != "builtin"
+        for plugin in plugins
+    ):
+        raise RuntimeError("Claude runtime exposed unexpected plugins.")
     if not allow_slash_commands and envelope.get("slash_commands") != []:
         raise RuntimeError("Claude runtime exposed unexpected slash_commands.")
     if envelope.get("permissionMode") != CLAUDE_PERMISSION_MODE:

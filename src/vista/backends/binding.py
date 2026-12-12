@@ -7,6 +7,7 @@ from pathlib import Path
 
 from vista.core.contracts import Effect
 from vista.core.dispatcher import GameToolDispatcher
+from vista.core.playbook import playbook_prompt
 from vista.core.player import RecoveryPrompts, ToolInterface
 from vista.core.profiles import CompactionMode
 from vista.core.runtime import TaskRuntime
@@ -58,10 +59,18 @@ def tool_interface(runtime: TaskRuntime, kind: str) -> ToolInterface:
 
 def recovery_prompts(runtime: TaskRuntime) -> RecoveryPrompts:
     prompts = runtime.experiment.profile.prompts
+
+    def with_human_and_audit_context(prompt: str) -> str:
+        todos = runtime.context.active_audit_todos()
+        playbook = runtime.context.playbook
+        content = playbook.read() if playbook is not None else ""
+        human_context = playbook_prompt(content) if content else ""
+        return "\n\n".join(filter(None, (prompt, todos, human_context)))
+
     if runtime.experiment.profile.policy.compaction == CompactionMode.NATIVE:
 
         def native(_):
-            return prompts.step or prompts.initial
+            return with_human_and_audit_context(prompts.step or prompts.initial)
 
         return RecoveryPrompts(native, native, native, native)
 
@@ -70,7 +79,7 @@ def recovery_prompts(runtime: TaskRuntime) -> RecoveryPrompts:
         provenance = getattr(recovery, "working_provenance", None)
         if working is not None and provenance is not None:
             working = {"saved_at": provenance, "content": working}
-        return "\n".join(
+        prompt = "\n".join(
             [
                 "Environment record:",
                 json.dumps(
@@ -93,9 +102,10 @@ def recovery_prompts(runtime: TaskRuntime) -> RecoveryPrompts:
                 prompts.recovery,
             ]
         )
+        return with_human_and_audit_context(prompt)
 
     def resumed(recovery):
-        return "\n".join(
+        prompt = "\n".join(
             [
                 "The player runtime restarted without changing the task state.",
                 "Environment record:",
@@ -111,6 +121,7 @@ def recovery_prompts(runtime: TaskRuntime) -> RecoveryPrompts:
                 prompts.recovery,
             ]
         )
+        return with_human_and_audit_context(prompt)
 
     return RecoveryPrompts(complete, complete, resumed, complete)
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from vista.core.contracts import Capability, Effect, ToolSpec
+from vista.core.playbook import PLAYBOOK_POLICY
 from vista.core.profiles import (
     AgentProfile,
     CompactionMode,
@@ -32,9 +33,11 @@ VISTA_TOOLS = (
     "read_pixels",
     "history",
     "read_guide",
+    "read_playbook",
     "write_guide",
     "read_working",
     "write_working",
+    "update_audit_todo",
     "save_compact_checkpoint",
 )
 
@@ -48,7 +51,7 @@ def _bounded_number(description: str, minimum: int, maximum: int) -> dict[str, A
     }
 
 
-def action_specs() -> tuple[ToolSpec, ...]:
+def action_specs(*, allow_reload: bool = True) -> tuple[ToolSpec, ...]:
     """One browser interaction per tool call.
 
     Coordinates are always in the coordinate space of the most recently
@@ -57,13 +60,14 @@ def action_specs() -> tuple[ToolSpec, ...]:
     """
 
     image_bound = MAX_FRAMES_PER_DECISION
-    return (
+    specs: list[ToolSpec] = [
         ToolSpec(
             "tap",
             (
                 "Tap a point on the cloud-phone screen. Use coordinates from the "
                 "most recent supplied screenshot. A positive duration_ms produces "
-                "a long press. This changes the environment and costs one decision."
+                "a long press (or use `long_press`). This changes the environment "
+                "and costs one decision."
             ),
             {
                 "type": "object",
@@ -75,6 +79,115 @@ def action_specs() -> tuple[ToolSpec, ...]:
                     "duration_ms": _bounded_number(
                         "How long to hold the tap in milliseconds.", 0, 10_000
                     ),
+                },
+            },
+            Capability.ACTION,
+            Effect.ENVIRONMENT,
+            max_images=image_bound,
+            costs={"game_decisions": 1},
+        ),
+        ToolSpec(
+            "long_press",
+            (
+                "Long-press (press and hold) a point on the cloud-phone screen—"
+                "ideal for holding skill/quickslot icons (e.g., auto-use toggles "
+                "or tooltips), item context menus, charging actions, or hold-to-"
+                "confirm buttons. Coordinates come from the most recent screenshot "
+                "(default duration_ms is 900). Costs one decision."
+            ),
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["x", "y"],
+                "properties": {
+                    "x": _bounded_number("Horizontal screenshot pixel.", 0, 100_000),
+                    "y": _bounded_number("Vertical screenshot pixel.", 0, 100_000),
+                    "duration_ms": _bounded_number(
+                        "Target hold duration in milliseconds (default 900).",
+                        300,
+                        10_000,
+                    ),
+                },
+            },
+            Capability.ACTION,
+            Effect.ENVIRONMENT,
+            max_images=image_bound,
+            costs={"game_decisions": 1},
+        ),
+        ToolSpec(
+            "tap_sequence",
+            (
+                "Execute 2 to 5 deterministic taps in sequence without waiting for "
+                "intermediate screenshots—ideal for skipping multi-line dialogue, "
+                "claiming multiple visible rewards/chests, or clicking a known "
+                "confirmation chain. Use `tap` when the next screen is uncertain. "
+                "This changes the environment and costs one decision."
+            ),
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["steps"],
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "minItems": 2,
+                        "maxItems": 5,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["x", "y"],
+                            "properties": {
+                                "x": _bounded_number(
+                                    "Horizontal screenshot pixel.", 0, 100_000
+                                ),
+                                "y": _bounded_number(
+                                    "Vertical screenshot pixel.", 0, 100_000
+                                ),
+                                "delay_ms": _bounded_number(
+                                    "Milliseconds to wait after this tap before the next tap (default 400).",
+                                    100,
+                                    3_000,
+                                ),
+                            },
+                        },
+                    }
+                },
+            },
+            Capability.ACTION,
+            Effect.ENVIRONMENT,
+            max_images=image_bound,
+            costs={"game_decisions": 1},
+        ),
+        ToolSpec(
+            "long_press_drag",
+            (
+                "Press and hold at (x1, y1) for hold_ms, then drag smoothly to "
+                "(x2, y2) and release—ideal for mobile UI gestures that require "
+                "holding before dragging (e.g., pulling down a quickslot skill "
+                "icon to toggle auto-use, grabbing and moving items/skills, or "
+                "hold-to-aim controls). Default hold_ms=500, duration_ms=350. "
+                "Costs one decision."
+            ),
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["x1", "y1", "x2", "y2"],
+                "properties": {
+                    "x1": _bounded_number("Start horizontal pixel.", 0, 100_000),
+                    "y1": _bounded_number("Start vertical pixel.", 0, 100_000),
+                    "x2": _bounded_number("End horizontal pixel.", 0, 100_000),
+                    "y2": _bounded_number("End vertical pixel.", 0, 100_000),
+                    "hold_ms": _bounded_number(
+                        "Milliseconds to hold at (x1, y1) before dragging (default 500).",
+                        150,
+                        5_000,
+                    ),
+                    "duration_ms": _bounded_number(
+                        "Drag duration in milliseconds after hold (default 350).",
+                        50,
+                        10_000,
+                    ),
+                    "steps": _bounded_number("Number of interpolation steps.", 1, 100),
                 },
             },
             Capability.ACTION,
@@ -112,9 +225,11 @@ def action_specs() -> tuple[ToolSpec, ...]:
         ToolSpec(
             "key",
             (
-                "Press one browser keyboard key, for example Enter, Escape, "
-                "ArrowUp, ArrowLeft, Backspace, or a single character. Use this "
-                "when the cloud-phone page maps keyboard input to the device."
+                "Press one browser keyboard key or Android system navigation button, "
+                "for example Home, Back, Recents, Enter, Escape, ArrowUp, Backspace, "
+                "or a single character. On cloud-phone clients whose navigation bar "
+                "sits outside the video frame, use Home, Back (or Escape), and "
+                "Recents here to navigate Android."
             ),
             {
                 "type": "object",
@@ -182,20 +297,24 @@ def action_specs() -> tuple[ToolSpec, ...]:
             max_images=image_bound,
             costs={"game_decisions": 1},
         ),
-        ToolSpec(
-            "reload",
-            (
-                "Reload the browser page and return the resulting screen. Use this "
-                "only when the page or stream is stuck; it may reset the cloud-phone "
-                "session and costs one decision."
-            ),
-            {"type": "object", "additionalProperties": False, "properties": {}},
-            Capability.ACTION,
-            Effect.ENVIRONMENT,
-            max_images=image_bound,
-            costs={"game_decisions": 1},
-        ),
-    )
+    ]
+    if allow_reload:
+        specs.append(
+            ToolSpec(
+                "reload",
+                (
+                    "Reload the browser page and return the resulting screen. Use this "
+                    "only when the page or stream is stuck; it may reset the cloud-phone "
+                    "session and costs one decision."
+                ),
+                {"type": "object", "additionalProperties": False, "properties": {}},
+                Capability.ACTION,
+                Effect.ENVIRONMENT,
+                max_images=image_bound,
+                costs={"game_decisions": 1},
+            )
+        )
+    return tuple(specs)
 
 
 def system_prompt(
@@ -205,30 +324,55 @@ def system_prompt(
     viewport_width: int,
     viewport_height: int,
     input_mode: str,
+    allow_reload: bool = True,
 ) -> str:
+    decision_limit = (
+        "There is no fixed decision limit; continue until the game ends or the user stops."
+        if max_decisions == 0
+        else f"This run has at most {max_decisions} decisions."
+    )
+    action_list = (
+        "tap, long_press, long_press_drag, tap_sequence, swipe, press keys, type text, wait, and reload"
+        if allow_reload
+        else "tap, long_press, long_press_drag, tap_sequence, swipe, press keys, type text, and wait"
+    )
     return "\n\n".join(
         (
             "You are controlling a browser-hosted cloud phone. The supplied "
             "screenshots are the only source of truth about the device. You can "
-            "tap, swipe, press keys, type text, wait, and reload through tools.",
+            f"{action_list} through tools. For stubborn mobile UI controls "
+            "(such as quickslot auto-use toggles, skill tooltips, or context "
+            "menus), try `long_press`, `long_press_drag` (hold then drag, e.g. "
+            "pulling down a quickslot), or a short directional `swipe` on the "
+            "control rather than repeating taps or pressing Android `Home`. "
+            "For Android system navigation (Home / Back / Recents), use the "
+            "`key` tool with `Home`, `Back`, or `Recents` only when actually "
+            "needed, rather than trying to tap outside the cropped screen.",
             (
                 f"Objective: {goal.strip()}\n\n"
-                f"The current capture is {viewport_width}x{viewport_height} pixels. "
-                "All tap and swipe coordinates use that screenshot coordinate space, "
-                "not CSS pixels or device pixels. The host maps them to the browser "
-                "element and handles the cloud-phone client."
+                "The most recent screenshot defines the tap and swipe coordinate "
+                "space. Use its exact pixel width and height. The capture size can "
+                "change during a run when browser zoom, DPI, or window size changes, "
+                f"so do not assume the initial requested viewport "
+                f"({viewport_width}x{viewport_height}) is still current. The host "
+                "maps screenshot pixels to the browser element and handles the "
+                "cloud-phone client."
+            ),
+            PLAYBOOK_POLICY,
+            (
+                f"Input mode: {input_mode}. Each action costs one decision. "
+                f"{decision_limit} Call action tools directly with minimal or no "
+                "commentary—do not narrate routine taps or restate obvious screen "
+                "changes. Keep reasoning brief unless stuck or making a key choice. "
+                "After an action tool executes, the host ends the turn to deliver "
+                "the next screenshot—ignore any 'aborted by user' turn-interruption "
+                "notice; the action already executed."
             ),
             (
-                f"Input mode: {input_mode}. Each action costs one decision, and this "
-                f"run has at most {max_decisions} decisions. The browser is paused "
-                "between actions for inference. After each action, inspect the new "
-                "screen and reconcile it with GUIDE.md before deciding what to do next."
-            ),
-            (
-                "Use `inspect` to revisit an earlier screen or zoom into a region. "
-                "Use `read_pixels` for exact colors and small UI details. Keep durable "
-                "game rules and device layout in GUIDE.md and temporary plans in "
-                "WORKING.md. Do not assume hidden app state: verify it visually."
+                "Use `inspect` sparingly (only when stuck, after no screen change, "
+                "or for genuinely small/ambiguous UI) and `read_pixels` only for "
+                "exact color checks. Store durable game layout/rules in GUIDE.md "
+                "and short-term plans in WORKING.md; verify state visually."
             ),
         )
     )
@@ -242,18 +386,19 @@ def make_profile(
     viewport_width: int = DEFAULT_VIEWPORT[0],
     viewport_height: int = DEFAULT_VIEWPORT[1],
     input_mode: str = "touch",
+    allow_reload: bool = True,
 ) -> AgentProfile:
     if backend not in {"codex", "claude"}:
         raise ValueError("Unknown backend")
-    actions = tuple(spec.name for spec in action_specs())
+    actions = tuple(spec.name for spec in action_specs(allow_reload=allow_reload))
     system = system_prompt(
         goal=goal,
         max_decisions=max_decisions,
         viewport_width=viewport_width,
         viewport_height=viewport_height,
         input_mode=input_mode,
+        allow_reload=allow_reload,
     )
-    system += "\n\n" + vista_method(backend)
     vista_tools = tuple(
         name
         for name in VISTA_TOOLS
@@ -266,7 +411,12 @@ def make_profile(
             system,
             "Cloud-phone screen:\n",
             step="Cloud-phone screen:\n",
-            checkpoint="Save the compact checkpoint before continuing.",
+            checkpoint=(
+                "Save the compact checkpoint before continuing. Pass guide=null "
+                "unless durable mechanics, coordinates, or currency rules "
+                "materially changed (do NOT rewrite unchanged GUIDE.md), and keep "
+                "working_memory concise (<120 words: current step & immediate next action)."
+            ),
             recovery=(
                 "Continue this same cloud-phone task from GUIDE, WORKING, and the "
                 "supplied current screen. The device has not been reset by this "
@@ -336,8 +486,8 @@ def make_experiment(
             "max_decisions": max_decisions,
         },
         {
-            "game_decisions": max_decisions,
-            "final_answers": max_decisions,
+            "game_decisions": max_decisions if max_decisions > 0 else 1_000_000,
+            "final_answers": max_decisions if max_decisions > 0 else 1_000_000,
             **(
                 {"backend_segments": backend_segments}
                 if backend_segments is not None

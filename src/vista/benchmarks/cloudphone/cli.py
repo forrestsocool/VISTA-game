@@ -52,7 +52,7 @@ def parser() -> argparse.ArgumentParser:
         "--max-decisions",
         type=int,
         default=DEFAULT_MAX_DECISIONS,
-        help="Maximum browser actions in this run.",
+        help="Maximum browser actions in this run; 0 means unlimited.",
     )
     root.add_argument(
         "--viewport-width",
@@ -149,7 +149,7 @@ def parser() -> argparse.ArgumentParser:
     )
     root.add_argument("--headed", action="store_true", help="Show the browser window.")
     root.add_argument("--output", type=Path, help="New output directory for a run.")
-    add_backend_arguments(root, backends=("codex",))
+    add_backend_arguments(root, backends=("codex", "claude"))
     root.add_argument("--model")
     root.add_argument("--effort")
     root.add_argument("--backend-segments", type=int)
@@ -176,10 +176,11 @@ def _validate(cli: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         cli.error("--storage-state must name an existing file")
     if not all((args.backend, args.model, args.effort)):
         cli.error("plan/run require --backend, --model, and --effort")
+    if args.max_decisions is not None and args.max_decisions < 0:
+        cli.error("--max-decisions must be >= 0")
     if any(
         value is not None and value < 1
         for value in (
-            args.max_decisions,
             args.viewport_width,
             args.viewport_height,
             args.frame_count,

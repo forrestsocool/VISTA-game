@@ -45,6 +45,16 @@ READ_GUIDE_TOOL = {
 }
 
 
+READ_PLAYBOOK_TOOL = {
+    **READ_GUIDE_TOOL,
+    "name": "read_playbook",
+    "description": (
+        "Read optional read-only reference tips in PLAYBOOK.md (heuristic inspiration "
+        "only; always verify against the live screen and obey the top-level goal)."
+    ),
+}
+
+
 def _visual_region_schema(display_size: int) -> dict[str, Any]:
     return {
         "type": "object",
@@ -234,6 +244,35 @@ WRITE_GUIDE_TOOL = {
 }
 
 
+UPDATE_AUDIT_TODO_TOOL = {
+    "name": "update_audit_todo",
+    "description": (
+        "Record a receipt for an active System-2 audit directive. Use its todo ID. "
+        "For verified or blocked, cite at least 8 characters of observable evidence. "
+        "Deferring spends a limited budget and keeps the directive active."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["todo_id", "status", "evidence"],
+        "properties": {
+            "todo_id": {"type": "string", "minLength": 1},
+            "status": {
+                "type": "string",
+                "enum": ["in_progress", "verified", "blocked", "deferred"],
+            },
+            "evidence": {"type": "string"},
+        },
+    },
+    "annotations": {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
+}
+
+
 SAVE_COMPACT_CHECKPOINT_TOOL = {
     "name": "save_compact_checkpoint",
     "description": (
@@ -349,6 +388,7 @@ def build_tools(
         build_read_pixels_tool(display_size),
         HISTORY_TOOL,
         READ_GUIDE_TOOL,
+        READ_PLAYBOOK_TOOL,
         WRITE_GUIDE_TOOL,
         READ_WORKING_TOOL,
         WRITE_WORKING_TOOL,

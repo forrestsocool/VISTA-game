@@ -1,6 +1,7 @@
 .env
 .env.*
 !.env.example
+!.env.compose.example
 .claude/
 .codex/
 .venv
@@ -12,6 +13,13 @@ __pycache__/
 .ruff_cache/
 build/
 dist/
+
+# Local scratch, deployment secrets, and synced runtime tools
+tmp_*
+*.local.png
+secrets/
+tools/
+deploy/.env
 
 # VISTA run artifacts. These can include raw grids, model transcripts,
 # scorecard ids, and local Codex session state.

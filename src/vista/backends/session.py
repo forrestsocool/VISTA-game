@@ -77,6 +77,16 @@ class BackendSession:
         self.credential_relay_needed = credential_relay_needed
         self.usage_reports: list[dict[str, Any] | None] = []
 
+    def set_reasoning_effort(self, effort: str) -> None:
+        setter = getattr(self.runner, "set_reasoning_effort", None)
+        if setter is not None:
+            setter(effort)
+
+    def close(self) -> None:
+        closer = getattr(self.runner, "close", None)
+        if closer is not None:
+            closer()
+
     def run(self, task_input: TaskInput) -> BackendResult:
         with self._run_lock:
             if self.runtime.terminal:
@@ -239,6 +249,7 @@ class _RunnerPort:
             and getattr(raw, "decision_lease_failure", None) is None
             and task_input.phase != Phase.CHECKPOINT
             and not checkpoint_pending
+            and not getattr(raw, "proactive_compact_needed", False)
             and not controller.retry_boundary_pending
         )
         return raw

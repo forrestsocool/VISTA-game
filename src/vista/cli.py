@@ -22,7 +22,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return 0
     selection, remaining = parser.parse_known_args(arguments)
-    if selection.profile != "arc3" and selection.backend != "codex":
+    if selection.profile not in {"arc3", "cloudphone"} and selection.backend != "codex":
         parser.error(f"--profile {selection.profile} requires --backend codex")
     if remaining[:1] == ["--"]:
         remaining = remaining[1:]

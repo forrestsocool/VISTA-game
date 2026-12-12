@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.metadata
+import json
+import os
 import time
 import traceback
 from collections.abc import Callable
@@ -12,11 +14,14 @@ from typing import Any
 from vista.backends.preflight import source_fingerprint
 from vista.backends.session import BackendSession
 from vista.core.artifacts import ArtifactStore
+from vista.core.audit_todos import active_todos, format_active_todos
 from vista.core.contracts import ObservationBundle
 from vista.core.json import canonical
+from vista.core.playbook import parse_playbook_command, playbook_prompt
 from vista.core.profiles import Phase
 from vista.core.runtime import BudgetExhausted, TaskRuntime
 
+from .auditor import compose_effective_goal, parse_focus_goal_text
 from .environment import (
     DEFAULT_FRAME_INTERVAL_MS,
     DEFAULT_MAX_DECISIONS,
@@ -30,20 +35,209 @@ from .environment import (
 from .profiles import REVISION, make_experiment, make_profile
 from .session import SCREEN_PROMPT, CloudPhoneSession
 
+_DEFAULT_TODO_REMIND_INTERVAL = 12
+_WAIT_REMINDER_THRESHOLD = 3
+
+
+def _todo_remind_interval() -> int:
+    try:
+        value = int(os.getenv("VISTA_TODO_REMIND_INTERVAL", ""))
+    except ValueError:
+        return _DEFAULT_TODO_REMIND_INTERVAL
+    return value if value > 0 else _DEFAULT_TODO_REMIND_INTERVAL
+
+
+def _pending_controls(control_dir: Path, seen: set[str]) -> list[dict[str, Any]]:
+    path = control_dir / "inbox.jsonl"
+    if not path.is_file():
+        return []
+    pending: list[dict[str, Any]] = []
+    try:
+        with path.open("r", encoding="utf-8") as stream:
+            for index, line in enumerate(stream):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                key = str(record.get("id") or f"{path}:{index}")
+                if key in seen:
+                    continue
+                seen.add(key)
+                pending.append(record)
+    except OSError:
+        return []
+    return pending
+
 
 def play_loop(
     session: CloudPhoneSession,
     runtime: TaskRuntime,
     backend: BackendSession,
+    *,
+    control_dir: Path | None = None,
 ) -> None:
     """Drive one action at a time and redirect non-action final responses."""
 
-    started = False
+    turns = 0
     delivered: ObservationBundle | None = None
     redirect = ""
+    seen_controls: set[str] = set()
+    audit_controls: dict[str, str] = {}
+    ledger = runtime.context.audit_todos
+    playbook = runtime.context.playbook
+    base_goal = session.goal
+    focus_goal = ""
+    remind_interval = _todo_remind_interval()
+    last_todo_check = 0
+    wait_streak = 0
+    remind_after_wait = False
+    step_started = time.monotonic()
     try:
         while not session.finished and not runtime.terminal:
-            phase = Phase.STEP if started else Phase.INITIAL
+            control_redirects: list[str] = []
+            playbook_redirect = ""
+            if control_dir is not None:
+                stop_requested = False
+                for control in _pending_controls(control_dir, seen_controls):
+                    runtime.artifacts.record("user_control", control)
+                    kind = str(control.get("kind") or "").strip().lower()
+                    text = str(control.get("text", "")).strip()
+                    if kind == "strategic_audit":
+                        if text:
+                            audit_controls[str(control.get("id", ""))] = text
+                        continue
+                    if kind == "playbook":
+                        try:
+                            raw_op = control.get("operation")
+                            if raw_op in {"append", "replace", "clear"}:
+                                command = (
+                                    raw_op,
+                                    "" if raw_op == "clear" else str(control.get("content", "")).strip(),
+                                )
+                            else:
+                                command = parse_playbook_command(text)
+                            if command is None or playbook is None:
+                                raise ValueError("Invalid Playbook control.")
+                            content = playbook.update(*command)
+                        except (OSError, ValueError) as exc:
+                            runtime.artifacts.record(
+                                "playbook_update_failed",
+                                {"control_id": control.get("id"), "error": str(exc), "ts": round(time.time(), 3)},
+                            )
+                            continue
+                        runtime.artifacts.record(
+                            "playbook_updated",
+                            {
+                                "control_id": control.get("id"),
+                                "operation": command[0],
+                                "chars": len(content),
+                                "ts": round(time.time(), 3),
+                            },
+                        )
+                        playbook_redirect = (
+                            playbook_prompt(content)
+                            if content
+                            else (
+                                "The human cleared PLAYBOOK.md. Discard earlier playbook "
+                                "reference tips and continue under the top-level goal and verified live UI."
+                            )
+                        )
+                        continue
+                    if kind == "focus_clear":
+                        focus_goal = ""
+                        session.goal = base_goal
+                        control_redirects.append(
+                            "用户已清除暂态阶段侧重，恢复按默认顶层总纲推进（核心安全红线始终不变）。"
+                        )
+                        continue
+                    if kind == "focus_goal":
+                        new_focus = str(control.get("focus") or text).strip()
+                        if new_focus:
+                            focus_goal = new_focus
+                            session.goal = compose_effective_goal(base_goal, focus_goal)
+                            control_redirects.append(
+                                "用户设置了暂态阶段侧重（仅作近期优先参考，绝不覆盖顶层安全总纲与资产保护红线；"
+                                f"若与实机画面条件不符可灵活降级）：{focus_goal}"
+                            )
+                        continue
+                    if kind == "stop":
+                        stop_requested = True
+                        break
+                    if not text:
+                        continue
+                    lower = text.lower()
+                    if lower == "/goal" or lower.startswith("/goal "):
+                        parsed_focus = parse_focus_goal_text(text)
+                        if parsed_focus is not None:
+                            is_clear, new_focus = parsed_focus
+                            if is_clear:
+                                focus_goal = ""
+                                session.goal = base_goal
+                                control_redirects.append(
+                                    "用户已清除暂态阶段侧重，恢复按默认顶层总纲推进（核心安全红线始终不变）。"
+                                )
+                            elif new_focus:
+                                focus_goal = new_focus
+                                session.goal = compose_effective_goal(base_goal, focus_goal)
+                                control_redirects.append(
+                                    "用户设置了暂态阶段侧重（仅作近期优先参考，绝不覆盖顶层安全总纲与资产保护红线；"
+                                    f"若与实机画面条件不符可灵活降级）：{focus_goal}"
+                                )
+                    elif lower == "/stop":
+                        stop_requested = True
+                        break
+                    elif lower.startswith("/instruct "):
+                        message = text[10:].strip()
+                        if message:
+                            control_redirects.append(
+                                "用户临时提示（一次性暂态参考，绝不覆盖顶层安全总纲；"
+                                f"若与当前实机画面不符请以实机为准）：{message}"
+                            )
+                    else:
+                        control_redirects.append(
+                            "用户临时提示（一次性暂态参考，绝不覆盖顶层安全总纲；"
+                            f"若与当前实机画面不符请以实机为准）：{text}"
+                        )
+                if stop_requested:
+                    session.finished = True
+                    runtime.stop("user_stop")
+                    break
+            if not control_redirects and (
+                audit_controls
+                or not turns
+                or remind_after_wait
+                or turns - last_todo_check >= remind_interval
+            ):
+                items = ledger.read() if ledger is not None else []
+                if audit_controls:
+                    active = active_todos(items)
+                    text = ""
+                    if active:
+                        text = audit_controls.get(active[0]["audit_id"], "")
+                    elif not items:
+                        text = next(reversed(audit_controls.values()))
+                    if text:
+                        control_redirects.append(text.removeprefix("/instruct "))
+                    audit_controls.clear()
+                if not control_redirects and (todos := format_active_todos(items)):
+                    control_redirects.append(todos)
+                last_todo_check = turns
+                remind_after_wait = False
+            if not turns and not playbook_redirect and playbook is not None:
+                if content := playbook.read():
+                    playbook_redirect = playbook_prompt(content)
+            if playbook_redirect:
+                control_redirects.append(playbook_redirect)
+            if control_redirects:
+                if redirect:
+                    control_redirects.append(redirect)
+                redirect = "\n".join(control_redirects)
+            phase = Phase.STEP if turns else Phase.INITIAL
             observation = (
                 ObservationBundle()
                 if phase == Phase.STEP and delivered == session.current
@@ -54,16 +248,54 @@ def play_loop(
                 blocks = (SCREEN_PROMPT, observation)
             if redirect:
                 blocks = (redirect + "\n", *blocks)
+            delivered_this_turn = session.current
+            before = session.decisions
             task_input = runtime.prepare_input(
                 phase,
                 observation=observation,
                 public_text=redirect,
                 blocks=blocks,
             )
-            before = session.decisions
             result = backend.run(task_input)
-            started = True
-            delivered = session.current
+            if session.decisions > before:
+                for entry in session.private[before + 1 : session.decisions + 1]:
+                    action_name = entry["action"]["name"]
+                    wait_streak = wait_streak + 1 if action_name == "wait" else 0
+                    if wait_streak == _WAIT_REMINDER_THRESHOLD:
+                        remind_after_wait = True
+                now = time.monotonic()
+                runtime.artifacts.record(
+                    "cloudphone_step",
+                    {
+                        "decision": session.decisions,
+                        "latency_s": now - step_started,
+                        "changed": session.last_action_changed,
+                        "ts": round(time.time(), 3),
+                        "viewport": session.private[-1]["state"].get("viewport"),
+                        "capture_box": session.private[-1]["state"].get("capture_box"),
+                        "geometry": session.private[-1]["state"].get("geometry"),
+                    },
+                )
+                step_started = now
+            if session.no_change_streak >= 2:
+                # Keep effort pinned to "low": switching to "high" busts provider prompt cache
+                # (19x higher uncached input tokens) without improving reasoning depth.
+                runtime.artifacts.record(
+                    "reasoning_effort_changed",
+                    {
+                        "effort": "low",
+                        "reason": "no_change_streak",
+                        "streak": session.no_change_streak,
+                    },
+                )
+            elif session.decisions > before:
+                backend.set_reasoning_effort("low")
+                runtime.artifacts.record(
+                    "reasoning_effort_changed",
+                    {"effort": "low", "reason": "simple_action"},
+                )
+            turns += 1
+            delivered = delivered_this_turn
             failed = runtime.terminal or result.returncode != 0 or runtime.failure
             redirect = ""
             if not failed and session.decisions == before:
@@ -206,6 +438,7 @@ def run_task(
             viewport_width=viewport_width,
             viewport_height=viewport_height,
             input_mode=input_mode,
+            allow_reload=session.allow_reload,
         )
         experiment = make_experiment(
             profile,
@@ -231,7 +464,9 @@ def run_task(
         )
         runtime = TaskRuntime(session, experiment, artifact_dir=root / "artifacts")
         backend_session = backend_factory(runtime, root / "transport")
-        play_loop(session, runtime, backend_session)
+        control_dir = root.parent / "control"
+        control_dir.mkdir(parents=True, exist_ok=True)
+        play_loop(session, runtime, backend_session, control_dir=control_dir)
         result = session.result()
         error = runtime.failure
     except Exception:
@@ -240,6 +475,11 @@ def run_task(
         if session is not None:
             result = session.result()
     finally:
+        if backend_session is not None:
+            try:
+                backend_session.close()
+            except Exception:
+                pass
         if runtime is not None:
             try:
                 runtime.close()

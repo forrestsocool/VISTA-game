@@ -1,0 +1,400 @@
+from __future__ import annotations
+
+import io
+import json
+import tempfile
+import unittest
+from http import HTTPStatus
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from PIL import Image
+
+from scripts import live_view
+from vista.backends.binding import prepare_player, recovery_prompts, tool_interface
+from vista.backends.content import ordered_content
+from vista.backends.session import BackendResult, prepare_directory
+from vista.benchmarks.cloudphone import auditor
+from vista.benchmarks.cloudphone.environment import BrowserStep, Frame
+from vista.benchmarks.cloudphone.profiles import make_experiment, make_profile
+from vista.benchmarks.cloudphone.run import play_loop
+from vista.benchmarks.cloudphone.session import CloudPhoneSession
+from vista.core.playbook import MAX_PLAYBOOK_CHARS, Playbook
+from vista.core.profiles import Phase
+from vista.core.runtime import TaskRuntime
+
+GOAL = "Complete the objective. Never spend the protected reserve."
+SEED = "Verify the reserve before trading."
+
+
+class StaticBrowser:
+    def __init__(self) -> None:
+        with io.BytesIO() as image:
+            Image.new("RGB", (16, 16), "white").save(image, format="PNG")
+            self.frame = Frame.from_png(image.getvalue())
+
+    def start(self) -> BrowserStep:
+        return BrowserStep((self.frame,), {})
+
+    def act(self, name, arguments) -> BrowserStep:
+        return self.start()
+
+    def close(self) -> None:
+        pass
+
+
+class PlaybookTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.persistent = self.root / "state/PLAYBOOK.md"
+        self.persistent.parent.mkdir()
+        self.enterContext(patch.dict("os.environ", {
+            "VISTA_PLAYBOOK_PATH": str(self.persistent),
+            "VISTA_SEED_GUIDE_PATH": "",
+        }))
+
+    def make_runtime(self, name="active", *, backend="codex", turns=1) -> TaskRuntime:
+        run_dir = self.root / name / "run"
+        session = CloudPhoneSession(
+            StaticBrowser(), game_id="test", goal=GOAL, max_decisions=turns
+        )
+        profile = make_profile(goal=GOAL, backend=backend, max_decisions=turns)
+        experiment = make_experiment(
+            profile,
+            backend=backend,
+            model="test",
+            effort="low",
+            url=None,
+            game_id="test",
+            goal=GOAL,
+            viewport_width=16,
+            viewport_height=16,
+            input_mode="touch",
+            capture_mode="auto",
+            capture_selector=None,
+            max_decisions=turns,
+        )
+        runtime = TaskRuntime(session, experiment, artifact_dir=run_dir / "artifacts")
+        self.addCleanup(runtime.close)
+        visible, _, io_dir = prepare_directory(run_dir / "transport")
+        prepare_player(runtime, visible, io_dir)
+        return runtime
+
+    def run_turns(self, runtime: TaskRuntime, before_action=None) -> list[str]:
+        received = []
+        test = self
+
+        class Backend:
+            def set_reasoning_effort(self, effort):
+                pass
+
+            def run(self, task_input):
+                test.assertEqual(runtime.session.goal, GOAL)
+                turn = len(received)
+                received.append("\n".join(
+                    block["text"] for block in ordered_content(task_input, "codex")
+                    if block["type"] == "text"
+                ))
+                runtime.begin_turn(task_input)
+                if before_action is not None:
+                    before_action(turn)
+                call_id = f"action-{turn}"
+                test.assertTrue(runtime.execute("wait", {}, call_id).success)
+                runtime.acknowledge(call_id)
+                return BackendResult(0, "", "test-session", "decision_complete")
+
+        play_loop(
+            runtime.session, runtime, Backend(), control_dir=self.root / "active/control"
+        )
+        return received
+
+    def test_startup_seeds_both_copies_and_delivers_initial_prompt(self) -> None:
+        self.persistent.write_text(SEED + "\n", encoding="utf-8")
+        runtime = self.make_runtime()
+        self.assertEqual(len(runtime.context.playbook.copies), 2)
+        for copy in runtime.context.playbook.copies:
+            self.assertEqual(copy.read_text(encoding="utf-8"), SEED)
+        [prompt] = self.run_turns(runtime)
+        self.assertIn(SEED, prompt)
+        self.assertIn("top-level goal and all its safety rules first", prompt)
+        self.assertIn(GOAL, runtime.experiment.profile.prompts.system)
+
+    def test_inbox_append_dedup_replace_clear_and_restart_preserve_goal(self) -> None:
+        self.persistent.write_text(SEED, encoding="utf-8")
+        runtime = self.make_runtime(turns=5)
+        controls = live_view.ControlStore(self.root / "active/control")
+        block = "Check eligibility.\n\nRecord visible confirmation."
+        replacement = "/goal This line is playbook content.\nReview the current state."
+        commands = [
+            f"/playbook {block}",
+            f"/playbook  {block}  ",
+            f"/playbook --replace\n{replacement}",
+            "/playbook --clear",
+        ]
+        controls.append("playbook", commands[0])
+
+        def before_action(turn):
+            expected = [f"{SEED}\n\n{block}"] * 2 + [replacement, "", ""]
+            for path in runtime.context.playbook.paths:
+                self.assertEqual(path.read_text(encoding="utf-8"), expected[turn])
+            if turn == 2:
+                restarted = self.make_runtime("replacement-restart")
+                for copy in restarted.context.playbook.copies:
+                    self.assertEqual(copy.read_text(encoding="utf-8"), replacement)
+            if turn < 3:
+                controls.append("playbook", commands[turn + 1])
+
+        prompts = self.run_turns(runtime, before_action)
+        self.assertEqual(prompts[1].count(block), 1)
+        self.assertIn(replacement, prompts[2])
+        self.assertNotIn(SEED, prompts[2])
+        self.assertIn("The human cleared PLAYBOOK.md", prompts[3])
+        self.assertNotIn(replacement, prompts[3])
+        self.assertEqual(runtime.session.goal, GOAL)
+        events = (runtime.artifacts.root / "events.jsonl").read_text(encoding="utf-8")
+        updates = [event for event in map(json.loads, events.splitlines())
+                   if event["event"] == "playbook_updated"]
+        self.assertEqual([event["operation"] for event in updates], ["append", "append", "replace", "clear"])
+        self.assertEqual(self.make_runtime("clear-restart").context.playbook.read(), "")
+
+    def test_append_limit_and_exact_block_matching_without_persistent_path(self) -> None:
+        playbook = Playbook(None, (self.root / "visible/PLAYBOOK.md", self.root / "context/PLAYBOOK.md"))
+        self.assertEqual(playbook.update("append", "Use a checklist."), "Use a checklist.")
+        self.assertEqual(playbook.update("append", "checklist."), "Use a checklist.\n\nchecklist.")
+        limit = "册" * MAX_PLAYBOOK_CHARS
+        self.assertEqual(playbook.update("replace", limit), limit)
+        with self.assertRaisesRegex(ValueError, str(MAX_PLAYBOOK_CHARS)):
+            playbook.update("append", "Another block")
+        for path in playbook.copies:
+            self.assertEqual(path.read_text(encoding="utf-8"), limit)
+        self.assertEqual(playbook.update("clear", ""), "")
+
+    def test_staging_failure_leaves_existing_playbook_unchanged(self) -> None:
+        self.persistent.write_text(SEED, encoding="utf-8")
+        invalid = self.root / "invalid/PLAYBOOK.md"
+        invalid.mkdir(parents=True)
+        mirror = self.root / "mirror/PLAYBOOK.md"
+        mirror.parent.mkdir()
+        mirror.write_text(SEED, encoding="utf-8")
+        playbook = Playbook(self.persistent, (invalid, mirror))
+        with self.assertRaises(IsADirectoryError):
+            playbook.update("replace", "New SOP.")
+        self.assertEqual(self.persistent.read_text(encoding="utf-8"), SEED)
+        self.assertEqual(mirror.read_text(encoding="utf-8"), SEED)
+
+    def test_read_tool_and_guide_writes_cannot_change_playbook(self) -> None:
+        self.persistent.write_text(SEED, encoding="utf-8")
+        with patch.dict("os.environ", {"VISTA_SEED_GUIDE_PATH": str(self.persistent)}):
+            runtime = self.make_runtime()
+            interface = tool_interface(runtime, "codex")
+            definitions = [item for item in interface.definitions if "playbook" in item["name"]]
+            self.assertEqual([item["name"] for item in definitions], ["read_playbook"])
+            self.assertTrue(definitions[0]["annotations"]["readOnlyHint"])
+            executor = interface.executor
+            self.assertEqual(executor.execute("read_playbook", {}, "read").text, SEED)
+            self.assertFalse(executor.execute("read_playbook", {"content": "edit"}, "invalid").success)
+            self.assertFalse(executor.execute("write_playbook", {"content": "edit"}, "write").success)
+            self.assertTrue(executor.execute("write_guide", {"content": "New notes."}, "guide").success)
+            runtime.acknowledge("guide")
+            runtime.context.request_compact_checkpoint(reason="test handoff")
+            checkpoint = {"guide": "Checkpoint notes.", "working_memory": "Continue observing."}
+            self.assertTrue(executor.execute("save_compact_checkpoint", checkpoint, "checkpoint").success)
+        for path in runtime.context.playbook.paths:
+            self.assertEqual(path.read_text(encoding="utf-8"), SEED)
+
+    def test_every_compact_recovery_restores_current_playbook(self) -> None:
+        for backend in ("codex", "claude"):
+            with self.subTest(backend=backend):
+                self.persistent.write_text(SEED, encoding="utf-8")
+                runtime = self.make_runtime(backend, backend=backend)
+                context = runtime.context
+                prompts = recovery_prompts(runtime)
+                executor = tool_interface(runtime, backend).executor
+                for index, content in enumerate((SEED, "Use the confirmed route.", "")):
+                    context.request_compact_checkpoint(reason="test handoff")
+                    runtime.begin_turn(runtime.prepare_input(Phase.CHECKPOINT))
+                    if backend == "codex":
+                        tool = "save_compact_checkpoint"
+                        args = {"guide": None, "working_memory": "Working notes."}
+                    else:
+                        tool = "write_working"
+                        args = {"content": "Working notes."}
+                    call_id = f"checkpoint-{index}"
+                    self.assertTrue(executor.execute(tool, args, call_id).success)
+                    runtime.acknowledge(call_id)
+                    recovery = context.begin_compact_recovery()
+                    self.persistent.write_text(content, encoding="utf-8")
+                    prompt = prompts.compact(recovery)
+                    self.assertIn("Working notes.", prompt)
+                    if content:
+                        self.assertIn(content, prompt)
+                        self.assertIn("optional, read-only external reference tips", prompt)
+                        self.assertIn("Always trust live screen observations", prompt)
+                    else:
+                        self.assertNotIn("<PLAYBOOK.md>", prompt)
+                    self.assertEqual(self.persistent.read_text(encoding="utf-8"), content)
+                    context.complete_compact_recovery(recovery)
+
+    def test_auditor_rereads_preferred_playbook_and_protects_it_from_guide_updates(self) -> None:
+        self.persistent.write_text(SEED, encoding="utf-8")
+        runtime = self.make_runtime()
+        run_dir = self.root / "active"
+        explicit = self.root / "review/PLAYBOOK.md"
+        explicit.parent.mkdir()
+        explicit.write_text("Wait for visible confirmation.", encoding="utf-8")
+        response = {
+            "diagnosis": "The current state needs confirmation.",
+            "stale_or_wrong_guide_claims": [],
+            "updated_guide": "Reviewed notes.",
+            "directives": ["1. Observe the current state.", "2. Confirm the result."],
+        }
+        with (
+            patch.object(auditor, "load_provider_env", return_value=("https://example.invalid", "test")),
+            patch.object(auditor, "capture_audit_images", return_value=[("full_screen", b"test")]),
+            patch.object(auditor, "call_dsh_headless", return_value=(json.dumps(response), {})) as dsh,
+        ):
+            for path, expected in ((explicit, "Wait for visible confirmation."), (None, SEED), (explicit, "")):
+                with self.subTest(path=path, expected=expected):
+                    if not expected:
+                        explicit.write_text("", encoding="utf-8")
+                    result = auditor.run_audit_once(
+                        run_dir, goal_text=GOAL, playbook_path=path, seed_guide_path=path or self.persistent
+                    )
+                    prompt = dsh.call_args.args[4]
+                    evidence = json.loads(prompt[prompt.index("\n{\n") + 1:])
+                    self.assertEqual(evidence.get("PLAYBOOK.md", ""), expected)
+                    self.assertEqual("PLAYBOOK.md" in evidence, bool(expected))
+                    self.assertEqual(evidence["goal"], GOAL)
+                    self.assertIn("optional, read-only external reference tips", prompt)
+                    self.assertIn("never mark a verified GUIDE.md observation as wrong merely because", prompt)
+                    self.assertTrue(result["guide_updated"])
+                    self.assertEqual((path or self.persistent).read_text(encoding="utf-8"), expected)
+        self.persistent.unlink()
+        self.assertEqual(Playbook.for_run(run_dir).read(), SEED)
+        for copy in runtime.context.playbook.copies:
+            self.assertEqual(copy.read_text(encoding="utf-8"), SEED)
+
+    def test_auditor_harness_runs_with_write_permissions_disabled(self) -> None:
+        completed = auditor.subprocess.CompletedProcess(["dsh"], 0, stdout="{}", stderr="")
+        with (
+            patch.object(auditor, "resolve_dsh_command", return_value=(["dsh"], False)),
+            patch.object(auditor.subprocess, "run", return_value=completed) as process,
+        ):
+            auditor.call_dsh_headless(
+                "https://example.invalid", "test", "test", "low", "Review", [],
+                work_root=self.root,
+            )
+        command = process.call_args.args[0]
+        self.assertEqual(command[command.index("--permission-mode") + 1], "read-only")
+        self.assertEqual(command[command.index("--approval-policy") + 1], "never")
+
+    def test_web_validates_command_and_accepts_multiline_unicode(self) -> None:
+        state = live_view.RunState(self.root / "active", self.root / "active/control")
+
+        def post(text):
+            body = json.dumps({"text": text}).encode("utf-8")
+            handler = live_view.Handler.__new__(live_view.Handler)
+            handler.path = "/api/command"
+            handler.headers = {"Content-Length": str(len(body))}
+            handler.rfile = io.BytesIO(body)
+            handler.state = state
+            handler._send_json = Mock()
+            handler.do_POST()
+            return handler._send_json.call_args.args
+
+        for command in ("/playbook", "/playbook --replace ", "/playbook --clear extra"):
+            response, status = post(command)
+            self.assertEqual(status, HTTPStatus.BAD_REQUEST)
+            self.assertFalse(response["ok"])
+            self.assertIn(live_view.PLAYBOOK_USAGE, response["message"])
+        self.assertEqual(state.controls.list(), [])
+        for command in ("/Playbook\n步骤一\n步骤二", "/playbook --replace " + "册" * MAX_PLAYBOOK_CHARS, "/playbook --clear"):
+            [response] = post(command)
+            self.assertTrue(response["ok"])
+            self.assertEqual(response["record"]["kind"], "playbook")
+            self.assertEqual(response["record"]["text"], command)
+        response, status = post("/playbook " + "册" * (MAX_PLAYBOOK_CHARS + 1))
+        self.assertFalse(response["ok"])
+        self.assertEqual(status, HTTPStatus.BAD_REQUEST)
+        self.assertEqual(len(state.controls.list()), 3)
+        self.assertIn("PLAYBOOK.md", live_view.INDEX_HTML)
+
+    def test_pure_ui_actions_preserve_base_goal_and_expose_docs_and_analytics(self) -> None:
+        runtime = self.make_runtime(turns=3)
+        run_dir = self.root / "active"
+        (run_dir / "run/manifest.json").write_text(json.dumps({"goal": GOAL, "model": "test-m"}), encoding="utf-8")
+        (run_dir / "run/transport/visible/GUIDE.md").write_text("# 实机经验\n- 已验证坐标", encoding="utf-8")
+        (run_dir / "run/transport/visible/WORKING.md").write_text("当前计划：清日常", encoding="utf-8")
+        state = live_view.RunState(run_dir, run_dir / "control")
+
+        def post_payload(payload: dict):
+            body = json.dumps(payload).encode("utf-8")
+            handler = live_view.Handler.__new__(live_view.Handler)
+            handler.path = "/api/command"
+            handler.headers = {"Content-Length": str(len(body))}
+            handler.rfile = io.BytesIO(body)
+            handler.state = state
+            handler._send_json = Mock()
+            handler.do_POST()
+            return handler._send_json.call_args.args
+
+        # 1. Pure-UI Playbook replace immediately updates disk and snapshot
+        [resp] = post_payload({"action": "playbook_replace", "content": "# 参考资料\n- 宝图任务"})
+        self.assertTrue(resp["ok"])
+        self.assertEqual(self.persistent.read_text(encoding="utf-8"), "# 参考资料\n- 宝图任务")
+
+        # 2. Pure-UI stage focus never overwrites base_goal, and focus_clear restores base_goal
+        [resp] = post_payload({"action": "focus_set", "text": "优先清临时栏"})
+        self.assertTrue(resp["ok"])
+        snap1 = state.snapshot()
+        self.assertEqual(snap1["charter"]["base_goal"], GOAL)
+        self.assertEqual(snap1["charter"]["focus_goal"], "优先清临时栏")
+        self.assertIn(GOAL, snap1["goal"])
+        self.assertIn("优先清临时栏", snap1["goal"])
+        self.assertIn(GOAL, auditor._read_goal(run_dir))
+
+        [resp] = post_payload({"action": "focus_clear"})
+        self.assertTrue(resp["ok"])
+        snap2 = state.snapshot()
+        self.assertEqual(snap2["charter"]["base_goal"], GOAL)
+        self.assertEqual(snap2["charter"]["focus_goal"], "")
+        self.assertEqual(snap2["goal"], GOAL)
+        self.assertEqual(auditor._read_goal(run_dir), GOAL)
+
+        # 3. Verify play_loop also preserves base_goal on transient focus & nudge
+        post_payload({"action": "focus_set", "text": "测试阶段侧重"})
+        post_payload({"action": "nudge", "text": "先关弹窗"})
+        goals_seen = []
+
+        def inspect_turn(_turn):
+            goals_seen.append(runtime.session.goal)
+            if _turn == 0:
+                post_payload({"action": "focus_clear"})
+
+        class GoalAwareBackend:
+            def set_reasoning_effort(self, effort):
+                pass
+
+            def run(self, task_input):
+                runtime.begin_turn(task_input)
+                inspect_turn(len(goals_seen))
+                cid = f"act-{len(goals_seen)}"
+                runtime.execute("wait", {}, cid)
+                runtime.acknowledge(cid)
+                return BackendResult(0, "", "test-session", "decision_complete")
+
+        play_loop(runtime.session, runtime, GoalAwareBackend(), control_dir=run_dir / "control")
+        self.assertIn(GOAL, goals_seen[0])
+        self.assertIn("测试阶段侧重", goals_seen[0])
+        self.assertEqual(goals_seen[1], GOAL)
+
+        # 4. Verify documents & time-series evolution analytics populate in snapshot
+        final_snap = state.snapshot()
+        self.assertIn("已验证坐标", final_snap["documents"]["guide"]["content"])
+        self.assertIn("清日常", final_snap["documents"]["working"]["content"])
+        self.assertIn("宝图任务", final_snap["documents"]["playbook"]["content"])
+        self.assertGreaterEqual(final_snap["analytics"]["overall"]["steps"], 3)
+        self.assertTrue(len(final_snap["analytics"]["series"]) >= 1)
+        self.assertIn("level", final_snap["analytics"]["verdict"])

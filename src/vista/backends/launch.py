@@ -99,25 +99,53 @@ def prepare_backend(
             )
 
         return factory, provenance
-    token = os.environ.get(args.claude_token_env)
+    base_url = (
+        os.environ.get("ARC3_CLAUDE_BASE_URL")
+        or os.environ.get("ANTHROPIC_BASE_URL")
+        or ""
+    ).strip()
+    token = (
+        os.environ.get(args.claude_token_env)
+        or (
+            os.environ.get("ANTHROPIC_AUTH_TOKEN")
+            or os.environ.get("ARC3_CODEX_BEARER_TOKEN")
+            if base_url
+            else None
+        )
+    )
     if not token:
         error(
             f"Claude run requires the {args.claude_token_env} environment variable"
         )
     from vista.backends.claude import create_backend
+    from vista.backends.claude.provider import ANTHROPIC_PROVIDER, ClaudeCodeProvider
 
     binary, provenance = check(transport, args.binary)
+    if base_url:
+        provider = ClaudeCodeProvider(
+            name="custom",
+            credential_env="ANTHROPIC_AUTH_TOKEN",
+            endpoint_protocol="anthropic-compatible",
+            default_model=getattr(args, "model", None) or "agent2api/deepseek-v4.1-flash",
+            default_context_window=258_400,
+            default_base_url=base_url,
+        )
+    else:
+        provider = ANTHROPIC_PROVIDER
 
     def factory(runtime, directory):
         return create_backend(
             runtime,
             directory=directory,
-            oauth_token=token,
+            oauth_token=token if provider.native else None,
             binary=binary,
             ca_bundle=args.ca_bundle,
             expected_model_id=args.expected_model_id,
             task_timeout=args.task_timeout,
             image=provenance["container_image_id"],
+            provider=provider,
+            provider_credential=None if provider.native else token,
+            provider_base_url=None if provider.native else base_url,
             auto_compact_window=args.compact_window,
             max_output_tokens=args.max_output_tokens,
         )

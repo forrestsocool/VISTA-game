@@ -1,0 +1,2793 @@
+#!/usr/bin/env python3
+"""VISTA Live Console: 1 FPS stream, pure-UI transient controls, document center, and evolution analytics."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hmac
+import json
+import math
+import os
+import sys
+import threading
+import time
+from collections import Counter, deque
+from datetime import datetime
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from vista.benchmarks.cloudphone.auditor import (  # noqa: E402
+    compose_effective_goal,
+    parse_focus_goal_text,
+)
+from vista.core.playbook import (  # noqa: E402
+    MAX_PLAYBOOK_CHARS,
+    Playbook,
+    parse_playbook_command,
+)
+
+ACTION_TOOLS = frozenset(
+    {"tap", "long_press", "long_press_drag", "tap_sequence", "swipe", "key", "text", "wait", "reload"}
+)
+MAX_RECENT_ACTIONS = 8
+MAX_TIMELINE_ITEMS = 120
+MAX_UPDATE_EVENTS = 160
+VIEWER_IDLE_TIMEOUT_SECONDS = 15.0
+TAP_BUCKET_PX = 20
+PLAYBOOK_USAGE = "请在界面「参考攻略 (PLAYBOOK.md)」编辑器中直接替换、追加或清空内容"
+MAX_COMMAND_BYTES = 20_000
+# An escaped Unicode character can take up to 12 bytes in a JSON string.
+MAX_PLAYBOOK_REQUEST_BYTES = 12 * MAX_PLAYBOOK_CHARS + 2048
+ARTIFACT_IMAGE_MIME_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _read_dict(path: Path) -> dict[str, Any] | None:
+    value = _read_json(path)
+    return value if isinstance(value, dict) else None
+
+
+def _read_text_with_mtime(paths: tuple[Path, ...]) -> tuple[str, float | None]:
+    for path in paths:
+        try:
+            stat = path.stat()
+            if stat.st_size >= 0 and path.is_file():
+                return path.read_text(encoding="utf-8", errors="replace"), stat.st_mtime
+        except OSError:
+            continue
+    return "", None
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def _iter_jsonl(path: Path):
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    value = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(value, dict):
+                    yield value
+    except OSError:
+        return
+
+
+def _tap_bucket(tool: str | None, arguments: Any) -> tuple[int, int] | None:
+    if tool not in {"tap", "long_press"} or not isinstance(arguments, dict):
+        return None
+    x, y = arguments.get("x"), arguments.get("y")
+    if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+        if math.isfinite(x) and math.isfinite(y):
+            return (int(x) // TAP_BUCKET_PX * TAP_BUCKET_PX, int(y) // TAP_BUCKET_PX * TAP_BUCKET_PX)
+    return None
+
+
+class LiveCapture:
+    """On-demand low-FPS CDP JPEG capturer suitable for headless / VPS runs."""
+
+    def __init__(
+        self,
+        cdp_url: str,
+        *,
+        fps: float = 1.0,
+        quality: int = 62,
+        capture_selector: str | None = "video",
+        capture_target: str = "element",
+        page_url_match: str | None = None,
+    ) -> None:
+        self.cdp_url = cdp_url
+        self.fps = max(0.2, min(fps, 30.0))
+        self.interval = 1.0 / self.fps
+        self.quality = max(20, min(quality, 95))
+        self.capture_selector = capture_selector
+        self.capture_target = capture_target
+        self.page_url_match = (page_url_match or "").strip() or None
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._frame: bytes | None = None
+        self._updated = 0.0
+        self._seq = 0
+        self._frame_times: deque[float] = deque(maxlen=30)
+        self._cached_info: dict[str, Any] | None = None
+        self._cached_info_at = 0.0
+        self._error: str | None = None
+        self._last_viewer_at = time.time()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def touch_viewer(self) -> None:
+        with self._lock:
+            self._last_viewer_at = time.time()
+
+    def latest(self) -> tuple[bytes | None, float, str | None]:
+        with self._lock:
+            self._last_viewer_at = time.time()
+            return self._frame, self._updated, self._error
+
+    def wait_next(self, last_seq: int, timeout: float = 1.0) -> tuple[bytes | None, int, float, str | None]:
+        with self._cond:
+            self._last_viewer_at = time.time()
+            if self._seq == last_seq and not self._stop.is_set():
+                self._cond.wait(timeout=timeout)
+            self._last_viewer_at = time.time()
+            return self._frame, self._seq, self._updated, self._error
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            actual_fps = 0.0
+            if len(self._frame_times) >= 2:
+                span = self._frame_times[-1] - self._frame_times[0]
+                if span > 0:
+                    actual_fps = round((len(self._frame_times) - 1) / span, 1)
+            return {
+                "fps": self.fps,
+                "actual_fps": actual_fps,
+                "updated": self._updated,
+                "has_frame": self._frame is not None,
+                "error": self._error,
+            }
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._cond:
+            self._cond.notify_all()
+
+    def _pick_page(self, browser: Any) -> Any | None:
+        contexts = browser.contexts
+        if not contexts:
+            return None
+        pages = [page for context in contexts for page in context.pages]
+        if not pages:
+            return None
+        if self.page_url_match:
+            for page in pages:
+                try:
+                    if not page.is_closed() and self.page_url_match in (page.url or ""):
+                        return page
+                except Exception:
+                    continue
+            return None
+        for page in pages:
+            try:
+                if "player-window" in (page.url or ""):
+                    return page
+            except Exception:
+                continue
+        return pages[0]
+
+    def _capture_page(self, page: Any, cdp: Any) -> bytes:
+        from vista.benchmarks.cloudphone.environment import capture_surface
+
+        if page.is_closed():
+            raise RuntimeError("Target page is closed")
+        now = time.monotonic()
+        info = self._cached_info
+        if info is None or now - self._cached_info_at >= 2.0:
+            selector = (
+                self.capture_selector
+                if self.capture_target != "page" and self.capture_selector
+                else ""
+            )
+            info = page.evaluate(
+                """(sel) => {
+                    let target = null;
+                    if (sel) {
+                        const el = document.querySelector(sel);
+                        if (el) {
+                            const r = el.getBoundingClientRect();
+                            if (r.width > 20 && r.height > 20) {
+                                target = {x: r.x, y: r.y, width: r.width, height: r.height};
+                            }
+                        }
+                    }
+                    return {viewport: {width: innerWidth, height: innerHeight}, target};
+                }""",
+                selector,
+            )
+            self._cached_info = info
+            self._cached_info_at = now
+        frame, _ = capture_surface(
+            cdp,
+            info["viewport"],
+            info.get("target"),
+            jpeg_quality=self.quality,
+            image_format="jpeg",
+        )
+        return frame.png
+
+    def _run(self) -> None:
+        try:
+            from playwright.sync_api import sync_playwright
+        except Exception as exc:  # pragma: no cover - optional runtime dependency
+            with self._lock:
+                self._error = f"playwright unavailable: {exc}"
+            return
+        while not self._stop.is_set():
+            try:
+                with sync_playwright() as playwright:
+                    browser = playwright.chromium.connect_over_cdp(
+                        self.cdp_url, timeout=10_000
+                    )
+                    attached_page = None
+                    cdp = None
+                    while not self._stop.is_set():
+                        with self._lock:
+                            idle = (
+                                self._frame is not None
+                                and time.time() - self._last_viewer_at
+                                > VIEWER_IDLE_TIMEOUT_SECONDS
+                            )
+                        if idle:
+                            self._stop.wait(0.5)
+                            continue
+                        page = self._pick_page(browser)
+                        if page is None or page.is_closed():
+                            attached_page = None
+                            cdp = None
+                            self._stop.wait(0.5)
+                            continue
+                        started = time.monotonic()
+                        if page is not attached_page:
+                            if cdp is not None:
+                                try:
+                                    if attached_page is not None and not attached_page.is_closed():
+                                        cdp.detach()
+                                except Exception:
+                                    pass
+                            page.set_default_timeout(5_000)
+                            cdp = page.context.new_cdp_session(page)
+                            attached_page = page
+                            self._cached_info = None
+                        frame = self._capture_page(page, cdp)
+                        now_mono = time.monotonic()
+                        with self._cond:
+                            self._frame = frame
+                            self._updated = time.time()
+                            self._seq += 1
+                            self._frame_times.append(now_mono)
+                            self._error = None
+                            self._cond.notify_all()
+                        elapsed = now_mono - started
+                        wait_time = max(0.005, self.interval - elapsed)
+                        self._stop.wait(wait_time)
+            except Exception as exc:
+                with self._lock:
+                    self._error = f"{type(exc).__name__}: {exc}"
+                self._stop.wait(1.5)
+
+
+class ControlStore:
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        self.path = directory / "inbox.jsonl"
+        self._lock = threading.Lock()
+
+    def append(self, kind: str, text: str, **extra: Any) -> dict[str, Any]:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        record = {
+            "id": f"cmd-{time.time_ns()}",
+            "kind": kind,
+            "text": text,
+            "created_at": time.time(),
+            **extra,
+        }
+        with self._lock:
+            with self.path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+                stream.flush()
+        return record
+
+    def list(self) -> list[dict[str, Any]]:
+        return list(_iter_jsonl(self.path))
+
+
+class RunState:
+    """Incrementally cached reader for VISTA run artifacts, documents, and evolution metrics."""
+
+    def __init__(self, run_dir: Path, control_dir: Path) -> None:
+        self.input_dir = run_dir.resolve()
+        self.control_dir = control_dir.resolve()
+        self.controls = ControlStore(self.control_dir)
+        self._lock = threading.Lock()
+        self._segment_cache: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
+        self._events_path: Path | None = None
+        self._events_offset = 0
+        self._events_inode: int | None = None
+        self._decisions = 0
+        self._effort: str | None = None
+        self._effort_reason: str | None = None
+        self._no_change_streak = 0
+        self._screen_size: tuple[int, int] | None = None
+        self._action_seq = 0
+        self._inflight_actions: dict[str, dict[str, Any]] = {}
+        self._recent_actions: deque[dict[str, Any]] = deque(maxlen=MAX_RECENT_ACTIONS)
+        self._latest_image_dir_mtime: tuple[int, int] | None = None
+        self._latest_image_path: Path | None = None
+
+        # Incremental telemetry & evolution state
+        self._sim_ts: float = 0.0
+        self._last_action_tool: str = "tap"
+        self._last_tap_bucket: tuple[int, int] | None = None
+        self._last_usage: dict[str, int] = {}
+        self._cur_no_change_streak = 0
+        self._tool_counts: Counter[str] = Counter()
+        self._compact_count = 0
+        self._guide_write_count = 0
+        self._playbook_update_count = 0
+        self._step_metrics: list[dict[str, Any]] = []
+        self._update_events: deque[dict[str, Any]] = deque(maxlen=MAX_UPDATE_EVENTS)
+        self._analytics_cache_key: tuple[Any, ...] | None = None
+        self._analytics_cache: dict[str, Any] | None = None
+
+    @property
+    def root(self) -> Path:
+        candidate = self.input_dir / "run"
+        return candidate if candidate.exists() else self.input_dir
+
+    @property
+    def run_container(self) -> Path:
+        return self.input_dir.parent if self.input_dir.name == "run" else self.input_dir
+
+    def latest_image(self) -> Path | None:
+        roots = (
+            self.root / "artifacts" / "context" / "visuals",
+            self.root / "transport" / "visible" / "screenshots",
+        )
+        mtimes = []
+        for directory in roots:
+            try:
+                mtimes.append(directory.stat().st_mtime_ns)
+            except OSError:
+                mtimes.append(-1)
+        signature = (mtimes[0], mtimes[1])
+        with self._lock:
+            if signature == self._latest_image_dir_mtime and self._latest_image_path is not None:
+                if self._latest_image_path.is_file():
+                    return self._latest_image_path
+        candidates: list[Path] = []
+        for directory in roots:
+            if directory.is_dir():
+                candidates.extend(
+                    path
+                    for path in directory.iterdir()
+                    if path.suffix.lower() in ARTIFACT_IMAGE_MIME_TYPES and path.is_file()
+                )
+        latest = (
+            max(candidates, key=lambda path: (path.stat().st_mtime_ns, str(path)))
+            if candidates
+            else None
+        )
+        with self._lock:
+            self._latest_image_dir_mtime = signature
+            self._latest_image_path = latest
+        return latest
+
+    def _anchor_start_ts(self, events_path: Path) -> float:
+        visuals = self.root / "artifacts" / "context" / "visuals"
+        if visuals.is_dir():
+            for first_frame in sorted(visuals.glob("turn_000000_frame_0.*")):
+                try:
+                    return first_frame.stat().st_mtime
+                except OSError:
+                    pass
+        try:
+            return events_path.stat().st_ctime or events_path.stat().st_mtime
+        except OSError:
+            return time.time()
+
+    @staticmethod
+    def _parse_segment(segment: Path) -> list[dict[str, Any]]:
+        items: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+        for message in _iter_jsonl(segment):
+            method = message.get("method")
+            params = message.get("params")
+            if not isinstance(method, str) or not isinstance(params, dict):
+                continue
+            item = params.get("item")
+            if method == "item/started" and isinstance(item, dict):
+                item_id = item.get("id")
+                if not isinstance(item_id, str):
+                    continue
+                key = f"{segment.name}:{item_id}"
+                kind = item.get("type")
+                if kind not in {"reasoning", "agentMessage", "dynamicToolCall"}:
+                    continue
+                if key not in items:
+                    items[key] = {
+                        "id": key,
+                        "kind": kind,
+                        "text": "",
+                        "tool": item.get("tool"),
+                        "arguments": item.get("arguments"),
+                        "status": item.get("status"),
+                        "success": item.get("success"),
+                    }
+                    order.append(key)
+                elif kind == "dynamicToolCall":
+                    items[key].update(
+                        {
+                            "tool": item.get("tool"),
+                            "arguments": item.get("arguments"),
+                            "status": item.get("status"),
+                        }
+                    )
+                continue
+            if method in {
+                "item/reasoning/summaryTextDelta",
+                "item/agentMessage/delta",
+            }:
+                item_id = params.get("itemId")
+                if not isinstance(item_id, str):
+                    continue
+                key = f"{segment.name}:{item_id}"
+                if key not in items:
+                    items[key] = {
+                        "id": key,
+                        "kind": (
+                            "reasoning"
+                            if method == "item/reasoning/summaryTextDelta"
+                            else "agentMessage"
+                        ),
+                        "text": "",
+                        "tool": None,
+                        "arguments": None,
+                        "status": None,
+                        "success": None,
+                    }
+                    order.append(key)
+                delta = params.get("delta")
+                if isinstance(delta, str):
+                    items[key]["text"] += delta
+                continue
+            if method == "item/completed" and isinstance(item, dict):
+                item_id = item.get("id")
+                if not isinstance(item_id, str):
+                    continue
+                key = f"{segment.name}:{item_id}"
+                if key not in items:
+                    continue
+                kind = item.get("type")
+                if kind == "agentMessage" and isinstance(item.get("text"), str):
+                    items[key]["text"] = item["text"]
+                elif kind == "reasoning":
+                    summary = item.get("summary")
+                    if not items[key]["text"] and isinstance(summary, list):
+                        items[key]["text"] = "".join(
+                            part.get("text", "")
+                            for part in summary
+                            if isinstance(part, dict)
+                        )
+                elif kind == "dynamicToolCall":
+                    items[key].update(
+                        {
+                            "tool": item.get("tool"),
+                            "arguments": item.get("arguments"),
+                            "status": item.get("status"),
+                            "success": item.get("success"),
+                        }
+                    )
+        return [
+            items[key]
+            for key in order
+            if items[key].get("text") or items[key].get("tool")
+        ]
+
+    def timeline(self) -> list[dict[str, Any]]:
+        io_dir = self.root / "transport" / "io"
+        if not io_dir.is_dir():
+            return []
+        segments = sorted(io_dir.glob("segment_*.stdout.jsonl"))
+        combined: list[dict[str, Any]] = []
+        with self._lock:
+            seen_names = set()
+            for segment in segments:
+                name = segment.name
+                seen_names.add(name)
+                try:
+                    stat = segment.stat()
+                except OSError:
+                    continue
+                cached = self._segment_cache.get(name)
+                if (
+                    cached is not None
+                    and cached[0] == stat.st_size
+                    and cached[1] == stat.st_mtime_ns
+                ):
+                    parsed = cached[2]
+                else:
+                    parsed = self._parse_segment(segment)
+                    self._segment_cache[name] = (stat.st_size, stat.st_mtime_ns, parsed)
+                combined.extend(parsed)
+            stale = set(self._segment_cache) - seen_names
+            for name in stale:
+                self._segment_cache.pop(name, None)
+        if len(combined) > MAX_TIMELINE_ITEMS:
+            return combined[-MAX_TIMELINE_ITEMS:]
+        return combined
+
+    def _reset_event_state(self, path: Path) -> None:
+        self._events_path = path
+        self._events_offset = 0
+        self._decisions = 0
+        self._effort = None
+        self._effort_reason = None
+        self._no_change_streak = 0
+        self._screen_size = None
+        self._action_seq = 0
+        self._inflight_actions.clear()
+        self._recent_actions.clear()
+        self._sim_ts = self._anchor_start_ts(path)
+        self._last_action_tool = "tap"
+        self._last_tap_bucket = None
+        self._last_usage = {}
+        self._cur_no_change_streak = 0
+        self._tool_counts.clear()
+        self._compact_count = 0
+        self._guide_write_count = 0
+        self._playbook_update_count = 0
+        self._step_metrics.clear()
+        self._update_events.clear()
+        self._analytics_cache_key = None
+        self._analytics_cache = None
+
+    def _sync_events(self) -> None:
+        path = self.root / "artifacts" / "events.jsonl"
+        try:
+            stat = path.stat()
+        except OSError:
+            return
+        with self._lock:
+            if (
+                self._events_path != path
+                or self._events_inode != stat.st_ino
+                or stat.st_size < self._events_offset
+            ):
+                self._reset_event_state(path)
+                self._events_inode = stat.st_ino
+            if stat.st_size == self._events_offset:
+                return
+            try:
+                with path.open("rb") as stream:
+                    stream.seek(self._events_offset)
+                    chunk = stream.read()
+            except OSError:
+                return
+            if not chunk:
+                return
+            last_newline = chunk.rfind(b"\n")
+            if last_newline < 0:
+                return
+            complete = chunk[: last_newline + 1]
+            self._events_offset += len(complete)
+            for raw_line in complete.splitlines():
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(event, dict):
+                    self._apply_event(event)
+            self._analytics_cache_key = None
+
+    def _update_screen_size(self, observations: Any) -> None:
+        if not isinstance(observations, list):
+            return
+        for obs in observations:
+            if not isinstance(obs, dict):
+                continue
+            views = obs.get("views")
+            if not isinstance(views, list):
+                continue
+            for view in views:
+                if not isinstance(view, dict):
+                    continue
+                w, h = view.get("width"), view.get("height")
+                if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
+                    self._screen_size = (w, h)
+
+    def _apply_event(self, event: dict[str, Any]) -> None:
+        kind = event.get("event")
+        raw_ts = event.get("ts")
+        if isinstance(raw_ts, (int, float)) and math.isfinite(raw_ts) and raw_ts > 0:
+            self._sim_ts = max(self._sim_ts, float(raw_ts))
+
+        if kind == "evidence_event":
+            self._update_screen_size(event.get("observation"))
+            if event.get("environment") is True:
+                self._decisions += 1
+        elif kind == "model_input":
+            self._update_screen_size(event.get("observation"))
+        elif kind == "fresh_context":
+            if self._decisions > 0:
+                self._compact_count += 1
+                self._update_events.append(
+                    {
+                        "ts": round(self._sim_ts, 1),
+                        "decision": self._decisions,
+                        "kind": "compact",
+                        "label": "上下文压缩交接",
+                        "detail": f"第 {self._compact_count} 次压缩恢复（step #{self._decisions}）",
+                    }
+                )
+        elif kind == "backend_result":
+            usage = event.get("reported_usage")
+            if isinstance(usage, dict):
+                self._last_usage = {
+                    "input_tokens": int(usage.get("input_tokens") or 0),
+                    "cached_tokens": int(usage.get("cached_input_tokens") or 0),
+                    "output_tokens": int(usage.get("output_tokens") or 0),
+                }
+        elif kind == "reasoning_effort_changed":
+            value = event.get("effort")
+            if isinstance(value, str):
+                self._effort = value
+            reason = event.get("reason")
+            if isinstance(reason, str):
+                self._effort_reason = reason
+                if reason == "no_change_streak":
+                    streak = event.get("streak")
+                    self._no_change_streak = int(streak) if isinstance(streak, int) else 2
+                else:
+                    self._no_change_streak = 0
+        elif kind == "tool_started":
+            tool = event.get("tool")
+            args = event.get("arguments")
+            if isinstance(tool, str) and tool:
+                self._tool_counts[tool] += 1
+            call_id = event.get("call_id")
+            if tool in ACTION_TOOLS:
+                self._last_action_tool = str(tool)
+                self._last_tap_bucket = _tap_bucket(tool, args)
+                if isinstance(call_id, str):
+                    self._action_seq += 1
+                    width, height = self._screen_size or (640, 360)
+                    record = {
+                        "seq": self._action_seq,
+                        "call_id": call_id,
+                        "tool": tool,
+                        "arguments": args or {},
+                        "width": width,
+                        "height": height,
+                        "status": "running",
+                        "success": None,
+                        "text": "",
+                        "timestamp": time.time(),
+                    }
+                    self._inflight_actions[call_id] = record
+                    self._recent_actions.append(record)
+            elif tool == "write_guide":
+                self._guide_write_count += 1
+                chars = len(str((args or {}).get("content") or "")) if isinstance(args, dict) else 0
+                self._update_events.append(
+                    {
+                        "ts": round(self._sim_ts, 1),
+                        "decision": self._decisions,
+                        "kind": "guide_write",
+                        "label": "AI 更新 GUIDE.md",
+                        "detail": f"写入 {chars} 字符实机经验（step #{self._decisions}）",
+                    }
+                )
+            elif tool == "save_compact_checkpoint" and isinstance(args, dict) and args.get("guide"):
+                self._guide_write_count += 1
+                chars = len(str(args.get("guide") or ""))
+                self._update_events.append(
+                    {
+                        "ts": round(self._sim_ts, 1),
+                        "decision": self._decisions,
+                        "kind": "guide_write",
+                        "label": "检查点更新 GUIDE.md",
+                        "detail": f"压缩前更新指南 {chars} 字符（step #{self._decisions}）",
+                    }
+                )
+            elif tool == "update_audit_todo" and isinstance(args, dict):
+                todo_id = str(args.get("todo_id") or "")
+                st = str(args.get("status") or "")
+                ev = str(args.get("evidence") or "")[:90]
+                self._update_events.append(
+                    {
+                        "ts": round(self._sim_ts, 1),
+                        "decision": self._decisions,
+                        "kind": "todo_receipt",
+                        "label": f"待办回执 {todo_id} → {st}",
+                        "detail": ev or f"step #{self._decisions}",
+                    }
+                )
+        elif kind == "tool_result":
+            self._update_screen_size(event.get("observation"))
+            call_id = event.get("call_id")
+            if isinstance(call_id, str) and call_id in self._inflight_actions:
+                record = self._inflight_actions.pop(call_id)
+                record["status"] = "completed"
+                record["success"] = event.get("success") is True
+                record["text"] = str(event.get("text") or "")
+                record["finished_at"] = time.time()
+        elif kind == "playbook_updated":
+            self._playbook_update_count += 1
+            op = str(event.get("operation") or "update")
+            chars = int(event.get("chars") or 0)
+            self._update_events.append(
+                {
+                    "ts": round(self._sim_ts, 1),
+                    "decision": self._decisions,
+                    "kind": "playbook",
+                    "label": f"参考攻略更新 ({op})",
+                    "detail": f"当前 {chars} 字符",
+                }
+            )
+        elif kind == "cloudphone_step":
+            latency = float(event.get("latency_s") or 0.0)
+            if not (isinstance(raw_ts, (int, float)) and raw_ts > 0):
+                self._sim_ts += max(0.4, min(latency, 180.0))
+            changed = event.get("changed")
+            is_changed = changed is not False
+            if changed is False:
+                self._cur_no_change_streak += 1
+            else:
+                self._cur_no_change_streak = 0
+            decision = int(event.get("decision") or self._decisions or (len(self._step_metrics) + 1))
+            self._step_metrics.append(
+                {
+                    "decision": decision,
+                    "ts": round(self._sim_ts, 2),
+                    "tool": self._last_action_tool,
+                    "bucket": self._last_tap_bucket,
+                    "changed": is_changed,
+                    "latency_s": round(max(0.0, latency), 3),
+                    "input_tokens": self._last_usage.get("input_tokens", 0),
+                    "cached_tokens": self._last_usage.get("cached_tokens", 0),
+                    "streak": self._cur_no_change_streak,
+                }
+            )
+            self._last_tap_bucket = None
+
+    def charter(self) -> dict[str, str]:
+        result = _read_dict(self.root / "result.json") or {}
+        manifest = _read_dict(self.root / "manifest.json") or {}
+        base_goal = str(result.get("goal") or manifest.get("goal") or "").strip()
+        focus_goal = ""
+        for command in self.controls.list():
+            kind = str(command.get("kind") or "").lower()
+            if kind == "focus_clear":
+                focus_goal = ""
+            elif kind == "focus_goal":
+                focus_goal = str(command.get("focus") or command.get("text") or "").strip()
+            else:
+                text = str(command.get("text") or "")
+                parsed = parse_focus_goal_text(text)
+                if parsed is not None:
+                    is_clear, val = parsed
+                    focus_goal = "" if is_clear else val
+        effective = compose_effective_goal(base_goal, focus_goal)
+        return {
+            "base_goal": base_goal,
+            "focus_goal": focus_goal,
+            "effective_goal": effective,
+        }
+
+    def goal(self) -> str | None:
+        effective = self.charter()["effective_goal"]
+        return effective or None
+
+    @staticmethod
+    def _window_stats(steps: list[dict[str, Any]]) -> dict[str, Any]:
+        n = len(steps)
+        if not n:
+            return {
+                "steps": 0,
+                "change_rate": 0.0,
+                "dup_tap_rate": 0.0,
+                "wait_rate": 0.0,
+                "avg_latency_s": 0.0,
+                "max_streak": 0,
+                "cache_hit_rate": 0.0,
+                "avg_input_tokens": 0,
+                "steps_per_hr": 0.0,
+            }
+        changed_cnt = sum(1 for s in steps if s["changed"])
+        wait_cnt = sum(1 for s in steps if s["tool"] == "wait")
+        buckets = [s["bucket"] for s in steps if s["bucket"] is not None]
+        dup_rate = (len(buckets) - len(set(buckets))) / len(buckets) if buckets else 0.0
+        total_lat = sum(s["latency_s"] for s in steps)
+        total_in = sum(s["input_tokens"] for s in steps)
+        total_cached = sum(s["cached_tokens"] for s in steps)
+        span_s = max(total_lat, steps[-1]["ts"] - steps[0]["ts"])
+        steps_per_hr = (n * 3600.0 / span_s) if span_s >= 5.0 else 0.0
+        return {
+            "steps": n,
+            "change_rate": round(changed_cnt * 100.0 / n, 1),
+            "dup_tap_rate": round(dup_rate * 100.0, 1),
+            "wait_rate": round(wait_cnt * 100.0 / n, 1),
+            "avg_latency_s": round(total_lat / n, 2),
+            "max_streak": max((s["streak"] for s in steps), default=0),
+            "cache_hit_rate": round(total_cached * 100.0 / total_in, 1) if total_in > 0 else 0.0,
+            "avg_input_tokens": int(round(total_in / n)) if total_in > 0 else 0,
+            "steps_per_hr": round(steps_per_hr, 1),
+        }
+
+    def _load_audits_and_todos(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        auditor_dir = self.root / "artifacts" / "auditor"
+        todos_raw = _read_json(auditor_dir / "todos.json")
+        todos: list[dict[str, Any]] = []
+        if isinstance(todos_raw, dict) and isinstance(todos_raw.get("items"), list):
+            todos = [item for item in todos_raw["items"] if isinstance(item, dict)]
+        elif isinstance(todos_raw, list):
+            todos = [item for item in todos_raw if isinstance(item, dict)]
+
+        by_audit: dict[str, Counter[str]] = {}
+        for item in todos:
+            aid = str(item.get("audit_id") or "")
+            st = str(item.get("status") or "open")
+            if aid:
+                by_audit.setdefault(aid, Counter())[st] += 1
+
+        audits: list[dict[str, Any]] = []
+        if auditor_dir.is_dir():
+            files = sorted(auditor_dir.glob("audit_*.json"))
+            for path in files[-24:]:
+                data = _read_dict(path)
+                if not data:
+                    continue
+                try:
+                    mtime = path.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+                usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+                directives = data.get("directives") if isinstance(data.get("directives"), list) else []
+                claims = (
+                    data.get("stale_or_wrong_guide_claims")
+                    if isinstance(data.get("stale_or_wrong_guide_claims"), list)
+                    else []
+                )
+                audits.append(
+                    {
+                        "file": path.name,
+                        "ts": round(mtime, 1),
+                        "time_label": datetime.fromtimestamp(mtime).strftime("%H:%M:%S") if mtime else "",
+                        "model": data.get("model") or "",
+                        "harness": data.get("harness") or usage.get("harness") or "api",
+                        "latency_s": usage.get("latency_s"),
+                        "diagnosis": str(data.get("diagnosis") or ""),
+                        "claims_count": len(claims),
+                        "claims": [str(c) for c in claims[:4]],
+                        "directives": [str(d) for d in directives],
+                    }
+                )
+        return audits, todos
+
+    def _build_analytics(self) -> dict[str, Any]:
+        auditor_dir = self.root / "artifacts" / "auditor"
+        try:
+            auditor_mtime = auditor_dir.stat().st_mtime_ns
+        except OSError:
+            auditor_mtime = -1
+        todos_path = auditor_dir / "todos.json"
+        try:
+            todos_mtime = todos_path.stat().st_mtime_ns
+        except OSError:
+            todos_mtime = -1
+
+        with self._lock:
+            cache_key = (len(self._step_metrics), len(self._update_events), auditor_mtime, todos_mtime)
+            if self._analytics_cache_key == cache_key and self._analytics_cache is not None:
+                return self._analytics_cache
+            steps = list(self._step_metrics)
+            updates = list(self._update_events)
+            tool_counts = dict(self._tool_counts)
+            compact_count = self._compact_count
+            guide_writes = self._guide_write_count
+            playbook_updates = self._playbook_update_count
+            cur_streak = self._no_change_streak
+
+        audits, todos = self._load_audits_and_todos()
+        todo_status_counts = Counter(str(t.get("status") or "open") for t in todos)
+
+        overall = self._window_stats(steps)
+        recent_n = min(40, len(steps))
+        recent_steps = steps[-recent_n:] if recent_n else []
+        prior_steps = steps[max(0, len(steps) - recent_n - 80) : len(steps) - recent_n] if len(steps) > recent_n else []
+        recent = self._window_stats(recent_steps)
+        baseline = self._window_stats(prior_steps) if len(prior_steps) >= 8 else None
+
+        deltas: dict[str, float | None] = {
+            "change_rate": round(recent["change_rate"] - baseline["change_rate"], 1) if baseline else None,
+            "dup_tap_rate": round(recent["dup_tap_rate"] - baseline["dup_tap_rate"], 1) if baseline else None,
+            "wait_rate": round(recent["wait_rate"] - baseline["wait_rate"], 1) if baseline else None,
+            "avg_latency_s": round(recent["avg_latency_s"] - baseline["avg_latency_s"], 2) if baseline else None,
+        }
+
+        # Build 1..18 chronological buckets for SVG trend charts
+        series: list[dict[str, Any]] = []
+        if steps:
+            target_buckets = min(16, max(1, int(math.ceil(len(steps) / 6))))
+            chunk_size = max(1, int(math.ceil(len(steps) / target_buckets)))
+            for idx in range(0, len(steps), chunk_size):
+                chunk = steps[idx : idx + chunk_size]
+                w = self._window_stats(chunk)
+                t0, t1 = chunk[0]["ts"], chunk[-1]["ts"]
+                c_audits = sum(1 for a in audits if t0 - 15 <= a["ts"] <= t1 + 15)
+                c_updates = sum(1 for u in updates if u["kind"] in {"guide_write", "playbook"} and t0 <= u["ts"] <= t1)
+                c_compacts = sum(1 for u in updates if u["kind"] == "compact" and t0 <= u["ts"] <= t1)
+                series.append(
+                    {
+                        "label": datetime.fromtimestamp(t1).strftime("%H:%M") if t1 > 1_000_000 else f"#{chunk[-1]['decision']}",
+                        "range": f"#{chunk[0]['decision']}–#{chunk[-1]['decision']}",
+                        "steps": w["steps"],
+                        "change_rate": w["change_rate"],
+                        "dup_tap_rate": w["dup_tap_rate"],
+                        "wait_rate": w["wait_rate"],
+                        "avg_latency_s": w["avg_latency_s"],
+                        "max_streak": w["max_streak"],
+                        "audits": c_audits,
+                        "updates": c_updates,
+                        "compacts": c_compacts,
+                    }
+                )
+
+        # Deterministic evolution verdict (优化 / 平稳 / 波动 / 劣化)
+        reasons: list[str] = []
+        if len(steps) < 10:
+            level = "warming"
+            headline = "启动采集中（样本积累后自动对比演进趋势）"
+            reasons.append(f"已完成 {len(steps)} 步操作，持续记录画面推进与知识更新")
+        else:
+            bad_signals = 0
+            good_signals = 0
+            if cur_streak >= 4 or recent["change_rate"] < 35.0:
+                bad_signals += 2
+                reasons.append(f"近期有效画面变化率偏低 ({recent['change_rate']}%)")
+            elif recent["change_rate"] >= 62.0:
+                good_signals += 1
+                reasons.append(f"近期有效画面推进率良好 ({recent['change_rate']}%)")
+
+            if recent["dup_tap_rate"] >= 72.0:
+                bad_signals += 1
+                reasons.append(f"重复点击偏高 ({recent['dup_tap_rate']}%)，存在局部面板循环")
+            elif deltas["dup_tap_rate"] is not None and deltas["dup_tap_rate"] <= -6.0:
+                good_signals += 1
+                reasons.append(f"重复点击较前序下降 {abs(deltas['dup_tap_rate'])}%")
+
+            if deltas["change_rate"] is not None:
+                if deltas["change_rate"] >= 5.0:
+                    good_signals += 1
+                    reasons.append(f"推进效率较前序提升 +{deltas['change_rate']}%")
+                elif deltas["change_rate"] <= -12.0:
+                    bad_signals += 1
+                    reasons.append(f"推进效率较前序下滑 {deltas['change_rate']}%")
+
+            if recent["wait_rate"] >= 60.0:
+                bad_signals += 1
+                reasons.append(f"空等比例偏高 ({recent['wait_rate']}%)")
+
+            verified_cnt = todo_status_counts.get("verified", 0)
+            if verified_cnt > 0:
+                good_signals += 1
+                reasons.append(f"System-2 待办累计已验收 {verified_cnt} 项")
+
+            if bad_signals >= 2:
+                level = "degrading"
+                headline = "检测到局部卡滞或劣化趋势，建议关注循环/弹窗"
+            elif bad_signals == 1 and good_signals == 0:
+                level = "watch"
+                headline = "局部存在重复点击或等待波动，持续观察"
+            elif good_signals >= 2 and bad_signals == 0:
+                level = "optimizing"
+                headline = "系统良性演进中（画面有效推进稳定，经验持续沉淀）"
+            else:
+                level = "steady"
+                headline = "系统平稳运行中"
+
+        # Merge audit milestones + update events into unified reverse-chronological evolution feed
+        evolution_feed: list[dict[str, Any]] = []
+        for a in audits:
+            evolution_feed.append(
+                {
+                    "ts": a["ts"],
+                    "time_label": a["time_label"],
+                    "kind": "system2_audit",
+                    "label": f"System-2 战略巡检 ({a['harness']} · {a['model']})",
+                    "detail": a["diagnosis"],
+                    "claims": a["claims"],
+                    "directives": a["directives"],
+                    "latency_s": a["latency_s"],
+                }
+            )
+        for u in updates:
+            ts_val = float(u.get("ts") or 0)
+            evolution_feed.append(
+                {
+                    "ts": ts_val,
+                    "time_label": datetime.fromtimestamp(ts_val).strftime("%H:%M:%S") if ts_val > 1_000_000 else f"#{u.get('decision', 0)}",
+                    "kind": u["kind"],
+                    "label": u["label"],
+                    "detail": u["detail"],
+                }
+            )
+        evolution_feed.sort(key=lambda item: item.get("ts") or 0, reverse=True)
+
+        analytics = {
+            "verdict": {
+                "level": level,
+                "headline": headline,
+                "reasons": reasons[:4],
+            },
+            "overall": overall,
+            "recent": recent,
+            "baseline": baseline,
+            "deltas": deltas,
+            "counts": {
+                "audits": len(audits),
+                "todos_total": len(todos),
+                "todos_verified": todo_status_counts.get("verified", 0),
+                "todos_active": sum(todo_status_counts.get(k, 0) for k in ("open", "in_progress", "deferred")),
+                "todos_blocked": todo_status_counts.get("blocked", 0),
+                "guide_writes": guide_writes,
+                "playbook_updates": playbook_updates,
+                "compacts": compact_count,
+                "inspects": tool_counts.get("inspect", 0),
+                "long_press": tool_counts.get("long_press", 0) + tool_counts.get("long_press_drag", 0),
+            },
+            "series": series,
+            "evolution_feed": evolution_feed[:50],
+            "audits": list(reversed(audits[-10:])),
+        }
+        with self._lock:
+            self._analytics_cache_key = cache_key
+            self._analytics_cache = analytics
+        return analytics
+
+    def documents_snapshot(self) -> dict[str, Any]:
+        root = self.root
+        guide_text, guide_mtime = _read_text_with_mtime(
+            (
+                root / "transport" / "visible" / "GUIDE.md",
+                root / "artifacts" / "context" / "GUIDE.md",
+            )
+        )
+        working_text, working_mtime = _read_text_with_mtime(
+            (
+                root / "transport" / "visible" / "WORKING.md",
+                root / "artifacts" / "context" / "WORKING.md",
+            )
+        )
+        pb = Playbook.for_run(self.run_container)
+        playbook_text = pb.read()
+        playbook_mtime: float | None = None
+        for candidate in pb.paths:
+            try:
+                if candidate.is_file():
+                    playbook_mtime = candidate.stat().st_mtime
+                    break
+            except OSError:
+                continue
+
+        _, todos = self._load_audits_and_todos()
+        return {
+            "guide": {
+                "content": guide_text,
+                "chars": len(guide_text),
+                "updated_at": guide_mtime,
+            },
+            "working": {
+                "content": working_text,
+                "chars": len(working_text),
+                "updated_at": working_mtime,
+            },
+            "playbook": {
+                "content": playbook_text,
+                "chars": len(playbook_text),
+                "max_chars": MAX_PLAYBOOK_CHARS,
+                "updated_at": playbook_mtime,
+            },
+            "todos": list(reversed(todos)),
+            "charter": self.charter(),
+        }
+
+    def snapshot(self, *, live_info: dict[str, Any] | None = None) -> dict[str, Any]:
+        root = self.root
+        self._sync_events()
+        result = _read_dict(root / "result.json") or {}
+        manifest = _read_dict(root / "manifest.json") or {}
+        latest = self.latest_image()
+        if result:
+            if result.get("completed"):
+                status = "completed"
+            elif result.get("finished"):
+                status = "finished"
+            elif result.get("error"):
+                status = "failed"
+            else:
+                status = "running"
+        elif (root / "transport").exists():
+            status = "running"
+        else:
+            status = "waiting"
+        commands = self.controls.list()[-80:]
+        with self._lock:
+            effort = self._effort or manifest.get("effort") or result.get("effort")
+            effort_reason = self._effort_reason
+            no_change_streak = self._no_change_streak
+            decisions = result.get("decisions")
+            if decisions is None:
+                decisions = self._decisions
+            screen_size = self._screen_size
+            recent_actions = [dict(item) for item in self._recent_actions]
+        timeline = self.timeline()
+        if effort == "low":
+            timeline = [item for item in timeline if item.get("kind") != "reasoning"]
+        docs = self.documents_snapshot()
+        analytics = self._build_analytics()
+        return {
+            "status": status,
+            "run_dir": str(root),
+            "goal": docs["charter"]["effective_goal"] or None,
+            "charter": docs["charter"],
+            "model": manifest.get("model") or result.get("model"),
+            "effort": effort,
+            "effort_reason": effort_reason,
+            "no_change_streak": no_change_streak,
+            "decisions": decisions,
+            "finished": result.get("finished"),
+            "completed": result.get("completed"),
+            "error": result.get("error"),
+            "screen_size": (
+                {"width": screen_size[0], "height": screen_size[1]}
+                if screen_size is not None
+                else None
+            ),
+            "live": live_info,
+            "recent_actions": recent_actions,
+            "latest_image": latest.name if latest else None,
+            "latest_image_mtime": latest.stat().st_mtime_ns if latest else None,
+            "timeline": timeline,
+            "commands": commands,
+            "guide": docs["guide"]["content"],
+            "working": docs["working"]["content"],
+            "playbook": docs["playbook"]["content"],
+            "documents": docs,
+            "analytics": analytics,
+        }
+
+
+class Handler(BaseHTTPRequestHandler):
+    state: RunState
+    live: LiveCapture | None
+    capture_mode: str
+    auth_user = b"vista"
+    auth_password = b""
+
+    def _require_auth(self) -> bool:
+        if not self.auth_password:
+            return True
+        # The tunnel edge appends its protocol even if the visitor supplies a header.
+        forwarded = self.headers.get_all("X-Forwarded-Proto", ())
+        if any(proto.strip().lower() != "https" for value in forwarded for proto in value.split(",")):
+            self._send_json({"ok": False, "message": "Use HTTPS for the public console"}, HTTPStatus.FORBIDDEN)
+            return False
+
+        scheme, _, token = self.headers.get("Authorization", "").partition(" ")
+        if scheme.lower() == "basic" and token:
+            try:
+                decoded = base64.b64decode(token.strip(), validate=True)
+            except ValueError:
+                pass
+            else:
+                user, separator, password = decoded.partition(b":")
+                valid_user = hmac.compare_digest(user, self.auth_user)
+                valid_password = hmac.compare_digest(password, self.auth_password)
+                if separator and valid_user and valid_password:
+                    return True
+
+        self.send_response(HTTPStatus.UNAUTHORIZED)
+        self.send_header("WWW-Authenticate", 'Basic realm="VISTA Live Console", charset="UTF-8"')
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.close_connection = True
+        self.end_headers()
+        return False
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path != "/healthz" and not self._require_auth():
+            return
+        if parsed.path == "/api/state":
+            if self.live is not None:
+                self.live.touch_viewer()
+            live_info = {
+                "mode": self.capture_mode,
+                **(self.live.status() if self.live is not None else {}),
+            }
+            payload = json.dumps(
+                self.state.snapshot(live_info=live_info),
+                ensure_ascii=False,
+            ).encode("utf-8")
+            self._send_bytes(payload, "application/json; charset=utf-8")
+            return
+        if parsed.path == "/live.jpg":
+            if self.live is None:
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            frame, _updated, _error = self.live.latest()
+            if not frame:
+                self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
+                return
+            self._send_bytes(frame, "image/jpeg")
+            return
+        if parsed.path == "/stream.mjpg":
+            self._stream_mjpeg()
+            return
+        if parsed.path == "/latest.png":
+            latest = self.state.latest_image()
+            if latest is None:
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            try:
+                payload = latest.read_bytes()
+            except OSError:
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            self._send_bytes(payload, ARTIFACT_IMAGE_MIME_TYPES[latest.suffix.lower()])
+            return
+        if parsed.path == "/healthz":
+            self._send_bytes(b"ok\n", "text/plain; charset=utf-8")
+            return
+        if parsed.path != "/":
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        self._send_bytes(INDEX_HTML.encode("utf-8"), "text/html; charset=utf-8")
+
+    def _handle_structured_action(self, action: str, payload: dict[str, Any], raw_len: int) -> bool:
+        if action in {"playbook_replace", "playbook_append", "playbook_clear"}:
+            op = action.removeprefix("playbook_")
+            content = str(payload.get("content") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+            if op in {"replace", "append"} and not content:
+                self._send_json({"ok": False, "message": "参考攻略内容不能为空"}, HTTPStatus.BAD_REQUEST)
+                return True
+            if len(content) > MAX_PLAYBOOK_CHARS:
+                self._send_json(
+                    {"ok": False, "message": f"超过最大长度限制（最多 {MAX_PLAYBOOK_CHARS} 字符）"},
+                    HTTPStatus.BAD_REQUEST,
+                )
+                return True
+            pb = Playbook.for_run(self.state.run_container)
+            try:
+                updated = pb.update(op, content)  # type: ignore[arg-type]
+            except (OSError, ValueError) as exc:
+                self._send_json({"ok": False, "message": f"保存失败：{exc}"}, HTTPStatus.BAD_REQUEST)
+                return True
+            summary_text = (
+                "清空参考攻略"
+                if op == "clear"
+                else f"{'替换' if op == 'replace' else '追加'}参考攻略（当前 {len(updated)} 字符）"
+            )
+            record = self.state.controls.append(
+                "playbook",
+                summary_text,
+                operation=op,
+                content=content if op != "clear" else "",
+            )
+            self._send_json(
+                {
+                    "ok": True,
+                    "message": f"已立即更新 PLAYBOOK.md（{len(updated)} 字符），并将在下一回合同步给模型。",
+                    "record": record,
+                    "chars": len(updated),
+                }
+            )
+            return True
+
+        if raw_len > MAX_COMMAND_BYTES:
+            self._send_json({"ok": False, "message": "输入内容过长"}, HTTPStatus.BAD_REQUEST)
+            return True
+
+        if action == "nudge":
+            text = str(payload.get("text") or "").strip()
+            if not text:
+                self._send_json({"ok": False, "message": "请输入临时微调提示内容"}, HTTPStatus.BAD_REQUEST)
+                return True
+            record = self.state.controls.append("instruction", text)
+            self._send_json(
+                {
+                    "ok": True,
+                    "message": "临时微调提示已发送（单轮暂态生效，不影响顶层安全总纲）。",
+                    "record": record,
+                }
+            )
+            return True
+
+        if action == "focus_set":
+            focus = str(payload.get("text") or payload.get("focus") or "").strip()
+            if not focus:
+                self._send_json({"ok": False, "message": "请输入阶段侧重目标内容"}, HTTPStatus.BAD_REQUEST)
+                return True
+            record = self.state.controls.append("focus_goal", f"阶段侧重：{focus}", focus=focus)
+            self._send_json(
+                {
+                    "ok": True,
+                    "message": "阶段侧重已启用（暂态附加在安全总纲之下，随时可一键清除）。",
+                    "record": record,
+                }
+            )
+            return True
+
+        if action == "focus_clear":
+            record = self.state.controls.append("focus_clear", "清除阶段侧重，恢复默认安全总纲")
+            self._send_json(
+                {
+                    "ok": True,
+                    "message": "已清除阶段侧重，恢复默认顶层总纲。",
+                    "record": record,
+                }
+            )
+            return True
+
+        if action == "stop":
+            record = self.state.controls.append("stop", "用户通过控制台请求停止实例")
+            self._send_json({"ok": True, "message": "停止请求已排队，当前回合完成后安全退出。", "record": record})
+            return True
+
+        return False
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path != "/api/command":
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        if not self._require_auth():
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > MAX_PLAYBOOK_REQUEST_BYTES:
+            self._send_json({"ok": False, "message": "无效的请求长度"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json({"ok": False, "message": "无法解析请求内容"}, HTTPStatus.BAD_REQUEST)
+            return
+        if not isinstance(payload, dict):
+            self._send_json({"ok": False, "message": "请求格式无效"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        action = str(payload.get("action") or "").strip().lower()
+        if action and self._handle_structured_action(action, payload, length):
+            return
+
+        # Backward-compatible text payload handling
+        text = str(payload.get("text", "")).strip()
+        if not text:
+            self._send_json({"ok": False, "message": "内容不能为空"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            playbook_command = parse_playbook_command(text)
+        except ValueError:
+            self._send_json(
+                {"ok": False, "message": f"{PLAYBOOK_USAGE}（最多 {MAX_PLAYBOOK_CHARS} 字符）"},
+                HTTPStatus.BAD_REQUEST,
+            )
+            return
+        if playbook_command is not None:
+            record = self.state.controls.append("playbook", text)
+            self._send_json({"ok": True, "message": "参考攻略更新已排队，将在下一回合处理。", "record": record})
+            return
+        if length > MAX_COMMAND_BYTES:
+            self._send_json({"ok": False, "message": "输入内容过长"}, HTTPStatus.BAD_REQUEST)
+            return
+        lower = text.lower()
+        if lower == "/goal" or lower.startswith("/goal "):
+            parsed_focus = parse_focus_goal_text(text)
+            if parsed_focus is None:
+                self._send_json({"ok": False, "message": "请在阶段侧重中输入具体内容"}, HTTPStatus.BAD_REQUEST)
+                return
+            is_clear, focus_val = parsed_focus
+            if is_clear:
+                record = self.state.controls.append("focus_clear", text)
+                self._send_json({"ok": True, "message": "已清除阶段侧重，恢复默认安全总纲。", "record": record})
+            else:
+                record = self.state.controls.append("focus_goal", text, focus=focus_val)
+                self._send_json({"ok": True, "message": "暂态阶段侧重已排队（不覆盖顶层安全总纲）。", "record": record})
+            return
+        if lower == "/stop":
+            record = self.state.controls.append("stop", text)
+            self._send_json({"ok": True, "message": "停止请求已排队，当前回合结束后停止。", "record": record})
+            return
+        if lower.startswith("/instruct "):
+            text = text[10:].strip()
+        record = self.state.controls.append("instruction", text)
+        self._send_json({"ok": True, "message": "临时提示已排队（单轮暂态生效，不覆盖安全总纲）。", "record": record})
+
+    def _stream_mjpeg(self) -> None:
+        if self.live is None:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        last_seq = -1
+        try:
+            while not self.live._stop.is_set():
+                frame, seq, _updated, _error = self.live.wait_next(last_seq, timeout=1.0)
+                if frame and seq != last_seq:
+                    last_seq = seq
+                    self.wfile.write(b"--frame\r\n")
+                    self.wfile.write(b"Content-Type: image/jpeg\r\n")
+                    self.wfile.write(f"Content-Length: {len(frame)}\r\n\r\n".encode("ascii"))
+                    self.wfile.write(frame)
+                    self.wfile.write(b"\r\n")
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+
+    def _send_json(self, payload: dict[str, Any], status: HTTPStatus = HTTPStatus.OK) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_bytes(self, payload: bytes, content_type: str) -> None:
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, _format: str, *_args: Any) -> None:
+        return
+
+
+INDEX_HTML = r'''<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VISTA 智能托管控制台</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg:#0a0f15; --panel:#111923; --panel2:#16202c; --panel3:#1c2938;
+      --line:#243447; --line2:#2f445c; --text:#e6edf3; --muted:#8ba0b6;
+      --accent:#38bdf8; --accent2:#0284c7; --thought:#bae6fd; --action:#fbbf24;
+      --ok:#34d399; --warn:#f59e0b; --err:#f87171; --tap:#fb7185; --purple:#a78bfa;
+    }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--text); font:13.5px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
+    header { position:sticky; top:0; z-index:10; display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:9px 16px; background:rgba(10,15,21,.96); border-bottom:1px solid var(--line); backdrop-filter:blur(8px); }
+    header h1 { margin:0 4px 0 0; font-size:16px; font-weight:700; letter-spacing:.02em; display:flex; align-items:center; gap:7px; }
+    .dot { width:8px; height:8px; border-radius:50%; background:var(--ok); box-shadow:0 0 8px var(--ok); }
+    .pill { padding:3px 10px; border:1px solid var(--line); border-radius:999px; color:var(--muted); font-size:12px; max-width:34vw; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; background:var(--panel); }
+    .pill.running { color:var(--accent); border-color:#1e4e68; background:#0d2231; }
+    .pill.completed { color:var(--ok); border-color:#1f5742; }
+    .pill.failed { color:var(--err); border-color:#682828; }
+    .pill.live { color:#6ee7b7; border-color:#1f5f43; background:#0d281d; }
+    .pill.verdict-optimizing { color:#6ee7b7; border-color:#1f6346; background:#0e2a1e; }
+    .pill.verdict-steady, .pill.verdict-warming { color:#93c5fd; border-color:#1e4770; background:#0f2136; }
+    .pill.verdict-watch { color:#fcd34d; border-color:#6b4e16; background:#2b200b; }
+    .pill.verdict-degrading { color:#fca5a5; border-color:#782828; background:#311113; }
+    .spacer { flex:1; }
+
+    main { display:grid; grid-template-columns:minmax(360px, 48%) minmax(420px, 1fr); gap:12px; padding:12px; height:calc(100vh - 54px); }
+    .panel { min-height:0; background:var(--panel); border:1px solid var(--line); border-radius:12px; overflow:hidden; display:flex; flex-direction:column; }
+    .panelHead { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 12px; border-bottom:1px solid var(--line); background:#0e151e; }
+    .panelHead h2 { margin:0; font-size:12px; font-weight:600; letter-spacing:.06em; color:var(--muted); }
+    .headRight { display:flex; gap:6px; align-items:center; font-size:11.5px; color:var(--muted); }
+
+    /* Left screen pane */
+    #actionBar { display:flex; align-items:center; gap:10px; padding:8px 12px; background:#0e1620; border-bottom:1px solid var(--line); min-height:38px; }
+    .actionBadge { padding:3px 9px; border-radius:6px; font-weight:700; font-size:11.5px; letter-spacing:.04em; background:#233244; color:var(--action); white-space:nowrap; }
+    .actionBadge.running { background:#4b2d0a; color:#ffd166; animation:pulseBadge 1.1s ease-in-out infinite; }
+    .actionBadge.tap { background:#4c1727; color:#ff758f; }
+    .actionBadge.long_press, .actionBadge.long_press_drag { background:#4f2a10; color:#ffb703; }
+    .actionBadge.swipe { background:#183a4a; color:#38bdf8; }
+    .actionBadge.text, .actionBadge.key { background:#2b234d; color:#c8b6ff; }
+    .actionBadge.wait { background:#232c36; color:#9eb2c7; }
+    .actionDetail { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12px; color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
+    .actionMeta { font-size:11px; color:var(--muted); white-space:nowrap; }
+    @keyframes pulseBadge { 0%,100% { opacity:1; } 50% { opacity:.55; } }
+    #screenWrap { position:relative; flex:1; min-height:0; display:flex; align-items:center; justify-content:center; padding:10px; background:#06090d; overflow:hidden; }
+    #stage { position:relative; display:inline-flex; max-width:100%; max-height:100%; align-items:center; justify-content:center; }
+    #stream { display:block; max-width:100%; max-height:calc(100vh - 210px); width:auto; height:auto; border-radius:6px; background:#000; box-shadow:0 8px 28px rgba(0,0,0,.55); }
+    #overlay { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; overflow:visible; }
+    #actionHud { position:absolute; left:50%; bottom:16px; transform:translateX(-50%); padding:6px 14px; border-radius:999px; background:rgba(10,15,21,.88); border:1.5px solid var(--action); color:#fff; font-weight:600; font-size:12.5px; box-shadow:0 6px 20px rgba(0,0,0,.6); pointer-events:none; backdrop-filter:blur(6px); white-space:nowrap; max-width:92%; overflow:hidden; text-overflow:ellipsis; }
+    #recentStrip { display:flex; gap:6px; padding:7px 10px; overflow-x:auto; border-top:1px solid var(--line); background:#0d141c; }
+    .chip { padding:3px 8px; border-radius:6px; font-size:11px; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; background:#16202c; border:1px solid var(--line); color:var(--muted); white-space:nowrap; }
+    .chip.latest { color:#fff; border-color:var(--tap); background:#311621; }
+    .chip.failed { border-color:var(--err); color:var(--err); }
+    .tapPulse { transform-box:fill-box; transform-origin:center; animation:tapRipple 1.4s ease-out infinite; }
+    @keyframes tapRipple { 0% { transform:scale(.75); opacity:.95; } 100% { transform:scale(2.1); opacity:0; } }
+
+    /* Right workspace tabs */
+    #right { display:flex; flex-direction:column; }
+    .mainTabs { display:flex; gap:4px; padding:7px 10px; background:#0d141c; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+    .tabBtn { background:transparent; color:var(--muted); border:1px solid transparent; border-radius:8px; padding:5px 11px; font-size:12.5px; font-weight:600; cursor:pointer; display:inline-flex; align-items:center; gap:6px; transition:all .14s; }
+    .tabBtn:hover { color:var(--text); background:var(--panel2); }
+    .tabBtn.active { color:#fff; background:var(--panel3); border-color:var(--line2); box-shadow:inset 0 -2px 0 var(--accent); }
+    .tabCount { font-size:10.5px; padding:1px 6px; border-radius:999px; background:#233346; color:#9cc5e8; font-weight:600; }
+    .tabPane { flex:1; min-height:0; overflow:auto; padding:12px; display:none; }
+    .tabPane.active { display:block; }
+
+    /* Analytics & Evolution Tab */
+    .verdictBox { padding:11px 13px; border-radius:10px; border:1px solid var(--line2); background:var(--panel2); margin-bottom:11px; }
+    .verdictBox.optimizing { border-color:#1f6346; background:linear-gradient(135deg,#0d261c,#14202c); }
+    .verdictBox.watch { border-color:#705116; background:linear-gradient(135deg,#281e0b,#14202c); }
+    .verdictBox.degrading { border-color:#782828; background:linear-gradient(135deg,#2e1215,#14202c); }
+    .verdictTitle { font-weight:700; font-size:13.5px; margin-bottom:4px; display:flex; align-items:center; justify-content:space-between; gap:8px; }
+    .verdictReasons { margin:0; padding-left:18px; color:var(--muted); font-size:12px; }
+    .kpiGrid { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:8px; margin-bottom:12px; }
+    .kpiCard { background:var(--panel2); border:1px solid var(--line); border-radius:9px; padding:9px 11px; }
+    .kpiLabel { color:var(--muted); font-size:11px; display:flex; justify-content:space-between; align-items:center; }
+    .kpiVal { font-size:18px; font-weight:700; margin:3px 0 2px; font-variant-numeric:tabular-nums; }
+    .kpiSub { font-size:11px; color:var(--muted); display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+    .delta { font-size:11px; font-weight:600; padding:1px 5px; border-radius:4px; }
+    .delta.good { color:#6ee7b7; background:#0e2e21; }
+    .delta.bad { color:#fca5a5; background:#361518; }
+    .delta.flat { color:var(--muted); background:#1c2735; }
+
+    .chartCard { background:var(--panel2); border:1px solid var(--line); border-radius:10px; padding:10px 12px; margin-bottom:12px; }
+    .chartHead { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px; }
+    .chartTitle { font-size:12px; font-weight:600; color:var(--text); }
+    .legend { display:flex; gap:10px; flex-wrap:wrap; font-size:11px; color:var(--muted); }
+    .legend span { display:inline-flex; align-items:center; gap:4px; }
+    .swatch { width:9px; height:9px; border-radius:2px; display:inline-block; }
+    .chartSvg { width:100%; height:145px; display:block; overflow:visible; }
+
+    .secTitle { font-size:12px; font-weight:700; color:var(--muted); letter-spacing:.05em; margin:12px 0 8px; display:flex; justify-content:space-between; align-items:center; }
+    .evoItem { background:var(--panel2); border:1px solid var(--line); border-radius:9px; padding:9px 11px; margin-bottom:8px; border-left:3px solid var(--accent); }
+    .evoItem.system2_audit { border-left-color:var(--purple); }
+    .evoItem.guide_write { border-left-color:var(--ok); }
+    .evoItem.playbook { border-left-color:var(--action); }
+    .evoItem.compact { border-left-color:#64748b; }
+    .evoHead { display:flex; justify-content:space-between; gap:8px; font-size:11.5px; font-weight:600; margin-bottom:3px; }
+    .evoTime { color:var(--muted); font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:11px; font-weight:400; }
+    .evoDetail { font-size:12px; color:#cbd5e1; white-space:pre-wrap; overflow-wrap:anywhere; }
+    .evoList { margin:5px 0 0; padding-left:18px; font-size:11.5px; color:var(--muted); }
+
+    /* Documents Tab */
+    .docSubTabs { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:10px; padding-bottom:8px; border-bottom:1px solid var(--line); }
+    .subBtn { background:var(--panel2); color:var(--muted); border:1px solid var(--line); border-radius:7px; padding:5px 10px; font-size:12px; cursor:pointer; font-weight:600; }
+    .subBtn.active { color:#fff; border-color:var(--accent); background:#112a3d; }
+    .noticeBanner { padding:9px 12px; border-radius:9px; font-size:12px; margin-bottom:10px; line-height:1.5; }
+    .noticeBanner.amber { background:#271d0b; border:1px solid #6e4f16; color:#fde68a; }
+    .noticeBanner.blue { background:#0e2235; border:1px solid #1e4d78; color:#bae6fd; }
+    .docToolbar { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px; font-size:11.5px; color:var(--muted); }
+    .mdBody { background:#0c1219; border:1px solid var(--line); border-radius:10px; padding:13px 15px; overflow:auto; font-size:13px; line-height:1.65; color:#dbe6f0; }
+    .mdBody h1, .mdBody h2, .mdBody h3 { color:#fff; margin:14px 0 6px; line-height:1.35; }
+    .mdBody h1 { font-size:16px; border-bottom:1px solid var(--line); padding-bottom:5px; margin-top:2px; }
+    .mdBody h2 { font-size:14.5px; color:#7dd3fc; }
+    .mdBody h3 { font-size:13.5px; color:#fcd34d; }
+    .mdBody p { margin:6px 0; }
+    .mdBody ul, .mdBody ol { margin:5px 0 8px; padding-left:20px; }
+    .mdBody li { margin:3px 0; }
+    .mdBody code { background:#192534; padding:1px 5px; border-radius:4px; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12px; color:#fde68a; }
+    .mdBody strong { color:#fff; }
+    .rawPre { background:#0c1219; border:1px solid var(--line); border-radius:10px; padding:12px; white-space:pre-wrap; overflow-wrap:anywhere; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12px; color:#cbd5e1; margin:0; }
+
+    .pbEditor { width:100%; min-height:280px; resize:vertical; background:#0b1017; color:var(--text); border:1px solid var(--line2); border-radius:10px; padding:12px; font:13px/1.6 ui-monospace,SFMono-Regular,Consolas,"Microsoft YaHei",monospace; outline:none; }
+    .pbEditor:focus { border-color:var(--accent); box-shadow:0 0 0 2px rgba(56,189,248,.16); }
+    .btnRow { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:9px; }
+
+    .todoCard { background:var(--panel2); border:1px solid var(--line); border-radius:9px; padding:9px 11px; margin-bottom:7px; }
+    .todoHead { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:4px; font-size:12px; }
+    .statusTag { padding:2px 7px; border-radius:999px; font-size:11px; font-weight:700; }
+    .statusTag.verified { background:#0e3324; color:#6ee7b7; }
+    .statusTag.open, .statusTag.in_progress { background:#112b42; color:#7dd3fc; }
+    .statusTag.deferred { background:#33250c; color:#fcd34d; }
+    .statusTag.blocked { background:#381518; color:#fca5a5; }
+    .statusTag.superseded { background:#1e2631; color:#94a3b8; }
+
+    /* Timeline items */
+    .item { margin:0 0 9px; padding:9px 11px; background:var(--panel2); border:1px solid var(--line); border-radius:9px; }
+    .item.reasoning { border-left:3px solid var(--thought); }
+    .item.agentMessage { border-left:3px solid var(--action); }
+    .item.dynamicToolCall { border-left:3px solid var(--ok); }
+    .meta { display:flex; gap:8px; align-items:center; margin-bottom:4px; color:var(--muted); font-size:10.5px; text-transform:uppercase; letter-spacing:.06em; }
+    .text { white-space:pre-wrap; overflow-wrap:anywhere; }
+    .tool { color:var(--action); font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12px; overflow-wrap:anywhere; }
+    .empty { color:var(--muted); padding:22px; text-align:center; font-size:12.5px; }
+
+    /* Safe Pure-UI Transient Control Bar */
+    #controlDock { border-top:1px solid var(--line); padding:10px 12px; background:#0d141d; }
+    .modeBar { display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap; margin-bottom:8px; }
+    .modeGroup { display:flex; gap:5px; flex-wrap:wrap; }
+    .modePill { background:var(--panel2); color:var(--muted); border:1px solid var(--line); border-radius:7px; padding:4px 10px; font-size:12px; font-weight:600; cursor:pointer; }
+    .modePill.active { color:#fff; background:#123047; border-color:var(--accent); }
+    .focusStrip { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 10px; border-radius:7px; background:#102538; border:1px solid #1e4b6e; font-size:11.5px; color:#bae6fd; margin-bottom:7px; }
+    #composerInput { width:100%; min-height:42px; max-height:120px; resize:vertical; background:#090e14; color:var(--text); border:1px solid var(--line2); border-radius:8px; padding:8px 10px; font:inherit; outline:none; }
+    #composerInput:focus { border-color:var(--accent); box-shadow:0 0 0 2px rgba(56,189,248,.16); }
+    .composerFoot { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:7px; flex-wrap:wrap; }
+    .safeTag { font-size:11px; color:var(--muted); display:flex; align-items:center; gap:5px; }
+    button.primary { background:var(--accent2); color:#fff; border:0; border-radius:8px; padding:6px 14px; cursor:pointer; font:inherit; font-size:12px; font-weight:600; }
+    button.primary:hover { background:#0369a1; }
+    button.secondary { background:var(--panel3); color:var(--text); border:1px solid var(--line2); border-radius:8px; padding:6px 12px; cursor:pointer; font:inherit; font-size:12px; }
+    button.ghost { background:var(--panel2); border:1px solid var(--line); color:var(--muted); border-radius:7px; padding:4px 9px; font-size:11.5px; cursor:pointer; }
+    button.ghost.active { color:var(--accent); border-color:#2b6b84; }
+    button.danger { background:#3b1419; border:1px solid #7f1d1d; color:#fca5a5; border-radius:7px; padding:4px 10px; font-size:11.5px; cursor:pointer; }
+    button.danger.confirming { background:#b91c1c; color:#fff; font-weight:700; }
+    button:disabled { opacity:.45; cursor:default; }
+    #toast { font-size:11.5px; color:var(--ok); min-height:17px; margin-top:4px; }
+    #toast.err { color:var(--err); }
+
+    @media (max-width: 980px) {
+      main { grid-template-columns:1fr; height:auto; }
+      #screenWrap { min-height:300px; }
+      .tabPane { max-height:62vh; }
+      .kpiGrid { grid-template-columns:repeat(2, minmax(0, 1fr)); }
+    }
+  </style>
+</head>
+<body>
+<header>
+  <h1><span class="dot"></span>VISTA 控制台</h1>
+  <span id="status" class="pill">waiting</span>
+  <span id="liveBadge" class="pill">artifacts</span>
+  <span id="verdictPill" class="pill">演进评估中</span>
+  <span id="model" class="pill">model</span>
+  <span id="decisions" class="pill">0 步</span>
+  <span class="spacer"></span>
+  <span id="updated" style="color:var(--muted);font-size:12px;"></span>
+</header>
+
+<main>
+  <!-- Left: Real-time game stream & overlay -->
+  <section class="panel">
+    <div class="panelHead">
+      <h2>实时云手机画面 &amp; 动作轨迹</h2>
+      <div class="headRight">
+        <span id="resolution"></span>
+        <button id="toggleOverlay" class="ghost active" type="button">轨迹标注: 开</button>
+      </div>
+    </div>
+    <div id="actionBar">
+      <span id="actionBadge" class="actionBadge">IDLE</span>
+      <span id="actionDetail" class="actionDetail">等待模型操作…</span>
+      <span id="actionMeta" class="actionMeta"></span>
+    </div>
+    <div id="screenWrap">
+      <div id="screenEmpty" class="empty">等待画面流…</div>
+      <div id="stage" hidden>
+        <img id="stream" alt="VISTA screen">
+        <svg id="overlay" preserveAspectRatio="none"></svg>
+        <div id="actionHud" hidden></div>
+      </div>
+    </div>
+    <div id="recentStrip"><span class="chip">暂无操作记录</span></div>
+  </section>
+
+  <!-- Right: Tabbed pure-UI workspace + safe transient control dock -->
+  <section class="panel" id="right">
+    <nav class="mainTabs">
+      <button class="tabBtn active" data-tab="trends" type="button">📈 运行趋势 &amp; 演进</button>
+      <button class="tabBtn" data-tab="docs" type="button">📚 核心文档中心 <span id="docBadge" class="tabCount">4</span></button>
+      <button class="tabBtn" data-tab="stream" type="button">⚡ 实时动作流 <span id="streamBadge" class="tabCount">0</span></button>
+    </nav>
+
+    <!-- Tab 1: Health, Trends & System Evolution -->
+    <div id="pane-trends" class="tabPane active">
+      <div id="verdictBox" class="verdictBox">
+        <div class="verdictTitle">
+          <span id="verdictHeadline">正在加载运行健康度与演进对比…</span>
+          <span id="verdictWindowNote" style="font-size:11px;font-weight:400;color:var(--muted);">近40步 vs 前序基线</span>
+        </div>
+        <ul id="verdictReasons" class="verdictReasons"></ul>
+      </div>
+
+      <div class="kpiGrid">
+        <div class="kpiCard">
+          <div class="kpiLabel"><span>有效画面推进率</span><span id="dChange" class="delta flat">—</span></div>
+          <div id="kChange" class="kpiVal">—</div>
+          <div id="kChangeSub" class="kpiSub">全局 —</div>
+        </div>
+        <div class="kpiCard">
+          <div class="kpiLabel"><span>重复点击率 (越低越好)</span><span id="dDup" class="delta flat">—</span></div>
+          <div id="kDup" class="kpiVal">—</div>
+          <div id="kDupSub" class="kpiSub">全局 —</div>
+        </div>
+        <div class="kpiCard">
+          <div class="kpiLabel"><span>空等占比 (Wait)</span><span id="dWait" class="delta flat">—</span></div>
+          <div id="kWait" class="kpiVal">—</div>
+          <div id="kWaitSub" class="kpiSub">全局 —</div>
+        </div>
+        <div class="kpiCard">
+          <div class="kpiLabel"><span>单步耗时 / 推进速率</span><span id="dLat" class="delta flat">—</span></div>
+          <div id="kLat" class="kpiVal">—</div>
+          <div id="kLatSub" class="kpiSub">— 步/小时</div>
+        </div>
+        <div class="kpiCard">
+          <div class="kpiLabel"><span>System-2 战略待办</span></div>
+          <div id="kTodos" class="kpiVal">—</div>
+          <div id="kTodosSub" class="kpiSub">巡检 0 次</div>
+        </div>
+        <div class="kpiCard">
+          <div class="kpiLabel"><span>经验更新 &amp; 缓存命中</span></div>
+          <div id="kUpdates" class="kpiVal">—</div>
+          <div id="kUpdatesSub" class="kpiSub">GUIDE 0 · 压缩 0</div>
+        </div>
+      </div>
+
+      <div class="chartCard">
+        <div class="chartHead">
+          <span class="chartTitle">行为质量随时间演进（观察优化/劣化趋势与系统更新锚点）</span>
+          <div class="legend">
+            <span><i class="swatch" style="background:#34d399"></i>有效推进%</span>
+            <span><i class="swatch" style="background:#fb7185"></i>重复点击%</span>
+            <span><i class="swatch" style="background:#94a3b8"></i>空等%</span>
+            <span><i class="swatch" style="background:#a78bfa;border-radius:50%"></i>S2巡检 / 知识更新</span>
+          </div>
+        </div>
+        <svg id="qualityChart" class="chartSvg" viewBox="0 0 620 145"></svg>
+      </div>
+
+      <div class="chartCard">
+        <div class="chartHead">
+          <span class="chartTitle">单步响应耗时 (秒) &amp; 连续无变化峰值</span>
+          <div class="legend">
+            <span><i class="swatch" style="background:#38bdf8"></i>平均单步耗时(s)</span>
+            <span><i class="swatch" style="background:#f59e0b"></i>窗口最大连卡步数</span>
+          </div>
+        </div>
+        <svg id="latencyChart" class="chartSvg" viewBox="0 0 620 125"></svg>
+      </div>
+
+      <div class="secTitle">
+        <span>系统自更新 &amp; System-2 战略巡检轨迹</span>
+        <span id="evoCount" style="font-weight:400;font-size:11px;"></span>
+      </div>
+      <div id="evoFeed"><div class="empty">暂无系统更新记录</div></div>
+    </div>
+
+    <!-- Tab 2: Core Markdown Documents & Visual Playbook Editor -->
+    <div id="pane-docs" class="tabPane">
+      <div class="docSubTabs">
+        <button class="subBtn active" data-doc="guide" type="button">📘 GUIDE.md (实机经验库)</button>
+        <button class="subBtn" data-doc="working" type="button">📝 WORKING.md (短期记忆)</button>
+        <button class="subBtn" data-doc="playbook" type="button">📖 PLAYBOOK.md (外部参考攻略)</button>
+        <button class="subBtn" data-doc="todos" type="button">✅ 战略待办账本</button>
+        <button class="subBtn" data-doc="charter" type="button">🛡️ 安全总纲 &amp; 侧重</button>
+      </div>
+
+      <!-- GUIDE.md viewer -->
+      <div id="doc-guide" class="docView">
+        <div class="docToolbar">
+          <span>🔒 AI 实机探索验证沉淀的持久知识库（人类只读查看）</span>
+          <div>
+            <span id="guideMeta"></span>
+            <button id="toggleGuideRaw" class="ghost" type="button" style="margin-left:6px;">切换源码视图</button>
+          </div>
+        </div>
+        <div id="guideBody" class="mdBody">暂无 GUIDE.md 内容</div>
+      </div>
+
+      <!-- WORKING.md viewer -->
+      <div id="doc-working" class="docView" hidden>
+        <div class="docToolbar">
+          <span>⏱️ AI 当前上下文短期计划与下一步预期（每次压缩自动交接）</span>
+          <span id="workingMeta"></span>
+        </div>
+        <div id="workingBody" class="mdBody">暂无 WORKING.md 内容</div>
+      </div>
+
+      <!-- PLAYBOOK.md viewer + pure-UI editor -->
+      <div id="doc-playbook" class="docView" hidden>
+        <div class="noticeBanner amber">
+          <b>💡 参考资料定位说明：</b>此处存放网上搜集或人工整理的外部攻略，<b>仅供参考启发，不一定完全准确</b>（可能存在服版本差异、等级未解锁或数值出入）。AI 始终以<b>顶层安全总纲</b>和<b>实机画面验证</b>为准，绝不会用未经证实的参考攻略去推翻实机已验证的 <code>GUIDE.md</code> 结论。
+        </div>
+        <div class="docToolbar">
+          <span id="playbookMeta">当前 0 / 16384 字符</span>
+          <div style="display:flex;gap:6px;">
+            <button id="pbModeRead" class="ghost active" type="button">阅读视图</button>
+            <button id="pbModeEdit" class="ghost" type="button">编辑 / 替换全文</button>
+          </div>
+        </div>
+        <div id="pbReadWrap">
+          <div id="playbookBody" class="mdBody">当前未设置参考攻略，点击右上方「编辑 / 替换全文」可直接粘贴或修改。</div>
+        </div>
+        <div id="pbEditWrap" hidden>
+          <textarea id="pbTextarea" class="pbEditor" placeholder="在此粘贴或编辑参考攻略 Markdown 内容（支持整篇替换保存或追加）…"></textarea>
+          <div class="btnRow">
+            <button id="pbReplaceBtn" class="primary" type="button">整篇替换保存</button>
+            <button id="pbAppendBtn" class="secondary" type="button">作为新段落追加到末尾</button>
+            <span class="spacer"></span>
+            <span id="pbEditCount" style="font-size:11.5px;color:var(--muted);">0 / 16384</span>
+            <button id="pbClearBtn" class="danger" type="button">清空参考攻略</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- TODOS viewer -->
+      <div id="doc-todos" class="docView" hidden>
+        <div class="docToolbar">
+          <span>📋 System-2 战略巡检待办账本与可观察回执（跨上下文压缩持久化）</span>
+          <span id="todosMeta"></span>
+        </div>
+        <div id="todosBody"><div class="empty">暂无战略待办记录</div></div>
+      </div>
+
+      <!-- Charter & Transient Focus viewer -->
+      <div id="doc-charter" class="docView" hidden>
+        <div class="noticeBanner blue">
+          <b>🛡️ 安全保护机制：</b>下方「顶层核心安全总纲」在启动时锁定，Web 界面的任何临时提示或阶段侧重都<b>只做暂态附加，永远不会清空或覆盖安全总纲</b>。
+        </div>
+        <div class="secTitle"><span>🔒 顶层核心安全总纲（只读锁定）</span></div>
+        <pre id="baseGoalBox" class="rawPre"></pre>
+        <div class="secTitle">
+          <span>🎯 当前暂态阶段侧重（可随时清除恢复默认）</span>
+          <button id="clearFocusBtn2" class="ghost" type="button">清除阶段侧重</button>
+        </div>
+        <pre id="focusGoalBox" class="rawPre">当前未设置额外阶段侧重（完全按默认顶层总纲运行）</pre>
+      </div>
+    </div>
+
+    <!-- Tab 3: Live Thought & Action Stream -->
+    <div id="pane-stream" class="tabPane">
+      <div id="timeline"><div class="empty">等待模型事件…</div></div>
+      <div class="secTitle"><span>近期控制台交互记录</span></div>
+      <div id="commands"><div class="empty">暂无人工交互记录</div></div>
+    </div>
+
+    <!-- Bottom Pure-UI Safe Transient Control Dock -->
+    <div id="controlDock">
+      <div id="activeFocusBanner" class="focusStrip" hidden>
+        <span id="activeFocusText" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+        <button id="clearFocusBtn" class="ghost" type="button">恢复默认总纲</button>
+      </div>
+      <div class="modeBar">
+        <div class="modeGroup">
+          <button class="modePill active" data-mode="nudge" type="button">💬 临时微调提示</button>
+          <button class="modePill" data-mode="focus" type="button">🎯 阶段侧重目标</button>
+          <button id="jumpPlaybookBtn" class="modePill" type="button">📖 管理参考攻略</button>
+        </div>
+        <button id="stopBtn" class="danger" type="button" title="安全停止当前运行实例">⏹ 停止实例</button>
+      </div>
+      <textarea id="composerInput" placeholder="输入一次性微调提示（例如：包裹满了先清理一下绑定杂物）… Enter 发送，Shift+Enter 换行"></textarea>
+      <div class="composerFoot">
+        <span id="modeSafetyHint" class="safeTag">🛡️ 单轮暂态参考 · 不修改安全总纲与持久文档（若与实机不符 AI 会以画面为准）</span>
+        <button id="sendBtn" class="primary" type="button">发送临时提示</button>
+      </div>
+      <div id="toast"></div>
+    </div>
+  </section>
+</main>
+
+<!-- Legacy API compatibility note: backend also accepts /playbook for automated tests -->
+<script>
+const $ = (id) => document.getElementById(id);
+let lastArtifactImage = null;
+let lastTimelineSig = '';
+let autoScroll = true;
+let showOverlay = true;
+let guideRawMode = false;
+let pbEditing = false;
+let pbDirty = false;
+let controlMode = 'nudge';
+let stopConfirmTimer = null;
+let stopConfirming = false;
+let latestActions = [];
+let latestState = null;
+let screenSize = { width: 1280, height: 720 };
+let liveLoopTimer = null;
+let liveMode = 'artifacts';
+let liveFps = 1.0;
+
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function fmtTime(epochSec) {
+  if (!epochSec) return '—';
+  return new Date(epochSec * 1000).toLocaleTimeString();
+}
+
+function renderMarkdown(md) {
+  const src = String(md || '').trim();
+  if (!src) return '<div class="empty">暂无内容</div>';
+  const lines = src.replace(/\r\n/g, '\n').split('\n');
+  const out = [];
+  let inList = false;
+  const inline = (s) => esc(s)
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  for (const raw of lines) {
+    const line = raw.trimEnd();
+    const trimmed = line.trim();
+    if (!trimmed) {
+      if (inList) { out.push('</ul>'); inList = false; }
+      continue;
+    }
+    if (trimmed.startsWith('### ')) {
+      if (inList) { out.push('</ul>'); inList = false; }
+      out.push(`<h3>${inline(trimmed.slice(4))}</h3>`);
+    } else if (trimmed.startsWith('## ')) {
+      if (inList) { out.push('</ul>'); inList = false; }
+      out.push(`<h2>${inline(trimmed.slice(3))}</h2>`);
+    } else if (trimmed.startsWith('# ')) {
+      if (inList) { out.push('</ul>'); inList = false; }
+      out.push(`<h1>${inline(trimmed.slice(2))}</h1>`);
+    } else if (/^([-*•]|\d+\.)\s+/.test(trimmed)) {
+      if (!inList) { out.push('<ul>'); inList = true; }
+      out.push(`<li>${inline(trimmed.replace(/^([-*•]|\d+\.)\s+/, ''))}</li>`);
+    } else {
+      if (inList) { out.push('</ul>'); inList = false; }
+      out.push(`<p>${inline(trimmed)}</p>`);
+    }
+  }
+  if (inList) out.push('</ul>');
+  return out.join('');
+}
+
+/* Workspace tabs & document sub-tabs */
+document.querySelectorAll('.tabBtn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const target = btn.dataset.tab;
+    document.querySelectorAll('.tabBtn').forEach((b) => b.classList.toggle('active', b === btn));
+    document.querySelectorAll('.tabPane').forEach((p) => p.classList.toggle('active', p.id === `pane-${target}`));
+  });
+});
+
+function openDocSubTab(docName) {
+  document.querySelectorAll('.tabBtn').forEach((b) => b.classList.toggle('active', b.dataset.tab === 'docs'));
+  document.querySelectorAll('.tabPane').forEach((p) => p.classList.toggle('active', p.id === 'pane-docs'));
+  document.querySelectorAll('.subBtn').forEach((b) => b.classList.toggle('active', b.dataset.doc === docName));
+  document.querySelectorAll('.docView').forEach((v) => { v.hidden = v.id !== `doc-${docName}`; });
+}
+
+document.querySelectorAll('.subBtn').forEach((btn) => {
+  btn.addEventListener('click', () => openDocSubTab(btn.dataset.doc));
+});
+
+$('toggleGuideRaw').addEventListener('click', () => {
+  guideRawMode = !guideRawMode;
+  $('toggleGuideRaw').textContent = guideRawMode ? '切换渲染视图' : '切换源码视图';
+  if (latestState) renderDocuments(latestState);
+});
+
+function setPlaybookEditMode(editing) {
+  pbEditing = editing;
+  $('pbModeRead').classList.toggle('active', !editing);
+  $('pbModeEdit').classList.toggle('active', editing);
+  $('pbReadWrap').hidden = editing;
+  $('pbEditWrap').hidden = !editing;
+  if (editing && !pbDirty && latestState) {
+    const content = latestState.documents?.playbook?.content ?? latestState.playbook ?? '';
+    $('pbTextarea').value = content;
+    updatePbCounter();
+  }
+}
+$('pbModeRead').addEventListener('click', () => setPlaybookEditMode(false));
+$('pbModeEdit').addEventListener('click', () => setPlaybookEditMode(true));
+$('jumpPlaybookBtn').addEventListener('click', () => {
+  openDocSubTab('playbook');
+  setPlaybookEditMode(true);
+  $('pbTextarea').focus();
+});
+
+function updatePbCounter() {
+  const len = $('pbTextarea').value.length;
+  const max = latestState?.documents?.playbook?.max_chars || 16384;
+  $('pbEditCount').textContent = `${len} / ${max}`;
+  $('pbEditCount').style.color = len > max ? 'var(--err)' : 'var(--muted)';
+}
+$('pbTextarea').addEventListener('input', () => { pbDirty = true; updatePbCounter(); });
+
+async function postAction(payload) {
+  const res = await fetch('/api/command', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return await res.json();
+}
+
+function showToast(msg, isError = false) {
+  const el = $('toast');
+  el.textContent = msg || '';
+  el.className = isError ? 'err' : '';
+}
+
+$('pbReplaceBtn').addEventListener('click', async () => {
+  const content = $('pbTextarea').value.trim();
+  if (!content) { showToast('替换内容不能为空；如需清空请点右侧「清空参考攻略」', true); return; }
+  $('pbReplaceBtn').disabled = true;
+  try {
+    const res = await postAction({ action: 'playbook_replace', content });
+    showToast(res.message, !res.ok);
+    if (res.ok) { pbDirty = false; setPlaybookEditMode(false); await tick(); }
+  } catch (e) { showToast('保存失败：' + e, true); }
+  finally { $('pbReplaceBtn').disabled = false; }
+});
+
+$('pbAppendBtn').addEventListener('click', async () => {
+  const content = $('pbTextarea').value.trim();
+  if (!content) { showToast('请输入要追加的段落内容', true); return; }
+  $('pbAppendBtn').disabled = true;
+  try {
+    const res = await postAction({ action: 'playbook_append', content });
+    showToast(res.message, !res.ok);
+    if (res.ok) { pbDirty = false; setPlaybookEditMode(false); await tick(); }
+  } catch (e) { showToast('追加失败：' + e, true); }
+  finally { $('pbAppendBtn').disabled = false; }
+});
+
+$('pbClearBtn').addEventListener('click', async () => {
+  if (!confirm('确认清空 PLAYBOOK.md 参考攻略吗？（不影响顶层安全总纲和 GUIDE.md 实机经验）')) return;
+  $('pbClearBtn').disabled = true;
+  try {
+    const res = await postAction({ action: 'playbook_clear' });
+    showToast(res.message, !res.ok);
+    if (res.ok) { $('pbTextarea').value = ''; pbDirty = false; updatePbCounter(); setPlaybookEditMode(false); await tick(); }
+  } catch (e) { showToast('清空失败：' + e, true); }
+  finally { $('pbClearBtn').disabled = false; }
+});
+
+/* Control Dock Modes */
+document.querySelectorAll('.modePill[data-mode]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    controlMode = btn.dataset.mode;
+    document.querySelectorAll('.modePill[data-mode]').forEach((b) => b.classList.toggle('active', b === btn));
+    if (controlMode === 'nudge') {
+      $('composerInput').placeholder = '输入一次性微调提示（例如：包裹满了先清理一下绑定杂物）… Enter 发送，Shift+Enter 换行';
+      $('modeSafetyHint').textContent = '🛡️ 单轮暂态参考 · 不修改安全总纲与持久文档（若与实机不符 AI 会以画面为准）';
+      $('sendBtn').textContent = '发送临时提示';
+    } else {
+      $('composerInput').placeholder = '输入近期阶段侧重方向（例如：接下来半小时优先把日常宝图和五环清完）…';
+      $('modeSafetyHint').textContent = '🛡️ 暂态附加在安全总纲之下 · 绝不覆盖货币保护红线，可随时一键恢复默认';
+      $('sendBtn').textContent = '设为阶段侧重';
+    }
+    $('composerInput').focus();
+  });
+});
+
+async function clearFocus() {
+  try {
+    const res = await postAction({ action: 'focus_clear' });
+    showToast(res.message, !res.ok);
+    await tick();
+  } catch (e) { showToast('操作失败：' + e, true); }
+}
+$('clearFocusBtn').addEventListener('click', clearFocus);
+$('clearFocusBtn2').addEventListener('click', clearFocus);
+
+$('stopBtn').addEventListener('click', async () => {
+  if (!stopConfirming) {
+    stopConfirming = true;
+    $('stopBtn').textContent = '⚠ 再点一次确认停止';
+    $('stopBtn').classList.add('confirming');
+    clearTimeout(stopConfirmTimer);
+    stopConfirmTimer = setTimeout(() => {
+      stopConfirming = false;
+      $('stopBtn').textContent = '⏹ 停止实例';
+      $('stopBtn').classList.remove('confirming');
+    }, 4000);
+    return;
+  }
+  stopConfirming = false;
+  $('stopBtn').textContent = '⏹ 停止实例';
+  $('stopBtn').classList.remove('confirming');
+  try {
+    const res = await postAction({ action: 'stop' });
+    showToast(res.message, !res.ok);
+  } catch (e) { showToast('停止请求失败：' + e, true); }
+});
+
+async function sendControl() {
+  const input = $('composerInput');
+  const text = input.value.trim();
+  if (!text) return;
+  $('sendBtn').disabled = true;
+  try {
+    const action = controlMode === 'focus' ? 'focus_set' : 'nudge';
+    const res = await postAction({ action, text });
+    showToast(res.message || (res.ok ? '已发送' : '发送失败'), !res.ok);
+    if (res.ok) { input.value = ''; input.style.height = '42px'; await tick(); }
+  } catch (e) { showToast('发送失败：' + e, true); }
+  finally { $('sendBtn').disabled = false; }
+}
+$('sendBtn').addEventListener('click', sendControl);
+$('composerInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendControl(); }
+});
+$('composerInput').addEventListener('input', () => {
+  const el = $('composerInput');
+  el.style.height = '42px';
+  el.style.height = Math.min(el.scrollHeight, 120) + 'px';
+});
+
+/* Left screen overlay */
+const streamPane = $('pane-stream');
+streamPane.addEventListener('scroll', () => {
+  autoScroll = streamPane.scrollTop + streamPane.clientHeight >= streamPane.scrollHeight - 40;
+});
+$('toggleOverlay').addEventListener('click', () => {
+  showOverlay = !showOverlay;
+  $('toggleOverlay').textContent = showOverlay ? '轨迹标注: 开' : '轨迹标注: 关';
+  $('toggleOverlay').classList.toggle('active', showOverlay);
+  renderOverlay(latestActions);
+});
+
+function formatAction(action) {
+  const tool = action.tool || '';
+  const a = action.arguments || {};
+  if (tool === 'tap') return `TAP (${a.x}, ${a.y})${a.duration_ms ? ` · ${a.duration_ms}ms` : ''}`;
+  if (tool === 'long_press') return `LONG_PRESS (${a.x}, ${a.y}) · ${a.duration_ms ?? 900}ms`;
+  if (tool === 'long_press_drag') return `HOLD_DRAG (${a.x1},${a.y1}) ${a.hold_ms ?? 500}ms → (${a.x2},${a.y2})`;
+  if (tool === 'swipe') return `SWIPE (${a.x1},${a.y1}) → (${a.x2},${a.y2})`;
+  if (tool === 'key') return `KEY ${a.key || ''}`;
+  if (tool === 'text') return `TEXT "${a.text || ''}"${a.press_enter ? ' ↵' : ''}`;
+  if (tool === 'wait') return `WAIT ${a.ms ?? 1000}ms`;
+  return `${tool.toUpperCase()} ${JSON.stringify(a)}`;
+}
+
+function renderActionBar(actions, state) {
+  const badge = $('actionBadge');
+  const detail = $('actionDetail');
+  const meta = $('actionMeta');
+  const strip = $('recentStrip');
+  if (!actions || !actions.length) {
+    badge.textContent = 'IDLE';
+    badge.className = 'actionBadge';
+    detail.textContent = '等待模型操作…';
+    meta.textContent = '';
+    strip.innerHTML = '<span class="chip">暂无操作记录</span>';
+    return;
+  }
+  const cur = actions[actions.length - 1];
+  const isRunning = cur.status === 'running';
+  badge.textContent = `#${cur.seq} ${(cur.tool || '').toUpperCase()}${isRunning ? ' · 执行中' : ''}`;
+  badge.className = `actionBadge ${cur.tool || ''} ${isRunning ? 'running' : ''}`;
+  detail.textContent = formatAction(cur);
+  const parts = [];
+  if (cur.status === 'completed') parts.push(cur.success === false ? '✗ 失败' : '✓ 完成');
+  if (state.no_change_streak >= 2) parts.push(`⚠ 连续${state.no_change_streak}步无变化`);
+  meta.textContent = parts.join(' · ');
+
+  strip.innerHTML = actions.slice(-6).reverse().map((act, idx) => {
+    const cls = ['chip', idx === 0 ? 'latest' : '', act.success === false ? 'failed' : ''].filter(Boolean).join(' ');
+    return `<span class="${cls}">#${act.seq} ${esc(formatAction(act))}</span>`;
+  }).join('');
+}
+
+function renderOverlay(actions) {
+  const svg = $('overlay');
+  const hud = $('actionHud');
+  if (!showOverlay || !actions || !actions.length) {
+    svg.innerHTML = '';
+    hud.hidden = true;
+    return;
+  }
+  const latest = actions[actions.length - 1];
+  const w = latest.width || screenSize.width || 1280;
+  const h = latest.height || screenSize.height || 720;
+  svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+
+  const parts = [
+    `<defs>
+      <marker id="arrowHead" markerWidth="10" markerHeight="10" refX="7" refY="3.5" orient="auto">
+        <polygon points="0 0, 8 3.5, 0 7" fill="#38bdf8"></polygon>
+      </marker>
+      <filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+        <feGaussianBlur stdDeviation="2.5" result="blur"></feGaussianBlur>
+        <feMerge><feMergeNode in="blur"></feMergeNode><feMergeNode in="SourceGraphic"></feMergeNode></feMerge>
+      </filter>
+    </defs>`
+  ];
+
+  const history = actions.slice(-4, -1);
+  let prevPt = null;
+  for (let i = 0; i < history.length; i++) {
+    const act = history[i];
+    const a = act.arguments || {};
+    const opacity = 0.28 + i * 0.14;
+    if ((act.tool === 'tap' || act.tool === 'long_press') && typeof a.x === 'number' && typeof a.y === 'number') {
+      const sx = a.x * (w / (act.width || w));
+      const sy = a.y * (h / (act.height || h));
+      if (prevPt) {
+        parts.push(`<line x1="${prevPt[0]}" y1="${prevPt[1]}" x2="${sx}" y2="${sy}" stroke="#fbbf24" stroke-opacity="${opacity * 0.7}" stroke-width="1.5" stroke-dasharray="4 4"></line>`);
+      }
+      parts.push(`<circle cx="${sx}" cy="${sy}" r="8" fill="rgba(251,191,36,0.18)" stroke="#fbbf24" stroke-opacity="${opacity}" stroke-width="1.5"></circle>`);
+      parts.push(`<text x="${sx + 10}" y="${sy - 6}" fill="#fbbf24" fill-opacity="${opacity}" font-size="11" font-family="monospace">#${act.seq}</text>`);
+      prevPt = [sx, sy];
+    }
+  }
+
+  const a = latest.arguments || {};
+  const isRunning = latest.status === 'running';
+  if ((latest.tool === 'tap' || latest.tool === 'long_press') && typeof a.x === 'number' && typeof a.y === 'number') {
+    const x = a.x;
+    const y = a.y;
+    const isLong = latest.tool === 'long_press';
+    const color = isRunning ? '#fbbf24' : (isLong ? '#ffb703' : '#fb7185');
+    if (prevPt) {
+      parts.push(`<line x1="${prevPt[0]}" y1="${prevPt[1]}" x2="${x}" y2="${y}" stroke="${color}" stroke-opacity="0.55" stroke-width="2" stroke-dasharray="5 4"></line>`);
+    }
+    parts.push(`<circle class="tapPulse" cx="${x}" cy="${y}" r="${isLong ? 22 : 18}" fill="none" stroke="${color}" stroke-width="3"></circle>`);
+    parts.push(`<circle cx="${x}" cy="${y}" r="${isLong ? 17 : 14}" fill="${isLong ? 'rgba(255,183,3,0.24)' : 'rgba(251,113,133,0.22)'}" stroke="${color}" stroke-width="2.5" filter="url(#glow)"></circle>`);
+    parts.push(`<line x1="${x - 20}" y1="${y}" x2="${x - 7}" y2="${y}" stroke="#fff" stroke-width="2"></line>`);
+    parts.push(`<line x1="${x + 7}" y1="${y}" x2="${x + 20}" y2="${y}" stroke="#fff" stroke-width="2"></line>`);
+    parts.push(`<line x1="${x}" y1="${y - 20}" x2="${x}" y2="${y - 7}" stroke="#fff" stroke-width="2"></line>`);
+    parts.push(`<line x1="${x}" y1="${y + 7}" x2="${x}" y2="${y + 20}" stroke="#fff" stroke-width="2"></line>`);
+    parts.push(`<circle cx="${x}" cy="${y}" r="3.5" fill="#fff"></circle>`);
+    const label = isLong ? `#${latest.seq} HOLD (${x},${y}) ${a.duration_ms ?? 900}ms` : `#${latest.seq} TAP (${x},${y})`;
+    const boxW = Math.max(106, label.length * 7.4 + 14);
+    const lx = x + 18 + boxW > w ? Math.max(4, x - 18 - boxW) : x + 18;
+    const ly = y - 28 < 4 ? Math.min(h - 24, y + 12) : y - 28;
+    parts.push(`<rect x="${lx}" y="${ly}" width="${boxW}" height="22" rx="5" fill="rgba(10,15,21,0.9)" stroke="${color}" stroke-width="1.5"></rect>`);
+    parts.push(`<text x="${lx + 7}" y="${ly + 15}" fill="#fff" font-size="12" font-weight="700" font-family="monospace">${esc(label)}</text>`);
+    hud.hidden = true;
+  } else if ((latest.tool === 'swipe' || latest.tool === 'long_press_drag') && typeof a.x1 === 'number' && typeof a.y1 === 'number' && typeof a.x2 === 'number' && typeof a.y2 === 'number') {
+    const isHoldDrag = latest.tool === 'long_press_drag';
+    parts.push(`<line x1="${a.x1}" y1="${a.y1}" x2="${a.x2}" y2="${a.y2}" stroke="${isHoldDrag ? '#ffb703' : '#38bdf8'}" stroke-width="4" marker-end="url(#arrowHead)" filter="url(#glow)"></line>`);
+    if (isHoldDrag) {
+      parts.push(`<circle class="tapPulse" cx="${a.x1}" cy="${a.y1}" r="18" fill="none" stroke="#ffb703" stroke-width="2.5"></circle>`);
+    }
+    parts.push(`<circle cx="${a.x1}" cy="${a.y1}" r="${isHoldDrag ? 10 : 7}" fill="${isHoldDrag ? 'rgba(255,183,3,0.4)' : '#fbbf24'}" stroke="#fff" stroke-width="2"></circle>`);
+    parts.push(`<circle cx="${a.x2}" cy="${a.y2}" r="9" fill="rgba(56,189,248,0.35)" stroke="#38bdf8" stroke-width="2.5"></circle>`);
+    hud.textContent = `#${latest.seq} ${formatAction(latest)}`;
+    hud.hidden = false;
+  } else {
+    hud.textContent = `#${latest.seq} ${formatAction(latest)}${isRunning ? ' · 执行中' : ''}`;
+    hud.hidden = false;
+  }
+  svg.innerHTML = parts.join('');
+}
+
+/* SVG Trend Charts & Analytics */
+function setDeltaBadge(el, val, higherIsBetter, suffix = '%') {
+  if (val == null || Number.isNaN(val)) {
+    el.textContent = '基线采集中';
+    el.className = 'delta flat';
+    return;
+  }
+  if (Math.abs(val) < 1.0) {
+    el.textContent = `持平 (${val > 0 ? '+' : ''}${val}${suffix})`;
+    el.className = 'delta flat';
+    return;
+  }
+  const good = higherIsBetter ? val > 0 : val < 0;
+  el.textContent = `${val > 0 ? '↑ +' : '↓ '}${val}${suffix}`;
+  el.className = `delta ${good ? 'good' : 'bad'}`;
+}
+
+function renderQualityChart(series) {
+  const svg = $('qualityChart');
+  if (!series || !series.length) {
+    svg.innerHTML = '<text x="310" y="76" text-anchor="middle" fill="#8ba0b6" font-size="12">等待产生步骤数据后绘制趋势曲线…</text>';
+    return;
+  }
+  const W = 620, H = 145, padL = 34, padR = 14, padT = 18, padB = 24;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const xAt = (i) => series.length === 1 ? padL + plotW / 2 : padL + (i / (series.length - 1)) * plotW;
+  const yAt = (pct) => padT + plotH - (Math.max(0, Math.min(100, pct)) / 100) * plotH;
+
+  const out = [];
+  for (const g of [0, 50, 100]) {
+    const y = yAt(g);
+    out.push(`<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#223142" stroke-dasharray="${g === 50 ? '3 3' : ''}" stroke-width="1"></line>`);
+    out.push(`<text x="${padL - 6}" y="${y + 4}" text-anchor="end" fill="#6f859c" font-size="10">${g}%</text>`);
+  }
+
+  const drawLine = (key, color, width = 2.2) => {
+    const pts = series.map((s, i) => `${xAt(i).toFixed(1)},${yAt(s[key]).toFixed(1)}`);
+    if (pts.length > 1) {
+      out.push(`<polyline fill="none" stroke="${color}" stroke-width="${width}" stroke-linejoin="round" stroke-linecap="round" points="${pts.join(' ')}"></polyline>`);
+    }
+    series.forEach((s, i) => {
+      out.push(`<circle cx="${xAt(i).toFixed(1)}" cy="${yAt(s[key]).toFixed(1)}" r="3" fill="${color}"><title>${esc(s.label)} (${esc(s.range)}): ${s[key]}%</title></circle>`);
+    });
+  };
+
+  drawLine('wait_rate', '#94a3b8', 1.6);
+  drawLine('dup_tap_rate', '#fb7185', 2.0);
+  drawLine('change_rate', '#34d399', 2.4);
+
+  const labelStep = Math.max(1, Math.ceil(series.length / 7));
+  series.forEach((s, i) => {
+    const x = xAt(i);
+    if (i % labelStep === 0 || i === series.length - 1) {
+      out.push(`<text x="${x.toFixed(1)}" y="${H - 6}" text-anchor="middle" fill="#7c93ab" font-size="10">${esc(s.label)}</text>`);
+    }
+    if (s.audits > 0 || s.updates > 0) {
+      const tag = s.audits > 0 ? `S2×${s.audits}` : `更新`;
+      out.push(`<line x1="${x.toFixed(1)}" y1="${padT}" x2="${x.toFixed(1)}" y2="${padT + plotH}" stroke="#a78bfa" stroke-opacity="0.35" stroke-dasharray="2 3"></line>`);
+      out.push(`<circle cx="${x.toFixed(1)}" cy="${padT - 6}" r="4.5" fill="#a78bfa"><title>${esc(s.label)} 触发战略巡检 ${s.audits} 次 / 知识更新 ${s.updates} 次</title></circle>`);
+      out.push(`<text x="${x.toFixed(1)}" y="${padT - 11}" text-anchor="middle" fill="#c4b5fd" font-size="9">${esc(tag)}</text>`);
+    }
+  });
+  svg.innerHTML = out.join('');
+}
+
+function renderLatencyChart(series) {
+  const svg = $('latencyChart');
+  if (!series || !series.length) {
+    svg.innerHTML = '<text x="310" y="66" text-anchor="middle" fill="#8ba0b6" font-size="12">等待耗时数据…</text>';
+    return;
+  }
+  const W = 620, H = 125, padL = 34, padR = 26, padT = 14, padB = 22;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const maxLat = Math.max(10, ...series.map((s) => s.avg_latency_s || 0));
+  const maxStreak = Math.max(4, ...series.map((s) => s.max_streak || 0));
+  const slotW = plotW / series.length;
+  const barW = Math.min(24, Math.max(6, slotW * 0.52));
+
+  const out = [];
+  for (const frac of [0, 0.5, 1]) {
+    const y = padT + plotH - frac * plotH;
+    const val = (frac * maxLat).toFixed(0);
+    out.push(`<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#223142" stroke-width="1"></line>`);
+    out.push(`<text x="${padL - 5}" y="${y + 4}" text-anchor="end" fill="#6f859c" font-size="10">${val}s</text>`);
+  }
+
+  const streakPts = [];
+  const labelStep = Math.max(1, Math.ceil(series.length / 7));
+  series.forEach((s, i) => {
+    const cx = padL + (i + 0.5) * slotW;
+    const bh = Math.max(2, ((s.avg_latency_s || 0) / maxLat) * plotH);
+    const by = padT + plotH - bh;
+    out.push(`<rect x="${(cx - barW / 2).toFixed(1)}" y="${by.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="3" fill="#0284c7" fill-opacity="0.72"><title>${esc(s.label)}: 均耗时 ${s.avg_latency_s}s · ${s.steps}步</title></rect>`);
+    const sy = padT + plotH - ((s.max_streak || 0) / maxStreak) * plotH;
+    streakPts.push(`${cx.toFixed(1)},${sy.toFixed(1)}`);
+    if (i % labelStep === 0 || i === series.length - 1) {
+      out.push(`<text x="${cx.toFixed(1)}" y="${H - 5}" text-anchor="middle" fill="#7c93ab" font-size="10">${esc(s.label)}</text>`);
+    }
+  });
+  if (streakPts.length > 1) {
+    out.push(`<polyline fill="none" stroke="#f59e0b" stroke-width="2" points="${streakPts.join(' ')}"></polyline>`);
+  }
+  series.forEach((s, i) => {
+    const cx = padL + (i + 0.5) * slotW;
+    const sy = padT + plotH - ((s.max_streak || 0) / maxStreak) * plotH;
+    out.push(`<circle cx="${cx.toFixed(1)}" cy="${sy.toFixed(1)}" r="2.8" fill="#f59e0b"><title>${esc(s.label)}: 最大连续无变化 ${s.max_streak} 步</title></circle>`);
+  });
+  out.push(`<text x="${W - 4}" y="${padT + 8}" text-anchor="end" fill="#f59e0b" font-size="9.5">连卡≤${maxStreak}</text>`);
+  svg.innerHTML = out.join('');
+}
+
+function renderAnalytics(state) {
+  const a = state.analytics;
+  if (!a) return;
+  const v = a.verdict || {};
+  const level = v.level || 'warming';
+  const labels = {
+    optimizing: '🟢 良性推进',
+    steady: '🔵 平稳运行',
+    warming: '🔵 采集中',
+    watch: '🟡 循环波动',
+    degrading: '🔴 卡滞告警',
+  };
+  $('verdictPill').textContent = labels[level] || '运行中';
+  $('verdictPill').className = `pill verdict-${level}`;
+  $('verdictBox').className = `verdictBox ${level}`;
+  $('verdictHeadline').textContent = v.headline || '';
+  $('verdictReasons').innerHTML = (v.reasons || []).map((r) => `<li>${esc(r)}</li>`).join('');
+
+  const rec = a.recent || {};
+  const ov = a.overall || {};
+  const del = a.deltas || {};
+  const cnt = a.counts || {};
+
+  $('kChange').textContent = `${rec.change_rate ?? 0}%`;
+  $('kChangeSub').textContent = `全局 ${ov.change_rate ?? 0}% (${ov.steps ?? 0} 步)`;
+  setDeltaBadge($('dChange'), del.change_rate, true);
+
+  $('kDup').textContent = `${rec.dup_tap_rate ?? 0}%`;
+  $('kDupSub').textContent = `全局 ${ov.dup_tap_rate ?? 0}%`;
+  setDeltaBadge($('dDup'), del.dup_tap_rate, false);
+
+  $('kWait').textContent = `${rec.wait_rate ?? 0}%`;
+  $('kWaitSub').textContent = `全局 ${ov.wait_rate ?? 0}%`;
+  setDeltaBadge($('dWait'), del.wait_rate, false);
+
+  $('kLat').textContent = `${rec.avg_latency_s ?? 0}s`;
+  $('kLatSub').textContent = `${ov.steps_per_hr || '—'} 步/小时 · inspect ${cnt.inspects ?? 0}`;
+  setDeltaBadge($('dLat'), del.avg_latency_s, false, 's');
+
+  $('kTodos').textContent = `${cnt.todos_verified ?? 0} / ${cnt.todos_total ?? 0} 已验收`;
+  $('kTodosSub').textContent = `System-2 巡检 ${cnt.audits ?? 0} 次 · 活跃 ${cnt.todos_active ?? 0}`;
+
+  $('kUpdates').textContent = `${ov.cache_hit_rate ?? 0}% 缓存`;
+  $('kUpdatesSub').textContent = `GUIDE更新 ${cnt.guide_writes ?? 0} · 压缩 ${cnt.compacts ?? 0} · 攻略 ${cnt.playbook_updates ?? 0}`;
+
+  renderQualityChart(a.series || []);
+  renderLatencyChart(a.series || []);
+
+  const feed = a.evolution_feed || [];
+  $('evoCount').textContent = `最近 ${feed.length} 条系统演进事件`;
+  if (!feed.length) {
+    $('evoFeed').innerHTML = '<div class="empty">暂无系统更新或 System-2 巡检记录（首轮巡检完成后将自动出现）</div>';
+  } else {
+    $('evoFeed').innerHTML = feed.slice(0, 25).map((item) => {
+      const extra = [];
+      if (item.claims && item.claims.length) {
+        extra.push(`<ul class="evoList">${item.claims.map((c) => `<li>纠偏: ${esc(c)}</li>`).join('')}</ul>`);
+      }
+      if (item.directives && item.directives.length) {
+        extra.push(`<ul class="evoList">${item.directives.map((d) => `<li>${esc(d)}</li>`).join('')}</ul>`);
+      }
+      const lat = item.latency_s != null ? ` · ${item.latency_s}s` : '';
+      return `<article class="evoItem ${esc(item.kind)}">
+        <div class="evoHead"><span>${esc(item.label)}</span><span class="evoTime">${esc(item.time_label)}${esc(lat)}</span></div>
+        <div class="evoDetail">${esc(item.detail || '')}</div>
+        ${extra.join('')}
+      </article>`;
+    }).join('');
+  }
+}
+
+function renderDocuments(state) {
+  const docs = state.documents || {};
+  const g = docs.guide || { content: state.guide || '', chars: (state.guide || '').length };
+  const w = docs.working || { content: state.working || '', chars: (state.working || '').length };
+  const p = docs.playbook || { content: state.playbook || '', chars: (state.playbook || '').length, max_chars: 16384 };
+  const todos = docs.todos || [];
+  const charter = docs.charter || state.charter || {};
+
+  $('guideMeta').textContent = `${g.chars} 字符 · 更新于 ${fmtTime(g.updated_at)}`;
+  $('guideBody').outerHTML = guideRawMode
+    ? `<pre id="guideBody" class="rawPre">${esc(g.content || '暂无 GUIDE.md')}</pre>`
+    : `<div id="guideBody" class="mdBody">${renderMarkdown(g.content)}</div>`;
+
+  $('workingMeta').textContent = `${w.chars} 字符 · 更新于 ${fmtTime(w.updated_at)}`;
+  $('workingBody').innerHTML = renderMarkdown(w.content);
+
+  $('playbookMeta').textContent = `当前 ${p.chars} / ${p.max_chars || 16384} 字符 · 更新于 ${fmtTime(p.updated_at)}`;
+  $('playbookBody').innerHTML = p.content
+    ? renderMarkdown(p.content)
+    : '<div class="empty">当前未配置参考攻略。点击右上方「编辑 / 替换全文」可粘贴外部经验参考。</div>';
+  if (!pbEditing && !pbDirty) {
+    $('pbTextarea').value = p.content || '';
+    updatePbCounter();
+  }
+
+  const activeTodos = todos.filter((t) => ['open', 'in_progress', 'deferred'].includes(t.status));
+  $('docBadge').textContent = activeTodos.length ? `待办${activeTodos.length}` : '文档';
+  $('todosMeta').textContent = `共 ${todos.length} 条记录（活跃 ${activeTodos.length} 条）`;
+  if (!todos.length) {
+    $('todosBody').innerHTML = '<div class="empty">暂无战略待办（System-2 巡检后自动生成）</div>';
+  } else {
+    const statusLabels = {
+      verified: '✅ 已验收',
+      in_progress: '⏳ 进行中',
+      open: '⭕ 待处理',
+      deferred: '⏸ 已延期',
+      blocked: '⛔ 受阻',
+      superseded: '已归档',
+    };
+    $('todosBody').innerHTML = todos.map((t) => {
+      const st = t.status || 'open';
+      const ev = t.evidence ? `<div style="margin-top:5px;font-size:11.5px;color:#93c5fd;">回执证据：${esc(t.evidence)}</div>` : '';
+      const def = t.defer_count ? ` · 延期 ${t.defer_count}/${t.max_defers ?? 3}` : '';
+      return `<div class="todoCard">
+        <div class="todoHead">
+          <b>[${esc(t.id)}] 优先级 P${esc(t.priority ?? 1)}${esc(def)}</b>
+          <span class="statusTag ${esc(st)}">${statusLabels[st] || esc(st)}</span>
+        </div>
+        <div style="font-size:12.5px;">${esc(t.text || '')}</div>
+        ${ev}
+      </div>`;
+    }).join('');
+  }
+
+  $('baseGoalBox').textContent = charter.base_goal || '（未设置启动总纲）';
+  const fg = (charter.focus_goal || '').trim();
+  $('focusGoalBox').textContent = fg || '当前未设置额外阶段侧重（完全按上方默认顶层安全总纲运行）';
+  $('clearFocusBtn2').hidden = !fg;
+  $('activeFocusBanner').hidden = !fg;
+  if (fg) $('activeFocusText').textContent = `🎯 当前暂态阶段侧重：${fg}`;
+}
+
+function renderTimeline(items) {
+  $('streamBadge').textContent = String(items.length);
+  const signature = JSON.stringify(items);
+  if (signature === lastTimelineSig) return;
+  lastTimelineSig = signature;
+  const el = $('timeline');
+  if (!items.length) { el.innerHTML = '<div class="empty">等待模型事件…</div>'; return; }
+  el.innerHTML = items.map((item) => {
+    if (item.kind === 'dynamicToolCall') {
+      const args = item.arguments == null ? '' : ' ' + JSON.stringify(item.arguments);
+      const status = item.status ? ` · ${item.status}` : '';
+      const success = item.success === false ? ' · failed' : '';
+      return `<article class="item dynamicToolCall"><div class="meta"><span>工具调用</span><span>${esc(item.tool || 'tool')}${esc(status)}${esc(success)}</span></div><div class="tool">${esc(item.tool || 'tool')}${esc(args)}</div></article>`;
+    }
+    const label = item.kind === 'reasoning' ? '思考摘要' : '行动解说';
+    return `<article class="item ${esc(item.kind)}"><div class="meta"><span>${label}</span></div><div class="text">${esc(item.text)}</div></article>`;
+  }).join('');
+  if (autoScroll) streamPane.scrollTop = streamPane.scrollHeight;
+}
+
+function renderCommands(commands) {
+  const el = $('commands');
+  if (!commands.length) { el.innerHTML = '<div class="empty">暂无人工交互记录</div>'; return; }
+  const kindMap = {
+    instruction: '临时提示',
+    focus_goal: '阶段侧重',
+    focus_clear: '恢复默认总纲',
+    playbook: '参考攻略更新',
+    strategic_audit: 'System-2巡检',
+    stop: '停止请求',
+    goal: '阶段侧重',
+  };
+  el.innerHTML = commands.slice(-25).reverse().map((c) => {
+    const label = kindMap[c.kind] || c.kind || '提示';
+    const preview = String(c.text || '').replace(/\s+/g, ' ').slice(0, 140);
+    return `<div style="font-size:12px;color:var(--muted);padding:4px 0;border-bottom:1px solid #182330;"><b style="color:var(--accent);">${esc(label)}</b> · ${esc(preview)}</div>`;
+  }).join('');
+}
+
+function refreshLiveFrame() {
+  if (liveMode !== 'live') return;
+  const img = $('stream');
+  const stage = $('stage');
+  const empty = $('screenEmpty');
+  const probe = new Image();
+  probe.onload = () => {
+    img.src = probe.src;
+    stage.hidden = false;
+    empty.hidden = true;
+  };
+  probe.onerror = () => {
+    if (lastArtifactImage) {
+      img.src = '/latest.png?t=' + encodeURIComponent(lastArtifactImage);
+      stage.hidden = false;
+      empty.hidden = true;
+    }
+  };
+  probe.src = '/live.jpg?t=' + Date.now();
+}
+
+let mjpegActive = false;
+let mjpegRetryTimer = null;
+
+function stopMjpegStream() {
+  mjpegActive = false;
+  if (mjpegRetryTimer !== null) {
+    clearTimeout(mjpegRetryTimer);
+    mjpegRetryTimer = null;
+  }
+}
+
+function startMjpegStream() {
+  if (document.hidden || liveMode !== 'live') return;
+  const img = $('stream');
+  const stage = $('stage');
+  const empty = $('screenEmpty');
+  mjpegActive = true;
+  img.onload = () => {
+    stage.hidden = false;
+    empty.hidden = true;
+  };
+  img.onerror = () => {
+    if (!mjpegActive || document.hidden || liveMode !== 'live') return;
+    if (mjpegRetryTimer !== null) clearTimeout(mjpegRetryTimer);
+    mjpegRetryTimer = setTimeout(() => {
+      mjpegRetryTimer = null;
+      if (mjpegActive && !document.hidden && liveMode === 'live') {
+        img.src = '/stream.mjpg?t=' + Date.now();
+      }
+    }, 1500);
+  };
+  img.src = '/stream.mjpg?t=' + Date.now();
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (liveMode !== 'live' || liveFps <= 2) return;
+  const img = $('stream');
+  if (document.hidden) {
+    stopMjpegStream();
+    img.src = '';
+  } else {
+    startMjpegStream();
+  }
+});
+
+function ensureLiveLoop(mode, fps) {
+  const targetFps = Math.max(0.2, Number(fps) || 1.0);
+  const useMjpeg = mode === 'live' && targetFps > 2;
+  if (mode === liveMode && targetFps === liveFps && (useMjpeg ? mjpegActive : liveLoopTimer !== null)) return;
+  liveMode = mode;
+  liveFps = targetFps;
+  if (liveLoopTimer !== null) {
+    clearInterval(liveLoopTimer);
+    liveLoopTimer = null;
+  }
+  stopMjpegStream();
+  if (liveMode === 'live') {
+    if (useMjpeg) {
+      startMjpegStream();
+    } else {
+      refreshLiveFrame();
+      liveLoopTimer = setInterval(refreshLiveFrame, Math.round(1000 / liveFps));
+    }
+  }
+}
+
+async function tick() {
+  try {
+    const state = await (await fetch('/api/state', { cache: 'no-store' })).json();
+    latestState = state;
+    $('status').textContent = state.status;
+    $('status').className = 'pill ' + state.status;
+    const effortTag = state.effort_reason === 'no_change_streak'
+      ? `${state.effort} (卡滞诊断)`
+      : (state.effort || '');
+    $('model').textContent = [state.model, effortTag].filter(Boolean).join(' · ') || 'model';
+    $('decisions').textContent = `${state.decisions ?? 0} 步`;
+    $('updated').textContent = '实时 · ' + new Date().toLocaleTimeString();
+
+    if (state.screen_size) {
+      screenSize = state.screen_size;
+      $('resolution').textContent = `${screenSize.width}×${screenSize.height}`;
+    }
+
+    const liveInfo = state.live || {};
+    const mode = liveInfo.mode === 'live' && liveInfo.has_frame ? 'live' : 'artifacts';
+    const badge = $('liveBadge');
+    if (liveInfo.mode === 'live') {
+      const fpsLabel = liveInfo.actual_fps ? `${liveInfo.actual_fps}/${liveInfo.fps || 15} FPS` : `${liveInfo.fps || 15} FPS`;
+      badge.textContent = liveInfo.has_frame ? `LIVE ${fpsLabel}` : 'LIVE 连接中';
+      badge.className = 'pill live';
+      ensureLiveLoop('live', liveInfo.fps || 15.0);
+    } else {
+      badge.textContent = '截图流';
+      badge.className = 'pill';
+      ensureLiveLoop('artifacts', 1.0);
+    }
+
+    const img = $('stream');
+    const stage = $('stage');
+    const empty = $('screenEmpty');
+    if (state.latest_image_mtime && state.latest_image_mtime !== lastArtifactImage) {
+      lastArtifactImage = state.latest_image_mtime;
+      if (mode !== 'live') {
+        img.src = '/latest.png?t=' + encodeURIComponent(lastArtifactImage);
+        stage.hidden = false;
+        empty.hidden = true;
+      }
+    } else if (!state.latest_image_mtime && mode !== 'live') {
+      stage.hidden = true;
+      empty.hidden = false;
+    }
+
+    latestActions = state.recent_actions || [];
+    renderActionBar(latestActions, state);
+    renderOverlay(latestActions);
+    renderAnalytics(state);
+    renderDocuments(state);
+    renderTimeline(state.timeline || []);
+    renderCommands(state.commands || []);
+  } catch (error) {
+    $('updated').textContent = '连接中断';
+  }
+}
+
+tick();
+setInterval(tick, 1000);
+</script>
+</body>
+</html>
+'''
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-dir", type=Path, required=True)
+    parser.add_argument("--control-dir", type=Path)
+    parser.add_argument("--cdp-url", default="http://127.0.0.1:9222")
+    parser.add_argument("--fps", type=float, default=15.0)
+    parser.add_argument("--jpeg-quality", type=int, default=62)
+    parser.add_argument("--capture-selector", default="video")
+    parser.add_argument("--capture-target", choices=("element", "page"), default="element")
+    parser.add_argument("--page-url-match", default=os.getenv("VISTA_PAGE_URL_MATCH", ""))
+    parser.add_argument(
+        "--capture-mode",
+        choices=("live", "artifacts", "mjpeg"),
+        default="live",
+    )
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument(
+        "--auth-user",
+        default=os.getenv("VISTA_LIVE_AUTH_USER", "vista"),
+        help="Basic Auth username (default: vista or VISTA_LIVE_AUTH_USER)",
+    )
+    parser.add_argument(
+        "--auth-password",
+        default=os.getenv("VISTA_LIVE_AUTH_PASSWORD", ""),
+        help="Basic Auth password (default: VISTA_LIVE_AUTH_PASSWORD; empty disables auth)",
+    )
+    args = parser.parse_args()
+    if args.auth_password and (not args.auth_user or ":" in args.auth_user):
+        parser.error("Basic Auth requires a nonempty username without ':'")
+    control_dir = args.control_dir or (args.run_dir / "control")
+    state = RunState(args.run_dir, control_dir)
+    live = (
+        LiveCapture(
+            args.cdp_url,
+            fps=args.fps,
+            quality=args.jpeg_quality,
+            capture_selector=args.capture_selector,
+            capture_target=args.capture_target,
+            page_url_match=args.page_url_match,
+        )
+        if args.capture_mode in {"live", "mjpeg"}
+        else None
+    )
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    Handler.state = state
+    Handler.live = live
+    Handler.capture_mode = args.capture_mode
+    Handler.auth_user = args.auth_user.encode("utf-8")
+    Handler.auth_password = args.auth_password.encode("utf-8")
+    print(
+        f"VISTA Live Console running on http://{args.host}:{args.port} "
+        f"(mode={args.capture_mode}, fps={args.fps}) for {args.run_dir}",
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        if live is not None:
+            live.stop()
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

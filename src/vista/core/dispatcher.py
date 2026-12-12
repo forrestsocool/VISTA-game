@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from vista.core.audit_todos import AuditTodoLedger
+from vista.core.json import canonical
 from vista.core.player import ToolExecutor
 from vista.core.tools import MAX_GUIDE_CHARS, MAX_WORKING_CHARS
 
@@ -32,6 +35,7 @@ class GameToolDispatcher:
         checkpoint_via_working: bool = False,
         interrupt_on_invalid_action_limit: bool = False,
         delegate: ToolExecutor | None = None,
+        audit_todos: AuditTodoLedger | None = None,
     ) -> None:
         self.controller = controller
         self.guide_path = guide_path
@@ -39,6 +43,10 @@ class GameToolDispatcher:
         self.checkpoint_via_working = checkpoint_via_working
         self.interrupt_on_invalid_action_limit = interrupt_on_invalid_action_limit
         self.delegate = delegate
+        self.audit_todos = audit_todos
+        self.playbook_write_conflict = getattr(
+            controller, "playbook_write_conflict", lambda path: False
+        )
 
     def execute(
         self,
@@ -76,18 +84,49 @@ class GameToolDispatcher:
                     False,
                 )
 
+        if tool == "inspect" and hasattr(self.controller, "inspection_allowed"):
+            if not self.controller.inspection_allowed():
+                remaining = (
+                    self.controller.inspection_cooldown_remaining()
+                    if hasattr(self.controller, "inspection_cooldown_remaining")
+                    else 0
+                )
+                wait_hint = (
+                    f" ({remaining} more action(s) unless screen fails to change)"
+                    if remaining > 0
+                    else ""
+                )
+                return ToolExecution(
+                    f"Inspect is on cooldown{wait_hint}. Act directly from the current "
+                    "screenshot; inspect unlocks immediately if an action produces no screen change.",
+                    False,
+                )
+            self.controller.note_inspection()
         if self.delegate is not None:
             return self.delegate.execute(tool, arguments, call_id)
         if not isinstance(arguments, dict):
             arguments = {}
         if tool == "read_guide":
             return self._read_guide(arguments)
+        if tool == "read_playbook":
+            return self._read_playbook(arguments)
         if tool == "read_working":
             return self._read_working(arguments)
         if tool == "write_guide":
             return self._write_guide(arguments)
         if tool == "write_working":
             return self._write_working(arguments)
+        if tool == "update_audit_todo" and self.audit_todos is not None:
+            try:
+                receipt = self.audit_todos.update(arguments)
+            except (OSError, ValueError):
+                return ToolExecution(
+                    canonical(
+                        {"ok": False, "error": "The audit ledger could not be updated."}
+                    ),
+                    False,
+                )
+            return ToolExecution(canonical(receipt), receipt["ok"] is True)
         if tool in {
             "save_compact_checkpoint",
             "inspect",
@@ -137,6 +176,17 @@ class GameToolDispatcher:
         except OSError:
             return ToolExecution("WORKING.md is unavailable.", False)
 
+    def _read_playbook(self, arguments: dict[str, Any]) -> ToolExecution:
+        if arguments:
+            return ToolExecution("Invalid arguments.", False)
+        playbook = getattr(self.controller, "playbook", None)
+        if playbook is None:
+            return ToolExecution("PLAYBOOK.md is unavailable.", False)
+        try:
+            return ToolExecution(playbook.read() or "PLAYBOOK.md is empty.", True)
+        except OSError:
+            return ToolExecution("PLAYBOOK.md is unavailable.", False)
+
     def _write_guide(self, arguments: dict[str, Any]) -> ToolExecution:
         content = arguments.get("content")
         if (
@@ -147,7 +197,19 @@ class GameToolDispatcher:
         ):
             return ToolExecution("Invalid GUIDE.md content.", False)
         try:
-            atomic_write_text(self.guide_path, content.strip() + "\n")
+            normalized = content.strip() + "\n"
+            if self.playbook_write_conflict(self.guide_path):
+                return ToolExecution("GUIDE.md overlaps the read-only PLAYBOOK.md.", False)
+            atomic_write_text(self.guide_path, normalized)
+            seed_env = os.getenv("VISTA_SEED_GUIDE_PATH", "").strip()
+            if seed_env:
+                try:
+                    seed_path = Path(seed_env)
+                    if not self.playbook_write_conflict(seed_path):
+                        seed_path.parent.mkdir(parents=True, exist_ok=True)
+                        atomic_write_text(seed_path, normalized)
+                except OSError:
+                    pass
         except OSError:
             return ToolExecution("GUIDE.md could not be updated.", False)
         return ToolExecution("GUIDE.md updated.", True)
@@ -167,6 +229,8 @@ class GameToolDispatcher:
         ):
             return ToolExecution("Invalid WORKING.md content.", False)
         try:
+            if self.playbook_write_conflict(self.working_path):
+                return ToolExecution("WORKING.md overlaps the read-only PLAYBOOK.md.", False)
             atomic_write_text(self.working_path, content.strip() + "\n")
             record_method = getattr(self.controller, "record_working_write", None)
             if callable(record_method):
@@ -240,12 +304,24 @@ def execution_from_response(
         interrupt_on_invalid_action_limit
         and metadata.get("invalid_action_limit") is True
     )
+    checkpoint_saved = (
+        response.get("ok") is True and metadata.get("checkpoint_saved") is True
+    )
+    boundary_reason = (
+        "invalid_action_limit"
+        if invalid_action_limit
+        else "compact_checkpoint_saved"
+        if checkpoint_saved
+        else None
+    )
     return ToolExecution(
         json.dumps(metadata, separators=(",", ":")),
         response.get("ok") is True,
         tuple(execution_images),
-        metadata.get("retry_boundary") is True or invalid_action_limit,
-        "invalid_action_limit" if invalid_action_limit else None,
+        metadata.get("retry_boundary") is True
+        or invalid_action_limit
+        or checkpoint_saved,
+        boundary_reason,
     )
 
 

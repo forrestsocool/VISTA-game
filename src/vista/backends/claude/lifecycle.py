@@ -26,6 +26,13 @@ NONTERMINAL_CONTINUATION_PROMPT = (
     "Context limits are handled automatically. Continue."
 )
 
+PROACTIVE_CHECKPOINT_PROMPT = (
+    "Context limit reached. Call write_working now to preserve the complete "
+    "continuation state (current screen, active task, currency/resource progress, "
+    "and exact next step) in WORKING.md before starting a fresh context. "
+    "Do not take any game action."
+)
+
 
 def run_task_with_native_context(
     *,
@@ -166,6 +173,32 @@ def run_task_with_native_context(
 
         checkpoint_marker = getattr(controller, "compact_checkpoint_marker", None)
         checkpoint_ready = getattr(controller, "compact_checkpoint_ready", None)
+        if (
+            getattr(current, "proactive_compact_needed", False)
+            and session_id is not None
+            and (checkpoint_marker is None or not checkpoint_marker.is_file())
+        ):
+            request_checkpoint = getattr(
+                controller, "request_compact_checkpoint", None
+            )
+            if callable(request_checkpoint):
+                request_checkpoint(reason="proactive_context_limit")
+                checkpoint_turn = runner.resume_checkpoint(
+                    session_id,
+                    PROACTIVE_CHECKPOINT_PROMPT,
+                )
+                results.append(checkpoint_turn)
+                current = results[-1]
+                if current.session_id is not None:
+                    session_id = current.session_id
+                if (
+                    checkpoint_ready is not None
+                    and not checkpoint_ready.is_file()
+                    and current.returncode == 0
+                ):
+                    checkpoint_ready.parent.mkdir(parents=True, exist_ok=True)
+                    checkpoint_ready.touch(mode=0o600, exist_ok=True)
+
         if checkpoint_marker is not None and checkpoint_marker.is_file():
             if session_id is None:
                 raise RuntimeError("Claude compact checkpoint has no session id")

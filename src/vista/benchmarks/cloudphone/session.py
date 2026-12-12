@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import io
 from functools import partial
 from typing import Any
+
+from PIL import Image, ImageChops
 
 from vista.core.contracts import (
     Effect,
@@ -27,7 +30,7 @@ from .environment import (
 from .profiles import action_specs
 
 VIEW = "screen"
-SCREEN_PROMPT = "Cloud-phone screen:\n"
+SCREEN_PROMPT = "Cloud-phone screen: use this image's exact pixel dimensions for coordinates.\n"
 
 
 class CloudPhoneSession:
@@ -44,9 +47,10 @@ class CloudPhoneSession:
         viewport: tuple[int, int] | None = None,
         input_mode: str = "touch",
         capture_mode: str = "auto",
+        allow_reload: bool | None = None,
     ) -> None:
-        if type(max_decisions) is not int or not 1 <= max_decisions <= 10_000:
-            raise ValueError("max_decisions must be in 1..10000")
+        if type(max_decisions) is not int or not 0 <= max_decisions <= 1_000_000:
+            raise ValueError("max_decisions must be in 0..1000000 (0 = unlimited)")
         if not game_id.strip():
             raise ValueError("game_id must not be empty")
         if not goal.strip():
@@ -61,10 +65,17 @@ class CloudPhoneSession:
         self.finished = False
         self.closed = False
         self.private: list[dict[str, Any]] = []
+        self.no_change_streak = 0
+        self.last_action_changed: bool | None = None
+        self.last_capture_size_change: tuple[
+            tuple[int, int], tuple[int, int]
+        ] | None = None
+        self._last_frame_png: bytes | None = None
 
         step = runtime.start()
         if not step.frames:
             raise RuntimeError("The cloud-phone browser returned no initial frame")
+        self._last_frame_png = step.frames[-1].png
         self.width = step.frames[-1].width
         self.height = step.frames[-1].height
         bundle = self._bundle(step.frames, 0)
@@ -72,6 +83,14 @@ class CloudPhoneSession:
         self.current = self._current_of(bundle)
         self._record(None, step)
         self.finished = bool(step.ended)
+        state_url = str(step.state.get("url") or "")
+        is_redfinger = "h5app.gc.com.cn" in state_url or "h5app.gc.com.cn" in str(
+            url or ""
+        )
+        self.allow_reload = (
+            allow_reload if allow_reload is not None else not is_redfinger
+        )
+        specs = action_specs(allow_reload=self.allow_reload)
 
         self.task = PublicTask(
             f"cloudphone/{game_id}",
@@ -88,7 +107,7 @@ class CloudPhoneSession:
                 "input_mode": input_mode,
                 "capture_mode": capture_mode,
                 "max_decisions": max_decisions,
-                "tools": [spec.name for spec in action_specs()],
+                "tools": [spec.name for spec in specs],
             },
             bundle,
         )
@@ -96,6 +115,9 @@ class CloudPhoneSession:
         self.submission = SubmissionSpec(Effect.SUBMISSION)
         handlers = {
             "tap": partial(self._act, "tap"),
+            "long_press": partial(self._act, "long_press"),
+            "long_press_drag": partial(self._act, "long_press_drag"),
+            "tap_sequence": partial(self._act, "tap_sequence"),
             "swipe": partial(self._act, "swipe"),
             "key": partial(self._act, "key"),
             "text": partial(self._act, "text"),
@@ -103,8 +125,23 @@ class CloudPhoneSession:
             "reload": partial(self._act, "reload"),
         }
         self.tools = tuple(
-            ToolBinding(spec, handlers[spec.name]) for spec in action_specs()
+            ToolBinding(spec, handlers[spec.name]) for spec in specs
         )
+
+    @staticmethod
+    def _frame_changed(previous: bytes, current: bytes) -> bool:
+        with Image.open(io.BytesIO(previous)) as before, Image.open(
+            io.BytesIO(current)
+        ) as after:
+            before_gray = before.convert("L").resize((32, 32))
+            after_gray = after.convert("L").resize((32, 32))
+            diff = ImageChops.difference(before_gray, after_gray)
+            pixels = (
+                diff.get_flattened_data()
+                if hasattr(diff, "get_flattened_data")
+                else diff.getdata()
+            )
+            return sum(pixels) / (32 * 32) > 2.0
 
     # -- evidence ----------------------------------------------------------
 
@@ -118,7 +155,16 @@ class CloudPhoneSession:
             observations.append(
                 Observation(
                     moment,
-                    (Visual(VIEW, moment, frame.png, frame.width, frame.height),),
+                    (
+                        Visual(
+                            VIEW,
+                            moment,
+                            frame.png,
+                            frame.width,
+                            frame.height,
+                            mime_type=frame.mime_type,
+                        ),
+                    ),
                     EvidenceKind.CURRENT if final else EvidenceKind.HISTORICAL,
                 )
             )
@@ -146,14 +192,32 @@ class CloudPhoneSession:
         )
 
     def _advance(self, action: dict[str, Any], step: BrowserStep) -> ObservationBundle:
+        if not step.frames:
+            raise RuntimeError("A cloud-phone action returned no frame")
+        current_png = step.frames[-1].png
+        previous_png = self._last_frame_png
+        changed = (
+            previous_png is None
+            or self._frame_changed(previous_png, current_png)
+        )
+        self.last_action_changed = changed
+        self.no_change_streak = 0 if changed else self.no_change_streak + 1
+        self._last_frame_png = current_png
+        previous_size = (self.width, self.height)
         self.decisions += 1
         bundle = self._bundle(step.frames, self.decisions)
         self.width = step.frames[-1].width
         self.height = step.frames[-1].height
+        current_size = (self.width, self.height)
+        self.last_capture_size_change = (
+            (previous_size, current_size) if previous_size != current_size else None
+        )
         self.latest = bundle
         self.current = self._current_of(bundle)
         self._record(action, step)
-        self.finished = bool(step.ended) or self.decisions >= self.max_decisions
+        self.finished = bool(step.ended) or (
+            self.max_decisions > 0 and self.decisions >= self.max_decisions
+        )
         return bundle
 
     def _reply(self, event: str, bundle: ObservationBundle) -> ToolReply:
@@ -182,17 +246,39 @@ class CloudPhoneSession:
             )
         bundle = self._advance({"name": name, "arguments": arguments}, step)
         event = f"Executed `{name}` on the cloud-phone browser."
+        if self.last_capture_size_change is not None:
+            old_size, new_size = self.last_capture_size_change
+            event += (
+                f" Capture size changed from {old_size[0]}x{old_size[1]} "
+                f"to {new_size[0]}x{new_size[1]}; use the new screenshot pixel "
+                "dimensions for all subsequent coordinates."
+            )
+        if self.no_change_streak >= 3:
+            event += (
+                f" Screen unchanged for {self.no_change_streak} consecutive actions. "
+                "Do NOT assume touch input is broken or press Android Home/reboot—"
+                "in mobile games, forced tutorials and modal dialogs often block "
+                "all buttons EXCEPT one highlighted target (bright white/gold "
+                "border, glowing ring, arrow, or hand icon). Scan the entire "
+                "screenshot (including top/corner HUD slots) for any highlighted "
+                "element and try tapping it, `long_press`, or `long_press_drag` / "
+                "short directional `swipe` on it."
+            )
         if step.ended:
             event += " The configured completion condition is now visible."
-        elif self.decisions >= self.max_decisions:
+        elif self.max_decisions > 0 and self.decisions >= self.max_decisions:
             event += " The decision budget is spent."
         return self._reply(event, bundle)
 
     def submit(self, answer: str) -> ToolReply:
         """A final response is redirected until an environment action occurs."""
+        available = (
+            "tap, swipe, key, text, wait, or reload"
+            if self.allow_reload
+            else "tap, swipe, key, text, or wait"
+        )
         return ToolReply(
-            "No browser action was executed. Continue with tap, swipe, key, text, "
-            "wait, or reload.",
+            f"No browser action was executed. Continue with {available}.",
             success=False,
         )
 

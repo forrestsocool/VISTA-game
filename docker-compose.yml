@@ -1,0 +1,45 @@
+services:
+  codex-player:
+    build:
+      context: .
+      dockerfile: Dockerfile.codex-player
+    image: arc3-codex-player:0.1
+    profiles: ["build-only"]
+
+  vista:
+    build:
+      context: .
+      dockerfile: Dockerfile.app
+    image: vista-game-app:latest
+    container_name: vista-game
+    restart: unless-stopped
+    shm_size: "2g"
+    env_file:
+      - path: .env.compose
+        required: false
+    environment:
+      HOME: /opt/vista-game/secrets/home
+      VISTA_ROOT: /opt/vista-game
+      VISTA_SECRETS_DIR: /opt/vista-game/secrets
+      VISTA_TOOLS_DIR: /opt/vista-game/tools
+      VISTA_LIVE_HOST: "0.0.0.0"
+      VISTA_BACKEND: "${VISTA_BACKEND:-codex}"
+      VISTA_TARGET: "${VISTA_TARGET:-all}"
+      VISTA_INSTANCES: "${VISTA_INSTANCES:-}"
+      VISTA_M2_PAD_ID: "${VISTA_M2_PAD_ID:-}"
+      VISTA_M3_PAD_ID: "${VISTA_M3_PAD_ID:-}"
+      VISTA_AUDITOR_ENABLED: "${VISTA_AUDITOR_ENABLED:-1}"
+      VISTA_AUDITOR_MODEL: "${VISTA_AUDITOR_MODEL:-deepseek-v4.1-flash-sg}"
+      VISTA_AUDITOR_EFFORT: "${VISTA_AUDITOR_EFFORT:-medium}"
+      VISTA_AUDITOR_TIMEOUT_SEC: "${VISTA_AUDITOR_TIMEOUT_SEC:-300}"
+      VISTA_AUDITOR_INTERVAL_SEC: "${VISTA_AUDITOR_INTERVAL_SEC:-1800}"
+      VISTA_AUDITOR_INITIAL_DELAY_SEC: "${VISTA_AUDITOR_INITIAL_DELAY_SEC:-60}"
+      TZ: "${TZ:-Asia/Shanghai}"
+    ports:
+      - "${VISTA_BIND_HOST:-127.0.0.1}:${VISTA_M2_PORT:-8765}:8765"
+      - "${VISTA_BIND_HOST:-127.0.0.1}:${VISTA_M3_PORT:-8766}:8766"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /opt/vista-game/runs:/opt/vista-game/runs
+      - /opt/vista-game/secrets:/opt/vista-game/secrets
+      - /opt/vista-game/tools:/opt/vista-game/tools

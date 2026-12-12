@@ -40,6 +40,7 @@ def create_backend(
         recovery_prompts=recovery_prompts(runtime),
         native_compaction=runtime.experiment.profile.policy.compaction
         == CompactionMode.NATIVE,
+        keep_alive=runtime.experiment.profile.policy.one_action_per_turn,
         visible_dir=visible,
         codex_home=home,
         auth_file=auth_file,
