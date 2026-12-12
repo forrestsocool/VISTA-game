@@ -2607,6 +2607,10 @@ function startMjpegStream() {
   const stage = $('stage');
   const empty = $('screenEmpty');
   mjpegActive = true;
+  // Reveal the <img> immediately: browsers may skip decoding or omit onload
+  // for hidden multipart/x-mixed-replace MJPEG streams.
+  stage.hidden = false;
+  empty.hidden = true;
   img.onload = () => {
     stage.hidden = false;
     empty.hidden = true;
