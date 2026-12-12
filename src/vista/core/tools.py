@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from jsonschema.exceptions import ValidationError
+
 MAX_GUIDE_CHARS = 64 * 1024
 
 
@@ -55,18 +57,68 @@ READ_PLAYBOOK_TOOL = {
 }
 
 
-def _visual_region_schema(display_size: int) -> dict[str, Any]:
+def visual_region_schema(display_size: int | None = None) -> dict[str, Any]:
+    properties = {
+        key: {"type": "integer", "minimum": minimum}
+        for key, minimum in (("x", 0), ("y", 0), ("width", 1), ("height", 1))
+    }
+    if display_size is not None:
+        for prop in properties.values():
+            prop["maximum"] = display_size - 1 + prop["minimum"]
     return {
         "type": "object",
         "additionalProperties": False,
         "required": ["x", "y", "width", "height"],
-        "properties": {
-            "x": {"type": "integer", "minimum": 0, "maximum": display_size - 1},
-            "y": {"type": "integer", "minimum": 0, "maximum": display_size - 1},
-            "width": {"type": "integer", "minimum": 1, "maximum": display_size},
-            "height": {"type": "integer", "minimum": 1, "maximum": display_size},
-        },
+        "properties": properties,
     }
+
+
+def invalid_tool_arguments(path: str, reason: str) -> str:
+    return f"Invalid tool arguments ({path}: {reason})."
+
+
+def schema_argument_error(error: ValidationError) -> str:
+    # jsonschema's raw messages may echo request values and unexpected keys.
+    schema_path = list(error.absolute_schema_path)
+    fields = {
+        name for key, name in zip(schema_path, schema_path[1:]) if key == "properties"
+    }
+    path = ""
+    for segment in error.absolute_path:
+        if isinstance(segment, int):
+            path += f"[{segment}]"
+        else:
+            field = segment if segment in fields else "<field>"
+            path += f".{field}" if path else field
+    rule, constraint = error.validator, error.validator_value
+    if rule == "required":
+        missing = next(field for field in constraint if field not in error.instance)
+        path = f"{path}.{missing}" if path else missing
+        reason = "is required"
+    elif rule == "type":
+        types = {
+            "array": "an array",
+            "boolean": "a boolean",
+            "integer": "an integer",
+            "null": "null",
+            "number": "a number",
+            "object": "an object",
+            "string": "a string",
+        }
+        options = [constraint] if isinstance(constraint, str) else constraint
+        reason = "must be " + " or ".join(types[option] for option in options)
+    else:
+        reason = {
+            "additionalProperties": "contains unexpected fields",
+            "enum": "must be an allowed value",
+            "minimum": "must be at least {}",
+            "maximum": "must be at most {}",
+            "minItems": "must contain at least {} items",
+            "maxItems": "must contain at most {} items",
+            "minLength": "must contain at least {} characters",
+            "maxLength": "must contain at most {} characters",
+        }.get(rule, "does not match the tool schema").format(constraint)
+    return invalid_tool_arguments(path or "arguments", reason)
 
 
 def build_inspect_tool(display_size: int = DEFAULT_DISPLAY_SIZE) -> dict[str, Any]:
@@ -93,7 +145,7 @@ def build_inspect_tool(display_size: int = DEFAULT_DISPLAY_SIZE) -> dict[str, An
                 "maximum": 999999,
                 "description": "Exact archived frame; omit for the final frame.",
             },
-            "region": _visual_region_schema(display_size),
+            "region": visual_region_schema(display_size),
         },
     }
     return {
@@ -163,7 +215,7 @@ def build_read_pixels_tool(
                 "maximum": 999999,
                 "description": "Exact archived frame; omit for the final frame.",
             },
-            "region": _visual_region_schema(display_size),
+            "region": visual_region_schema(display_size),
             "rows": {
                 "type": "integer",
                 "minimum": 1,

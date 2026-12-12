@@ -233,6 +233,21 @@ class AuditDossierTests(unittest.TestCase):
         self.assertEqual(snapshot.frame_count, 2)
         self.assertTrue(any("timestamps were unavailable" in note for note in snapshot.manifest["coverage_notes"]))
 
+    def test_default_frame_limit_keeps_the_latest_600(self):
+        records = []
+        for index in range(601):
+            frame = self.observation(f"decision-{index + 1:04d}-frame-0", index)
+            records += self.action(f"call-{index}", index + 1, [frame], ts=9600)
+        self.write_jsonl(self.events, records)
+
+        snapshot = build_dossier(self.root, as_of=10000)
+
+        self.assertEqual((snapshot.action_count, snapshot.frame_count), (601, 600))
+        rows = self.read_jsonl(snapshot.dossier_dir / "actions.jsonl")
+        self.assertIsNone(rows[0]["frame_file"])
+        self.assertEqual(rows[1]["frame_file"], "frames/turn_000001_frame_0.webp")
+        self.assertEqual(rows[-1]["frame_file"], "frames/turn_000600_frame_0.webp")
+
     def test_unverified_visual_cannot_supply_a_timestamp(self):
         observation = self.observation("decision-0001-frame-0", 0)
         (self.visuals / "turn_000000_frame_0.webp").write_bytes(b"wrong pixels")

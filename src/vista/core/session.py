@@ -622,8 +622,8 @@ class SessionController:
                     raise ValueError("Archived visual has an unexpected size")
                 visual = archived.convert("RGB").crop((x, y, x + width, y + height))
             longest_side = max(width, height)
-            rendered_width = width * self.display_size // longest_side
-            rendered_height = height * self.display_size // longest_side
+            rendered_width = max(1, width * self.display_size // longest_side)
+            rendered_height = max(1, height * self.display_size // longest_side)
             if (rendered_width, rendered_height) != visual.size:
                 image = visual.resize(
                     (rendered_width, rendered_height),

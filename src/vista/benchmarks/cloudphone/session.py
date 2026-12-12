@@ -31,6 +31,8 @@ from .profiles import action_specs
 
 VIEW = "screen"
 SCREEN_PROMPT = "Cloud-phone screen: use this image's exact pixel dimensions for coordinates.\n"
+NO_CHANGE_TAP_RADIUS_PX = 20
+NO_CHANGE_TAP_WARNING_THRESHOLD = 3
 
 
 class CloudPhoneSession:
@@ -66,6 +68,8 @@ class CloudPhoneSession:
         self.closed = False
         self.private: list[dict[str, Any]] = []
         self.no_change_streak = 0
+        self._no_change_taps = 0
+        self._last_no_change_tap: tuple[int, int] | None = None
         self.last_action_changed: bool | None = None
         self.last_capture_size_change: tuple[
             tuple[int, int], tuple[int, int]
@@ -232,6 +236,15 @@ class CloudPhoneSession:
 
     # -- actions -----------------------------------------------------------
 
+    def before_tool(self, name: str) -> None:
+        """Break the tap streak even when a support tool leaves the screen unchanged."""
+        if name != "tap":
+            self._reset_no_change_taps()
+
+    def _reset_no_change_taps(self) -> None:
+        self._no_change_taps = 0
+        self._last_no_change_tap = None
+
     def _act(self, name: str, arguments: Any) -> ToolReply:
         if self.finished:
             return ToolReply("The cloud-phone run has ended.", success=False)
@@ -240,12 +253,28 @@ class CloudPhoneSession:
         try:
             step = self.runtime.act(name, arguments)
         except Exception as exc:
+            self._reset_no_change_taps()
             return ToolReply(
                 f"The browser action failed: {type(exc).__name__}: {exc}",
                 success=False,
             )
         bundle = self._advance({"name": name, "arguments": arguments}, step)
         event = f"Executed `{name}` on the cloud-phone browser."
+        if name != "tap" or self.last_action_changed:
+            self._reset_no_change_taps()
+        else:
+            x, y = arguments["x"], arguments["y"]
+            previous_x, previous_y = self._last_no_change_tap or (x, y)
+            distance = max(abs(x - previous_x), abs(y - previous_y))
+            if distance > NO_CHANGE_TAP_RADIUS_PX:
+                self._no_change_taps = 0
+            self._last_no_change_tap = (x, y)
+            self._no_change_taps += 1
+            if self._no_change_taps >= NO_CHANGE_TAP_WARNING_THRESHOLD:
+                event += (
+                    f" Warning: {self._no_change_taps} consecutive taps near ({x}, {y}) "
+                    "caused no screen change. Call `inspect` or try a different target or action."
+                )
         if self.last_capture_size_change is not None:
             old_size, new_size = self.last_capture_size_change
             event += (

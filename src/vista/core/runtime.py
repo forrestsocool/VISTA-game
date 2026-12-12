@@ -26,6 +26,7 @@ from .contracts import (
 )
 from .json import canonical, thaw
 from .profiles import CompactionMode, Experiment, Phase
+from .tools import invalid_tool_arguments, schema_argument_error
 
 
 class Status(StrEnum):
@@ -107,6 +108,7 @@ class TaskRuntime:
         artifact_dir: Path,
     ) -> None:
         self.session = session
+        self._before_tool = getattr(session, "before_tool", None)
         self.experiment = experiment
         self.submission = session.submission
         from .support import TaskContext
@@ -377,17 +379,35 @@ class TaskRuntime:
                 )
             try:
                 canonical(arguments)
-                valid = isinstance(arguments, dict) and self._validators[tool].is_valid(
-                    arguments
-                )
+                if isinstance(arguments, dict):
+                    error = next(self._validators[tool].iter_errors(arguments), None)
+                    argument_error = (
+                        schema_argument_error(error) if error is not None else None
+                    )
+                else:
+                    argument_error = invalid_tool_arguments(
+                        "arguments", "must be an object"
+                    )
             except Exception:
-                valid = False
+                argument_error = invalid_tool_arguments(
+                    "arguments", "must contain only finite JSON values"
+                )
                 # Non-JSON input is a counted no-action attempt for adapters
                 # that own invalid-output semantics, not an artifact failure.
                 if binding.spec.dispatch_invalid:
                     arguments = None
-            if not valid and not binding.spec.dispatch_invalid:
-                return self._rejected(call_id, tool, "Invalid tool arguments.")
+            if argument_error and not binding.spec.dispatch_invalid:
+                return self._rejected(call_id, tool, argument_error)
+            if tool == "inspect" and (
+                remaining := self.context.inspection_cooldown_remaining()
+            ):
+                return self._rejected(
+                    call_id,
+                    tool,
+                    f"Inspect is on cooldown for {remaining} more action(s). "
+                    "Act from the current screenshot. Inspect unlocks immediately "
+                    "if an action leaves the screen unchanged.",
+                )
             if not self._charge(dict(binding.spec.costs)):
                 return self._stopped_execution("The task budget is exhausted.")
             self.artifacts.record(
@@ -399,6 +419,8 @@ class TaskRuntime:
                 },
             )
             try:
+                if self._before_tool is not None:
+                    self._before_tool(tool)
                 reply = binding.handler(arguments)
                 if not isinstance(reply, ToolReply):
                     raise TypeError("A task handler did not return ToolReply")
@@ -442,6 +464,8 @@ class TaskRuntime:
                 )
             if binding.spec.requires_ack:
                 self._pending = call_id
+            if tool == "inspect" and reply.success:
+                self.context.note_inspection()
             self._context_images[self._context_key] = self._context_images.get(
                 self._context_key, 0
             ) + len(images)

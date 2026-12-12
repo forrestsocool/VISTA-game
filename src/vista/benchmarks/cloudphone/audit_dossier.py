@@ -541,7 +541,7 @@ def build_dossier(
     *,
     as_of: float | None = None,
     window_sec: float = 3600.0,
-    max_frames: int = 300,
+    max_frames: int = 600,
     history_limit: int = 6,
     guide_text: str = "",
     working_text: str = "",

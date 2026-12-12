@@ -1,0 +1,221 @@
+"""Exercise cloud-phone tools through their model-facing dispatcher."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from jsonschema import Draft202012Validator
+
+from tests.test_cloudphone_capture_geometry import FakeRuntime, make_frame
+from vista.backends.binding import tool_interface
+from vista.benchmarks.cloudphone.environment import BrowserStep
+from vista.benchmarks.cloudphone.profiles import make_profile
+from vista.benchmarks.cloudphone.session import CloudPhoneSession
+from vista.core.contracts import EvidenceKind, Observation, ObservationBundle, Visual
+from vista.core.dispatcher import GameToolDispatcher
+from vista.core.profiles import Experiment, Phase
+from vista.core.runtime import TaskRuntime
+
+
+M2_CALLS = (
+    '{"views":[{"event":61,"label":"cost","region":{"x":1080,"y":430,"width":180,"height":40},"question":"What does 需消耗 171 refer to?"}],"question":"What is the currency icon next to 需消耗 171?"}',
+    '{"question":"Is there a thumbs-up button anywhere?","views":[{"event":73,"label":"page","question":"Locate button"}]}',
+    '{"question":"What is the activity progress bar fill?","views":[{"event":249,"label":"activity_bar","region":{"x":360,"y":550,"width":650,"height":110}}]}',
+    '{"question":"Activity bar fill and chest claim states?","views":[{"event":249,"moment":0,"label":"bar","region":{"x":360,"y":550,"height":110,"width":650}}]}',
+    '{"question":"Is there an interaction icon near the tree?","views":[{"event":270,"label":"tree area","region":{"x":560,"y":280,"width":300,"height":260}}]}',
+    '{"question":"What UI icons/text are visible?","views":[{"event":309,"label":"bottom-left","region":{"x":0,"y":540,"width":400,"height":180}},{"event":309,"label":"center","region":{"x":500,"y":300,"width":400,"height":200}}]}',
+)
+
+
+class CloudPhoneToolTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"VISTA_INSPECTION_COOLDOWN": "5"}))
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.browser = FakeRuntime()
+        small = make_frame(512, 288)
+        self.browser._start = BrowserStep((small,), self.browser._start.state)
+        self.browser._action = self.browser._start
+        self.session = CloudPhoneSession(self.browser, game_id="test", goal="test")
+        experiment = Experiment(
+            "Cloud phone", "test", "test", make_profile(goal="test"),
+            "codex", "test", "low", {}, {}, "test",
+        )
+        self.runtime = TaskRuntime(
+            self.session, experiment, artifact_dir=self.root / "artifacts"
+        )
+        self.addCleanup(self.runtime.close)
+        self.dispatcher = tool_interface(self.runtime, "codex").executor
+        self.call_number = 0
+
+    def execute(self, tool: str, args: object):
+        self.call_number += 1
+        self.runtime.acknowledge()
+        if self.runtime.boundary:
+            self.runtime.begin_turn(self.runtime.prepare_input(Phase.STEP))
+        return self.dispatcher.execute(tool, args, str(self.call_number))
+
+    def test_m2_inspect_calls_validate_and_render_archived_frames(self) -> None:
+        frame = make_frame(1280, 720)
+        archived_events = {61, 73, 249, 270, 309}
+        for event in range(1, max(archived_events) + 1):
+            bundle = ObservationBundle()
+            if event in archived_events:
+                observations = []
+                for index in range(2 if event == 249 else 1):
+                    moment = f"m2-{event}-{index}"
+                    visual = Visual("screen", moment, frame.png, frame.width, frame.height)
+                    observations.append(
+                        Observation(moment, (visual,), EvidenceKind.HISTORICAL)
+                    )
+                bundle = ObservationBundle(tuple(observations))
+            self.assertEqual(self.runtime.context.record_event(bundle), event)
+        self.runtime.context._inspection_cooldown = 0
+        schema = next(
+            tool["inputSchema"] for tool in self.runtime.tools() if tool["name"] == "inspect"
+        )
+        validator = Draft202012Validator(schema)
+        for call in M2_CALLS:
+            payload = json.loads(call)
+            with self.subTest(payload=payload):
+                self.assertEqual(
+                    [error.json_path for error in validator.iter_errors(payload)], []
+                )
+                result = self.execute("inspect", payload)
+                self.assertTrue(result.success, result.text)
+                self.assertEqual(len(result.images), len(payload["views"]))
+                for request, rendered in zip(
+                    payload["views"], json.loads(result.text)["views"], strict=True
+                ):
+                    self.assertEqual(rendered["event"], request["event"])
+                    self.assertEqual(rendered["label"], request["label"])
+                    expected_moment = request.get("moment", int(request["event"] == 249))
+                    self.assertEqual(rendered["moment"], expected_moment)
+                    self.assertEqual(
+                        rendered["region"],
+                        request.get("region", {"x": 0, "y": 0, "width": 1280, "height": 720}),
+                    )
+
+    def test_schema_error_identifies_field_without_echoing_values_or_keys(self) -> None:
+        view = {"event": 0, "label": "test"}
+        region = {"x": 0, "y": 0, "width": 0, "height": 1}
+        cases = (
+            ([], "arguments: must be an object"),
+            ({"question": "test"}, "views: is required"),
+            ({"question": "test", "views": [view | {"region": region}]},
+             "views[0].region.width: must be at least 1"),
+            ({"question": "test", "views": [view | {"event": "private-token"}]},
+             "views[0].event: must be an integer"),
+            ({"question": "test", "views": [view | {"private-token": True}]},
+             "views[0]: contains unexpected fields"),
+        )
+        for payload, expected in cases:
+            with self.subTest(expected=expected):
+                result = self.execute("inspect", payload)
+                self.assertFalse(result.success)
+                self.assertEqual(result.text, f"Invalid tool arguments ({expected}).")
+        self.assertEqual(self.runtime.context.inspection_count, 0)
+
+    def test_inspect_cooldown_still_allows_validation_feedback(self) -> None:
+        request = {"question": "test", "views": [{"event": 0, "label": "test"}]}
+        self.assertTrue(self.execute("inspect", request).success)
+        self.assertIn("cooldown", self.execute("inspect", request).text)
+        invalid = self.execute("inspect", {"question": "test"})
+        self.assertEqual(invalid.text, "Invalid tool arguments (views: is required).")
+        self.assertEqual(self.runtime.context.inspection_count, 1)
+        self.assertTrue(self.tap(100).success)
+        self.assertTrue(self.execute("inspect", request).success)
+
+    def test_crop_bounds_use_the_selected_frame(self) -> None:
+        result = self.execute("inspect", {
+            "question": "test",
+            "views": [{"event": 0, "label": "test",
+                       "region": {"x": 500, "y": 0, "width": 13, "height": 1}}],
+        })
+        self.assertFalse(result.success)
+        self.assertIn("views[0].region", result.text)
+        self.assertIn("512x288", result.text)
+        self.assertEqual(result.images, ())
+
+    def test_thin_crop_on_a_larger_frame_keeps_a_nonzero_height(self) -> None:
+        self.browser._action = BrowserStep(
+            (make_frame(1280, 720),), self.browser._start.state
+        )
+        self.assertTrue(self.tap(100).success)
+        event = self.runtime.context.public_events[-1]["event"]
+        result = self.execute("inspect", {
+            "question": "test",
+            "views": [{"event": event, "label": "test",
+                       "region": {"x": 0, "y": 719, "width": 1280, "height": 1}}],
+        })
+        self.assertTrue(result.success, result.text)
+        [view] = json.loads(result.text)["views"]
+        self.assertEqual(view["image_size"], {"width": 512, "height": 1})
+
+    def test_legacy_dispatcher_reports_inspect_schema_error(self) -> None:
+        controller = Mock(
+            compact_checkpoint_marker=None, compact_restore_marker=None,
+            retry_boundary_pending=False, display_size=512,
+        )
+        dispatcher = GameToolDispatcher(
+            controller=controller, guide_path=self.root / "GUIDE.md",
+            working_path=self.root / "WORKING.md",
+        )
+        result = dispatcher.execute("inspect", {
+            "question": "test", "views": [{"turn": 0, "label": "test", "frame": -1}],
+        }, "legacy")
+        self.assertFalse(result.success)
+        self.assertEqual(
+            result.text, "Invalid tool arguments (views[0].frame: must be at least 0)."
+        )
+        controller.handle.assert_not_called()
+
+    def tap(self, x: int, y: int = 100):
+        return self.execute("tap", {"x": x, "y": y})
+
+    def test_nearby_no_change_taps_warn_starting_at_three(self) -> None:
+        self.assertNotIn("consecutive taps", self.tap(100).text)
+        self.assertNotIn("consecutive taps", self.tap(120).text)
+        third = self.tap(140)
+        self.assertIn("3 consecutive taps near (140, 100)", third.text)
+        self.assertIn("`inspect`", third.text)
+        self.assertIn("different target or action", third.text)
+        self.assertIn("4 consecutive taps near (140, 100)", self.tap(140).text)
+
+    def test_distant_tap_resets_the_streak(self) -> None:
+        self.tap(100)
+        self.tap(100)
+        self.assertNotIn("consecutive taps", self.tap(121).text)
+        self.assertNotIn("consecutive taps", self.tap(121).text)
+        self.assertIn("3 consecutive taps", self.tap(121).text)
+
+    def test_changed_tap_resets_the_streak(self) -> None:
+        self.tap(100)
+        self.tap(100)
+        frame = make_frame(512, 288, color="white")
+        self.browser._action = BrowserStep((frame,), self.browser._start.state)
+        self.assertNotIn("consecutive taps", self.tap(100).text)
+        self.assertTrue(self.session.last_action_changed)
+        for _ in range(2):
+            self.assertNotIn("consecutive taps", self.tap(100).text)
+        self.assertIn("3 consecutive taps", self.tap(100).text)
+
+    def test_environment_and_support_tools_reset_the_streak(self) -> None:
+        for name, args in (
+            ("wait", {"ms": 0}),
+            ("inspect", {"question": "test", "views": [{"event": 0, "label": "test"}]}),
+        ):
+            with self.subTest(name=name):
+                self.tap(100)
+                self.tap(100)
+                reply = self.execute(name, args)
+                self.assertTrue(reply.success, reply.text)
+                for _ in range(2):
+                    self.assertNotIn("consecutive taps", self.tap(100).text)
+                self.assertIn("3 consecutive taps", self.tap(100).text)

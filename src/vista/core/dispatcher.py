@@ -8,10 +8,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from jsonschema import Draft202012Validator
+
 from vista.core.audit_todos import AuditTodoLedger
 from vista.core.json import canonical
 from vista.core.player import ToolExecutor
-from vista.core.tools import MAX_GUIDE_CHARS, MAX_WORKING_CHARS
+from vista.core.tools import (
+    MAX_GUIDE_CHARS,
+    MAX_WORKING_CHARS,
+    build_inspect_tool,
+    schema_argument_error,
+)
 
 
 @dataclass(frozen=True)
@@ -84,26 +91,31 @@ class GameToolDispatcher:
                     False,
                 )
 
-        if tool == "inspect" and hasattr(self.controller, "inspection_allowed"):
-            if not self.controller.inspection_allowed():
-                remaining = (
-                    self.controller.inspection_cooldown_remaining()
-                    if hasattr(self.controller, "inspection_cooldown_remaining")
-                    else 0
-                )
-                wait_hint = (
-                    f" ({remaining} more action(s) unless screen fails to change)"
-                    if remaining > 0
-                    else ""
-                )
-                return ToolExecution(
-                    f"Inspect is on cooldown{wait_hint}. Act directly from the current "
-                    "screenshot; inspect unlocks immediately if an action produces no screen change.",
-                    False,
-                )
-            self.controller.note_inspection()
         if self.delegate is not None:
             return self.delegate.execute(tool, arguments, call_id)
+        if tool == "inspect":
+            schema = build_inspect_tool(self.controller.display_size)["inputSchema"]
+            error = next(Draft202012Validator(schema).iter_errors(arguments), None)
+            if error is not None:
+                return ToolExecution(schema_argument_error(error), False)
+            if hasattr(self.controller, "inspection_allowed"):
+                if not self.controller.inspection_allowed():
+                    remaining = (
+                        self.controller.inspection_cooldown_remaining()
+                        if hasattr(self.controller, "inspection_cooldown_remaining")
+                        else 0
+                    )
+                    wait_hint = (
+                        f" ({remaining} more action(s) unless screen fails to change)"
+                        if remaining > 0
+                        else ""
+                    )
+                    return ToolExecution(
+                        f"Inspect is on cooldown{wait_hint}. Act directly from the current "
+                        "screenshot; inspect unlocks immediately if an action produces no screen change.",
+                        False,
+                    )
+                self.controller.note_inspection()
         if not isinstance(arguments, dict):
             arguments = {}
         if tool == "read_guide":

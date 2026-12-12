@@ -20,9 +20,9 @@ from vista.benchmarks.cloudphone.profiles import system_prompt
 from vista.benchmarks.cloudphone.session import CloudPhoneSession
 
 
-def make_frame(width: int, height: int) -> Frame:
+def make_frame(width: int, height: int, *, color: str = "black") -> Frame:
     buffer = io.BytesIO()
-    Image.new("RGB", (width, height), (0, 0, 0)).save(buffer, format="PNG")
+    Image.new("RGB", (width, height), color).save(buffer, format="PNG")
     return Frame.from_png(buffer.getvalue())
 
 

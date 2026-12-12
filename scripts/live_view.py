@@ -39,7 +39,7 @@ ACTION_TOOLS = frozenset(
 MAX_RECENT_ACTIONS = 8
 MAX_TIMELINE_ITEMS = 120
 MAX_UPDATE_EVENTS = 160
-VIEWER_IDLE_TIMEOUT_SECONDS = 15.0
+VIEWER_IDLE_TIMEOUT_SECONDS = 10.0
 TAP_BUCKET_PX = 20
 PLAYBOOK_USAGE = "请在界面「参考攻略 (PLAYBOOK.md)」编辑器中直接替换、追加或清空内容"
 MAX_COMMAND_BYTES = 20_000
@@ -139,7 +139,7 @@ class LiveCapture:
         self._cached_info: dict[str, Any] | None = None
         self._cached_info_at = 0.0
         self._error: str | None = None
-        self._last_viewer_at = time.time()
+        self._last_viewer_at = 0.0
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -1242,8 +1242,6 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path != "/healthz" and not self._require_auth():
             return
         if parsed.path == "/api/state":
-            if self.live is not None:
-                self.live.touch_viewer()
             live_info = {
                 "mode": self.capture_mode,
                 **(self.live.status() if self.live is not None else {}),

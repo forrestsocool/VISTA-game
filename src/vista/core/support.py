@@ -24,7 +24,12 @@ from vista.core.session import (
     SessionController,
     atomic_write_text,
 )
-from vista.core.tools import UPDATE_AUDIT_TODO_TOOL, build_tools
+from vista.core.tools import (
+    UPDATE_AUDIT_TODO_TOOL,
+    build_tools,
+    invalid_tool_arguments,
+    visual_region_schema,
+)
 
 from .contracts import (
     Capability,
@@ -677,17 +682,29 @@ class TaskContext(SessionController):
         selections = []
         references = []
         sources = []
-        for selection in arguments["views"]:
+        for index, selection in enumerate(arguments["views"]):
             try:
                 reference, visual = self._select(selection)
             except ValueError as exc:
                 return ToolReply(str(exc), success=False)
+            region = selection.get("region")
+            if name == "inspect" and region is not None and (
+                region["x"] + region["width"] > visual.width
+                or region["y"] + region["height"] > visual.height
+            ):
+                return ToolReply(
+                    invalid_tool_arguments(
+                        f"views[{index}].region",
+                        f"must fit within the selected {visual.width}x{visual.height} image",
+                    ),
+                    success=False,
+                )
             number, _ = self._sources[visual.source_id]
             selections.append(
                 {
                     key: value
                     for key, value in selection.items()
-                    if key not in {"event", "moment", "view"}
+                    if key not in {"event", "moment", "view", "question"}
                 }
                 | {"turn": number}
             )
@@ -810,10 +827,18 @@ class TaskContext(SessionController):
                         },
                     }
                 )
+                if name == "inspect":
+                    # Event frames can have different sizes from the initial input.
+                    item["properties"]["region"] = visual_region_schema()
+                    item["properties"]["question"] = {
+                        **schema["properties"]["question"],
+                        "description": "Optional question specific to this view.",
+                    }
                 definition["description"] = (
                     "Inspect one or more supplied visuals without changing the task. "
                     "Select an event, optionally an earlier moment and a view name. "
-                    "Include a visual question and a label for each view. Regions use original image pixels; "
+                    "Include a top-level visual question and a label for each view. "
+                    "Regions must fit within the selected image in its original pixels; "
                     f"crops are enlarged proportionally without smoothing to fit within {self.display_size}x{self.display_size}."
                     if name == "inspect"
                     else "Read RGB samples from one or more supplied visuals without changing the task. "
