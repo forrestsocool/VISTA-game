@@ -47,17 +47,19 @@ RUN npm install -g "@deepseek-ai/dsh@${DSH_VERSION}" --no-audit --no-fund \
 # Bootstrap DSH headless profile skeleton
 RUN dsh --profile headless --help >/dev/null 2>&1 || true
 
-# Create Python 3.12 venv and install VISTA + Playwright Chromium (multi-arch)
+# Create Python 3.12 venv and install Playwright Chromium BEFORE copying app code (fast rebuilds)
 WORKDIR /opt/vista-game
+RUN python3.12 -m venv /opt/vista-venv \
+    && /opt/vista-venv/bin/pip install --upgrade pip \
+    && /opt/vista-venv/bin/pip install "playwright==1.45.0" \
+    && /opt/vista-venv/bin/playwright install --with-deps chromium
+
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 COPY scripts ./scripts
 COPY docker ./docker
 
-RUN python3.12 -m venv /opt/vista-venv \
-    && /opt/vista-venv/bin/pip install --upgrade pip \
-    && /opt/vista-venv/bin/pip install -e ".[cloudphone]" \
-    && /opt/vista-venv/bin/playwright install --with-deps chromium \
+RUN /opt/vista-venv/bin/pip install --no-build-isolation -e ".[cloudphone]" || /opt/vista-venv/bin/pip install -e ".[cloudphone]" \
     && chmod +x /opt/vista-game/docker/entrypoint.sh /opt/vista-game/scripts/*.sh
 
 EXPOSE 8765 8766

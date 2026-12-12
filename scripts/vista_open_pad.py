@@ -69,7 +69,7 @@ def main() -> int:
             webapp.wait_for_timeout(300)
         except Exception:
             pass
-        webapp.wait_for_selector(".pad-item.item", timeout=15_000)
+        webapp.wait_for_selector(".pad-item.item", timeout=45_000)
         close = webapp.locator(".daily-notice-modal .close-btn")
         if close.count():
             try:
@@ -98,7 +98,7 @@ def main() -> int:
             target.locator(".func").click(timeout=5_000)
         except Exception:
             webapp.reload(wait_until="domcontentloaded", timeout=30_000)
-            webapp.wait_for_selector(".pad-item.item", timeout=15_000)
+            webapp.wait_for_selector(".pad-item.item", timeout=45_000)
             close = webapp.locator(".daily-notice-modal .close-btn")
             if close.count():
                 try:

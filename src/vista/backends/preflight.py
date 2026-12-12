@@ -38,7 +38,8 @@ def check_transport(backend: str, binary: Path | None) -> tuple[Path, dict[str, 
         timeout=20,
     )
     version = result.stdout.strip()
-    if (version.split()[0] if backend == "claude" and version else version) != expected:
+    actual = version.split()[0] if backend == "claude" and version else version
+    if actual != expected and not actual.startswith(f"{expected}-"):
         raise RuntimeError(f"Expected {expected}, found {version or 'unknown'}")
     image = subprocess.run(
         ["docker", "image", "inspect", PLAYER_IMAGE, "--format", "{{json .Id}}"],
