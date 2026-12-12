@@ -243,7 +243,10 @@ def default_codex_bin() -> Path:
         check=False,
     )
     version = (completed.stdout or completed.stderr).strip()
-    if completed.returncode != 0 or version != PINNED_CODEX_CLI_VERSION:
+    if completed.returncode != 0 or not (
+        version == PINNED_CODEX_CLI_VERSION
+        or version.startswith(f"{PINNED_CODEX_CLI_VERSION}-")
+    ):
         raise RuntimeError(
             f"Expected {PINNED_CODEX_CLI_VERSION}, found {version or 'unknown'} "
             f"at {resolved}"

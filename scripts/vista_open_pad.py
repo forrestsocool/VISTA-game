@@ -126,7 +126,7 @@ def main() -> int:
         start = webapp.get_by_text("开始控制", exact=True)
         if start.count():
             start.first.click()
-        webapp.wait_for_timeout(4_000)
+        webapp.wait_for_timeout(8_000)
 
         player = next(
             (
