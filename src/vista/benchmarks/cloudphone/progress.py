@@ -10,6 +10,30 @@ from PIL import Image
 from .hud_digits import M2_DIGITS, M3_DIGITS
 
 
+def paid_roll_warning(game_id: str, data: bytes, x: int, y: int) -> str:
+    """Match both the panel title and currency/price at the known payment control."""
+    if game_id == "redfinger-m2" and 826 <= x <= 1033 and 547 <= y <= 604:
+        title = (594, 104, 683, 139), 0xffffc3e7c3c383d7c3d781d1ffffffff
+        price = (838, 558, 995, 595), 0x0000200070fef0887028600060011f0f
+        cost = "炼化 costs 30,000 银两, not 师贡"
+    elif game_id == "redfinger-m3" and 1050 <= x <= 1266 and 660 <= y <= 701:
+        title = (1124, 21, 1190, 61), 0x000002043e741e342e7c1a041e040000
+        price = (882, 665, 985, 694), 0x000038003aac7bbe7bbe7bbe70400000
+        cost = "경지 수련 costs 10,000 돈"
+    else:
+        return ""
+    with Image.open(io.BytesIO(data)) as frame:
+        if frame.size != (1280, 720):
+            return ""
+        # 16x8 average hashes tolerate video compression and button highlights.
+        for (box, expected), tolerance in ((title, 10), (price, 20)):
+            grid = np.asarray(frame.crop(box).convert("L").resize((16, 8), Image.Resampling.BOX))
+            bits = int.from_bytes(np.packbits(grid > grid.mean()).tobytes(), "big")
+            if (bits ^ expected).bit_count() > tolerance:
+                return ""
+    return f"{cost}. Skip this paid reroll. Close the panel and choose another route"
+
+
 def _number(mask: np.ndarray, digits, length: int) -> int | None:
     # Omit punctuation and refuse ambiguous, clipped or merged glyphs.
     edges = np.flatnonzero(np.diff(np.r_[False, mask.any(axis=0), False]))

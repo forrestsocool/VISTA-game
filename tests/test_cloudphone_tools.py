@@ -73,6 +73,34 @@ class CloudPhoneToolTests(unittest.TestCase):
             self.assertTrue(self.execute("tap", {"x": 151, "y": 200}).success)
             self.assertEqual([c.args[0] for c in act.call_args_list], ["wait", "tap", "tap", "wait", "tap"])
 
+    def test_paid_roll_requires_matching_screen_and_price_and_only_blocks_purchase(self):
+        # Synthetic binary grids replace live frames. Replay both actual tap locations.
+        for game, x, y, title, price in (
+            ("redfinger-m2", 905, 578, ((594, 104, 683, 139), 0xffffc3e7c3c383d7c3d781d1ffffffff),
+             ((838, 558, 995, 595), 0x0000200070fef0887028600060011f0f)),
+            ("redfinger-m3", 1140, 681, ((1124, 21, 1190, 61), 0x000002043e741e342e7c1a041e040000),
+             ((882, 665, 985, 694), 0x000038003aac7bbe7bbe7bbe70400000)),
+        ):
+            image = Image.new("L", (1280, 720))
+            point = {"x": x, "y": y}
+            close = {"x": 1066, "y": 97}
+            self.session.game_id = game
+            for box, bits in (price, title):
+                tile = Image.frombytes("1", (16, 8), bits.to_bytes(16, "big"))
+                image.paste(tile.resize((box[2]-box[0], box[3]-box[1])), box)
+                buf = io.BytesIO()
+                image.save(buf, format="PNG")
+                self.session._last_frame_png = buf.getvalue()
+                if box == price[0]:
+                    self.assertFalse(self.session._guard("tap", point))
+            self.assertFalse(self.session._guard("tap", close))
+            self.assertTrue(self.session._guard("tap_sequence", {"steps": [close, point]}))
+            self.assertTrue(self.session._guard("long_press", point))
+            with patch.object(self.browser, "act", wraps=self.browser.act) as act:
+                self.assertFalse(self.execute("tap", point).success)
+                act.assert_called_once_with("wait", {"ms": 250})
+            self.assertTrue(self.execute("tap", point).success)
+
     def test_m2_back_only_once_for_persistent_input_bar_with_fresh_confirmation(self):
         image = Image.new("RGB", (1280, 720))
         ImageDraw.Draw(image).rectangle((101, 626, 1178, 708), "white", "#f39a23", 4)

@@ -30,7 +30,7 @@ from .environment import (
     redact_url,
 )
 from .profiles import action_specs
-from .progress import ProgressMonitor, read_hud
+from .progress import ProgressMonitor, paid_roll_warning, read_hud
 
 VIEW = "screen"
 SCREEN_PROMPT = "Cloud-phone screen: use this image's exact pixel dimensions for coordinates.\n"
@@ -282,10 +282,14 @@ class CloudPhoneSession:
             return "Back can exit M2. Use a visible panel close or cancel control"
         if name not in ("tap", "tap_sequence"):
             self._tap_history.clear()
-            return ""
+            if name != "long_press":
+                return ""
         for point in arguments["steps"] if name == "tap_sequence" else [arguments]:
             x, y = point["x"], point["y"]
-            if self.hud.get("collapsed") and 940 <= x <= 1185 and 560 <= y <= 700:
+            if self._last_frame_png:
+                if warning := paid_roll_warning(self.game_id, self._last_frame_png, x, y):
+                    return warning
+            if name != "long_press" and self.hud.get("collapsed") and 940 <= x <= 1185 and 560 <= y <= 700:
                 return "More is collapsed. Expand 更多 and locate the icon again"
         if name == "tap" and self._last_frame_png:
             with Image.open(io.BytesIO(self._last_frame_png)) as frame:
