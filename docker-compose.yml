@@ -12,6 +12,7 @@ services:
       dockerfile: Dockerfile.app
     image: vista-game-app:latest
     container_name: vista-game
+    hostname: vista-game
     restart: unless-stopped
     shm_size: "2g"
     env_file:

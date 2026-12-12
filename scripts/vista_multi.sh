@@ -67,6 +67,9 @@ ensure_chrome() {
             exit 1
         }
         mkdir -p "$ROOT/runs/vista-watchdog" "$VISTA_CHROME_PROFILE_DIR"
+        rm -f "$VISTA_CHROME_PROFILE_DIR/SingletonLock" \
+              "$VISTA_CHROME_PROFILE_DIR/SingletonCookie" \
+              "$VISTA_CHROME_PROFILE_DIR/SingletonSocket"
         setsid nohup "$chrome_bin" \
             --headless=new \
             --remote-debugging-port=9222 \
