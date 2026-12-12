@@ -44,7 +44,7 @@ resolve_chrome_bin() {
         echo "$VISTA_CHROME_BIN"
         return 0
     fi
-    for candidate in google-chrome-stable chromium chromium-browser; do
+    for candidate in google-chrome-stable brave-browser chromium chromium-browser; do
         if command -v "$candidate" >/dev/null 2>&1; then
             command -v "$candidate"
             return 0
@@ -63,7 +63,7 @@ ensure_chrome() {
     if ! ss -ltn 2>/dev/null | grep -q ':9222 '; then
         local chrome_bin
         chrome_bin="$(resolve_chrome_bin)" || {
-            echo "No Chromium/Chrome binary found (set VISTA_CHROME_BIN)"
+            echo "No Chrome, Brave, or Chromium binary found (set VISTA_CHROME_BIN)"
             exit 1
         }
         mkdir -p "$ROOT/runs/vista-watchdog" "$VISTA_CHROME_PROFILE_DIR"

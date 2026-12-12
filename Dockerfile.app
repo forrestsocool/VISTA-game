@@ -23,6 +23,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-pip \
     docker.io \
     bubblewrap \
+    && curl -fsSL --retry 3 https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg \
+        -o /usr/share/keyrings/brave-browser-archive-keyring.gpg \
+    && curl -fsSL --retry 3 https://brave-browser-apt-release.s3.brave.com/brave-browser.sources \
+        -o /etc/apt/sources.list.d/brave-browser-release.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends brave-browser \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Node.js 24 matching container architecture (arm64 / amd64)
@@ -47,12 +53,11 @@ RUN npm install -g "@deepseek-ai/dsh@${DSH_VERSION}" --no-audit --no-fund \
 # Bootstrap DSH headless profile skeleton
 RUN dsh --profile headless --help >/dev/null 2>&1 || true
 
-# Create Python 3.12 venv and install Playwright Chromium BEFORE copying app code (fast rebuilds)
+# Cache the Playwright CDP client separately from app code. Brave supplies the browser.
 WORKDIR /opt/vista-game
 RUN python3.12 -m venv /opt/vista-venv \
     && /opt/vista-venv/bin/pip install --upgrade pip \
-    && /opt/vista-venv/bin/pip install "playwright==1.45.0" \
-    && /opt/vista-venv/bin/playwright install --with-deps chromium
+    && /opt/vista-venv/bin/pip install "playwright==1.45.0"
 
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src

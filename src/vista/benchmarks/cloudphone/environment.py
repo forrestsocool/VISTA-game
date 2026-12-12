@@ -19,7 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 from PIL import Image
 
@@ -428,6 +428,7 @@ class CloudPhoneBrowser:
         self._last_capture_size: tuple[int, int] | None = None
         self._last_capture_box: dict[str, float] | None = None
         self._last_window_repair = -float("inf")
+        self._last_redfinger_reconnect = -float("inf")
         self._capture_diagnostics: dict[str, Any] | None = None
         try:
             self._run(self._launch)
@@ -516,6 +517,7 @@ class CloudPhoneBrowser:
         self._page.wait_for_load_state("domcontentloaded", timeout=self.timeout_ms)
         self._recovery_url = self._compute_recovery_url()
         self._wait(self.login_wait_ms + self.settle_ms)
+        self._maybe_reconnect_redfinger()
         self._find_capture_target()
 
     def _bind_page(self, page: Any) -> None:
@@ -632,16 +634,20 @@ class CloudPhoneBrowser:
                     pass
 
     def _ensure_live_page(self) -> bool:
-        """Reacquire an open tab or reopen the recovery URL if the current page closed."""
+        """Recover the stream or replace the current page when needed."""
         page_url_match = getattr(self, "_page_url_match", None)
         if self._page is not None and not self._page.is_closed():
             if not page_url_match or page_url_match in (self._page.url or ""):
-                return False
+                reconnected = self._maybe_reconnect_redfinger()
+                if reconnected:
+                    self._find_capture_target()
+                return reconnected
         if self._context is None:
             raise RuntimeError("The cloud-phone browser context is unavailable")
         chosen = self._select_live_page(list(self._context.pages))
         if chosen is not None:
             self._bind_page(chosen)
+            self._maybe_reconnect_redfinger()
             self._find_capture_target()
             return True
         pad_name = getattr(self, "_redfinger_pad_name", None)
@@ -649,6 +655,7 @@ class CloudPhoneBrowser:
             reopened = self._reopen_redfinger_pad()
             if reopened is not None:
                 self._bind_page(reopened)
+                self._maybe_reconnect_redfinger()
                 self._find_capture_target()
                 return True
             raise RuntimeError(
@@ -665,6 +672,7 @@ class CloudPhoneBrowser:
                 timeout=self.timeout_ms,
             )
             self._wait(max(self.settle_ms, 2_000))
+            self._maybe_reconnect_redfinger()
             self._find_capture_target()
             return True
         raise RuntimeError(
@@ -910,6 +918,7 @@ class CloudPhoneBrowser:
 
     def _start(self) -> BrowserStep:
         self._wait(self.settle_ms)
+        self._ensure_live_page()
         frames = self._capture_frames()
         return BrowserStep(frames, self._state())
 
@@ -1004,6 +1013,37 @@ class CloudPhoneBrowser:
 
     def _is_redfinger(self) -> bool:
         return "h5app.gc.com.cn" in self._page.url
+
+    def _maybe_reconnect_redfinger(self) -> bool:
+        page = self._page
+        url = urlsplit(page.url)
+        if (
+            url.hostname != "h5app.gc.com.cn"
+            or not url.path.endswith("/player-window")
+            or "padId" not in parse_qs(url.query)
+            or time.monotonic() - self._last_redfinger_reconnect < 5
+        ):
+            return False
+
+        from playwright.sync_api import Error
+
+        try:
+            visible = page.locator(":visible")
+            error = page.get_by_text("连接云手机异常").and_(visible).first
+            if not error.is_visible():
+                return False
+            button = page.get_by_role("button", name="尝试重连", exact=True)
+            button = button.and_(visible).first
+            if not button.is_visible():
+                return False
+            self._last_redfinger_reconnect = time.monotonic()
+            button.click(timeout=1_000)
+        except Error:
+            # The popup can close or change while reconnect is being attempted.
+            return False
+
+        self._wait(1_500)
+        return True
 
     def _redfinger_nav_key(self, key: str) -> bool:
         normalized = key.strip().lower()

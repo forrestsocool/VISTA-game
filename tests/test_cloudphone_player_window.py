@@ -4,8 +4,76 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
+from unittest.mock import Mock, patch
 
 from vista.benchmarks.cloudphone.environment import CloudPhoneBrowser
+
+
+class RedfingerReconnectTests(unittest.TestCase):
+    def setUp(self):
+        self.env = object.__new__(CloudPhoneBrowser)
+        self.env._page_url_match = None
+        self.env._last_redfinger_reconnect = -float("inf")
+        self.env._find_capture_target = Mock()
+        self.env._wait = Mock()
+        self.page = self.env._page = Mock(
+            url="https://h5app.gc.com.cn/webapp/player-window?padId=123"
+        )
+        self.page.is_closed.return_value = False
+        self.error = self.page.get_by_text.return_value.and_.return_value.first
+        self.reconnect = self.page.get_by_role.return_value.and_.return_value.first
+
+    def test_reconnect_requires_both_visible_controls(self):
+        for error_visible, button_visible in (
+            (False, False),
+            (True, False),
+            (False, True),
+        ):
+            with self.subTest(
+                error_visible=error_visible, button_visible=button_visible
+            ):
+                self.error.is_visible.return_value = error_visible
+                self.reconnect.is_visible.return_value = button_visible
+                self.assertFalse(self.env._ensure_live_page())
+                self.reconnect.click.assert_not_called()
+                self.env._wait.assert_not_called()
+                self.env._find_capture_target.assert_not_called()
+
+        self.error.is_visible.return_value = True
+        self.reconnect.is_visible.return_value = True
+        self.assertTrue(self.env._ensure_live_page())
+        self.page.get_by_text.assert_called_with("连接云手机异常")
+        self.page.get_by_role.assert_called_with("button", name="尝试重连", exact=True)
+        self.reconnect.click.assert_called_once()
+        self.env._wait.assert_called_once()
+        self.env._find_capture_target.assert_called_once()
+
+    def test_reconnect_has_a_cooldown(self):
+        self.error.is_visible.return_value = True
+        self.reconnect.is_visible.return_value = True
+        with patch(
+            "vista.benchmarks.cloudphone.environment.time.monotonic",
+            return_value=100,
+        ) as now:
+            self.assertTrue(self.env._ensure_live_page())
+            now.return_value = 101
+            self.assertFalse(self.env._ensure_live_page())
+            self.reconnect.click.assert_called_once()
+            now.return_value = 106
+            self.assertTrue(self.env._ensure_live_page())
+        self.assertEqual(self.reconnect.click.call_count, 2)
+
+    def test_reconnect_ignores_other_pages(self):
+        for url in (
+            "https://h5app.gc.com.cn/webapp/player-window",
+            "https://h5app.gc.com.cn/webapp/?padId=123",
+            "https://example.com/webapp/player-window?padId=123",
+        ):
+            with self.subTest(url=url):
+                self.page.url = url
+                self.assertFalse(self.env._ensure_live_page())
+        self.page.get_by_text.assert_not_called()
+        self.reconnect.click.assert_not_called()
 
 
 @unittest.skipUnless(
@@ -41,6 +109,8 @@ class PlayerWindowTests(unittest.TestCase):
                     live = object.__new__(LiveCapture)
                     live.capture_target, live.capture_selector = "element", "canvas"
                     live.quality = 65
+                    live._cached_info = None
+                    live._cached_info_at = 0.0
                     for _ in range(12):
                         barrier.wait()
                         frame = Frame.from_bytes(live._capture_page(viewer, cdp))
