@@ -46,6 +46,15 @@ def read_hud(game_id: str, data: bytes) -> dict[str, int]:
         rgb = np.asarray(frame.convert("RGB"), dtype=np.int16)
     sample = {}
     if game_id == "redfinger-m2":
+        # Android's full-width editor can outlive the keyboard and cover the HUD.
+        # Require the exposed orange outline on all sides and a white interior.
+        r, g, b = rgb[624:711, 98:1182].transpose(2, 0, 1)
+        orange = (r > 195) & (r > g + 33) & (g > 100) & (g > b + 45)
+        if (orange[:7].any(axis=0).mean() > .92 and orange[-7:].any(axis=0).mean() > .92
+                and orange[:, :8].any(axis=1).mean() > .90
+                and orange[:, -8:].any(axis=1).mean() > .90
+                and (rgb[651:698, 111:1169].min(axis=2) > 205).mean() > .80):
+            sample["input_bar"] = 1
         r, g, b = rgb[8:24, 145:285].transpose(2, 0, 1)
         bound = _number((r > 157) & (g > 145) & (g > b + 32), M2_DIGITS, 7)
         r, g, b = rgb[8:24, 390:515].transpose(2, 0, 1)

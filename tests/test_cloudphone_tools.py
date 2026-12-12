@@ -73,6 +73,27 @@ class CloudPhoneToolTests(unittest.TestCase):
             self.assertTrue(self.execute("tap", {"x": 151, "y": 200}).success)
             self.assertEqual([c.args[0] for c in act.call_args_list], ["wait", "tap", "tap", "wait", "tap"])
 
+    def test_m2_back_only_once_for_persistent_input_bar_with_fresh_confirmation(self):
+        image = Image.new("RGB", (1280, 720))
+        ImageDraw.Draw(image).rectangle((101, 626, 1178, 708), "white", "#f39a23", 4)
+        buf = io.BytesIO()
+        image.save(buf, format="PNG")
+        bar = BrowserStep((Frame.from_png(buf.getvalue()),), {})
+        plain = BrowserStep((make_frame(1280, 720),), {})
+        self.session.game_id = "redfinger-m2"
+        with patch.object(self.browser, "act", side_effect=[
+            bar, bar, plain, bar, bar, bar, bar, bar, bar,
+        ]) as act:
+            self.execute("wait", {})
+            self.execute("wait", {})
+            self.assertFalse(self.execute("key", {"key": "Back"}).success)  # gone at recheck
+            for _ in range(3):
+                self.execute("wait", {})
+            self.assertTrue(self.execute("key", {"key": "Escape"}).success)
+            self.assertFalse(self.execute("key", {"key": "Back"}).success)
+            self.assertEqual([c.args for c in act.call_args_list if c.args[0] == "key"],
+                             [("key", {"key": "Escape"})])
+
     def test_m2_inspect_calls_validate_and_render_archived_frames(self) -> None:
         frame = make_frame(1280, 720)
         archived_events = {61, 73, 249, 270, 309}

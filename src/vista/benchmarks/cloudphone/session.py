@@ -86,6 +86,8 @@ class CloudPhoneSession:
         self._last_frame_png = step.frames[-1].png
         self.progress = ProgressMonitor(game_id)
         self.hud = read_hud(game_id, self._last_frame_png)
+        self._bar_steps = 0
+        self._bar_back_used = False
         self.action_warning = self.progress.observe(0, time.monotonic(), self.hud)
         self._tap_history: list[tuple[int, int, bytes]] = []
         self.width = step.frames[-1].width
@@ -308,7 +310,15 @@ class CloudPhoneSession:
             actual = arguments
             if reason:
                 fresh = self.runtime.act("wait", {"ms": 250})
-                step = BrowserStep(fresh.frames, {**fresh.state, "skipped": reason})
+                # Only honor an explicitly requested Back on a persistent editor.
+                # A stale frame must never turn dismissal into a game exit.
+                if (name == "key" and self._bar_steps >= 2 and not self._bar_back_used
+                        and not fresh.ended and not fresh.state.get("skipped")
+                        and read_hud(self.game_id, fresh.frames[-1].png).get("input_bar")):
+                    self._bar_back_used = True
+                    step = self.runtime.act(name, arguments)
+                else:
+                    step = BrowserStep(fresh.frames, {**fresh.state, "skipped": reason})
             else:
                 if name == "wait" and self.game_id == "redfinger-m3":
                     limit = 3000 if self.hud.get("low_hp") else (5000 if self.progress.stalled else 30000)
@@ -323,6 +333,13 @@ class CloudPhoneSession:
         bundle = self._advance({"name": name, "arguments": arguments}, step)
         self.hud = read_hud(self.game_id, step.frames[-1].png)
         alert = self.progress.observe(self.decisions, time.monotonic(), self.hud)
+        self._bar_steps = self._bar_steps + 1 if self.hud.get("input_bar") else 0
+        if not self._bar_steps:
+            self._bar_back_used = False
+        if self._bar_steps == 3 and not self._bar_back_used:
+            alert += (" Android input bar covers the bottom. If editing is finished, request "
+                      "key Back once to dismiss it. Do not send text. If it persists, work "
+                      "above it and report the blocker instead of reopening chat.")
         self.private[-1]["state"].update(hud=self.hud, progress_alert=alert)
         if skipped := step.state.get("skipped"):
             if not reason:
