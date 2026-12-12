@@ -117,10 +117,10 @@ def action_specs(*, allow_reload: bool = True) -> tuple[ToolSpec, ...]:
         ToolSpec(
             "tap_sequence",
             (
-                "Execute 2 to 5 deterministic taps in sequence without waiting for "
-                "intermediate screenshots—ideal for skipping multi-line dialogue, "
-                "claiming multiple visible rewards/chests, or clicking a known "
-                "confirmation chain. Use `tap` when the next screen is uncertain. "
+                "Execute 2 to 5 taps without intermediate screenshots. Reserve "
+                "for a known double-tap gesture (same point, delay_ms 150-250). "
+                "Guarded sessions only accept two taps within 12px and 350ms. "
+                "Use separate taps across panels, claims and confirmations. "
                 "This changes the environment and costs one decision."
             ),
             {
@@ -359,6 +359,17 @@ def system_prompt(
                 "cloud-phone client."
             ),
             PLAYBOOK_POLICY,
+            (
+                "Re-locate targets on the current panel. GUIDE and review coordinates "
+                "can be stale. Check both ends of a drag on this layout. When a tap "
+                "seems ineffective, wait once for a settled frame and inspect the local "
+                "control before retrying. Do not blindly toggle a menu or cancel matching. "
+                "For audit work, keep one objective active. Record in_progress with "
+                "the next check before changing panels or waiting through combat. "
+                "Report results promptly. Verify a claim by its stamp or item change, "
+                "and report currency separately using matching icons and before/after "
+                "balances. Never assume unlabeled rewards are spendable money."
+            ),
             (
                 f"Input mode: {input_mode}. Each action costs one decision. "
                 f"{decision_limit} Call action tools directly with minimal or no "

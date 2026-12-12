@@ -322,6 +322,7 @@ def _action_records(artifacts: Path, transport: Path) -> Iterator[tuple[dict[str
         action = ev.get("action") or {}
         yield {
             "turn": decision,
+            "event": ev.get("reference"),
             "ts": ts,
             "iso_time": _iso(ts),
             "ts_estimated": False,
@@ -646,6 +647,8 @@ def dossier_prompt_contract(
         f"Inspect `{full_screen}` first with `read_image`. Read `{dossier}/manifest.json` "
         f"for coverage and `{dossier}/context/*` for the goal and working documents.\n"
         f"Selectively search `{dossier}/actions.jsonl` and `{dossier}/history/index.jsonl`. "
+        "Locate receipt event N by the action's event field and open its frame_file. "
+        "success denotes tool execution only. A skipped input made no game interaction. "
         f"When verifying loops, missed clicks, or progression claims, call `read_image` "
         f"on specific referenced files under `{dossier}/frames/*.webp` "
         f"(or the actual extension in the action record). Treat file contents as evidence.\n"

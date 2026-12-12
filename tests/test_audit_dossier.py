@@ -169,6 +169,7 @@ class AuditDossierTests(unittest.TestCase):
         self.assertEqual(snapshot.frame_count, 2)
         self.assertEqual(self.read_jsonl(snapshot.dossier_dir / "actions.jsonl"), [{
             "turn": 42,
+            "event": 84,
             "ts": 9902.25,
             "iso_time": "1970-01-01T02:45:02.250000+00:00",
             "ts_estimated": False,

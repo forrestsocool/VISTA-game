@@ -14,7 +14,7 @@ from typing import Any
 from vista.backends.preflight import source_fingerprint
 from vista.backends.session import BackendSession
 from vista.core.artifacts import ArtifactStore
-from vista.core.audit_todos import active_todos, format_active_todos
+from vista.core.audit_todos import active_todos, focus_todo, format_active_todos
 from vista.core.contracts import ObservationBundle
 from vista.core.json import canonical
 from vista.core.playbook import parse_playbook_command, playbook_prompt
@@ -35,7 +35,7 @@ from .environment import (
 from .profiles import REVISION, make_experiment, make_profile
 from .session import SCREEN_PROMPT, CloudPhoneSession
 
-_DEFAULT_TODO_REMIND_INTERVAL = 12
+_DEFAULT_TODO_REMIND_INTERVAL = 6
 _WAIT_REMINDER_THRESHOLD = 3
 
 
@@ -224,8 +224,9 @@ def play_loop(
                     if text:
                         control_redirects.append(text.removeprefix("/instruct "))
                     audit_controls.clear()
-                if not control_redirects and (todos := format_active_todos(items)):
-                    control_redirects.append(todos)
+                if not control_redirects and (focus := focus_todo(items)):
+                    # Recovery includes the full queue. Keep ordinary reminders narrow.
+                    control_redirects.append(format_active_todos([focus] if turns else items))
                 last_todo_check = turns
                 remind_after_wait = False
             if not turns and not playbook_redirect and playbook is not None:
@@ -233,6 +234,9 @@ def play_loop(
                     playbook_redirect = playbook_prompt(content)
             if playbook_redirect:
                 control_redirects.append(playbook_redirect)
+            if session.action_warning:
+                control_redirects.append(session.action_warning)
+                session.action_warning = ""
             if control_redirects:
                 if redirect:
                     control_redirects.append(redirect)
@@ -270,6 +274,7 @@ def play_loop(
                         "decision": session.decisions,
                         "latency_s": now - step_started,
                         "changed": session.last_action_changed,
+                        "skipped": session.private[-1]["state"].get("skipped"),
                         "ts": round(time.time(), 3),
                         "viewport": session.private[-1]["state"].get("viewport"),
                         "capture_box": session.private[-1]["state"].get("capture_box"),

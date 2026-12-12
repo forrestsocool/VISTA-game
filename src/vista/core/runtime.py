@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import threading
+import time
 import traceback
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -413,6 +414,7 @@ class TaskRuntime:
             self.artifacts.record(
                 "tool_started",
                 {
+                    "ts": round(time.time(), 3),
                     "call_id": call_id,
                     "tool": tool,
                     "arguments": arguments,

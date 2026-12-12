@@ -68,6 +68,7 @@ class CloudPhoneSession:
         self.closed = False
         self.private: list[dict[str, Any]] = []
         self.no_change_streak = 0
+        self.action_warning = ""
         self._no_change_taps = 0
         self._last_no_change_tap: tuple[int, int] | None = None
         self.last_action_changed: bool | None = None
@@ -246,6 +247,7 @@ class CloudPhoneSession:
         self._last_no_change_tap = None
 
     def _act(self, name: str, arguments: Any) -> ToolReply:
+        self.action_warning = ""
         if self.finished:
             return ToolReply("The cloud-phone run has ended.", success=False)
         if not isinstance(arguments, dict):
@@ -259,7 +261,34 @@ class CloudPhoneSession:
                 success=False,
             )
         bundle = self._advance({"name": name, "arguments": arguments}, step)
+        if skipped := step.state.get("skipped"):
+            self._reset_no_change_taps()
+            self.no_change_streak = 0
+            self.action_warning = (
+                f"`{name}` NOT executed ({skipped}). Locate the intended control "
+                "again on the refreshed screenshot before acting."
+            )
+            return ToolReply(
+                self.action_warning, success=False, observation=bundle, finished=self.finished
+            )
         event = f"Executed `{name}` on the cloud-phone browser."
+        if name == "tap" and self.last_capture_size_change is None:
+            x, y = arguments["x"], arguments["y"]
+            hits = 0
+            for entry in reversed(self.private[-6:]):
+                action = entry["action"]
+                if not action or action["name"] != "tap" or entry["state"].get("skipped"):
+                    continue
+                point = action["arguments"]
+                if max(abs(x - point["x"]), abs(y - point["y"])) <= NO_CHANGE_TAP_RADIUS_PX:
+                    hits += 1
+            if hits >= 3:
+                self.action_warning = (
+                    f"Repeated target near ({x}, {y}) {hits} times in the last 6 decisions. "
+                    "Check the panel and outcome with inspect. Unless a counter is advancing, "
+                    "stop repeating and try a different route or record the blocker."
+                )
+                event += " " + self.action_warning
         if name != "tap" or self.last_action_changed:
             self._reset_no_change_taps()
         else:

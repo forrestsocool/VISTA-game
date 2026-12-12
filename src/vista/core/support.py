@@ -6,6 +6,7 @@ import base64
 import copy
 import hashlib
 import os
+import re
 import threading
 from functools import partial
 from html import escape
@@ -662,6 +663,29 @@ class TaskContext(SessionController):
             raise ValueError("The context port does not execute environment actions")
 
     def _memory_reply(self, name: str, arguments: Any) -> ToolReply:
+        if (
+            name == "update_audit_todo"
+            and arguments.get("status") == "verified"
+            and self._current_ref is not None
+            and self._current_ref[0] > 0
+        ):
+            # Check the cited screenshot exists in this run. System-2 still
+            # needs to compare its contents with the claimed outcome.
+            evidence = arguments["evidence"]
+            event_pattern = re.compile(r'event[ =#":]+([0-9]{1,9})(?!\d)', re.I)
+            refs = event_pattern.findall(evidence)
+            if not refs or len(event_pattern.sub("", evidence).strip()) < 3 or any(
+                not (record := self._records.get(int(ref)))
+                or not record["observation"].observations
+                for ref in refs
+            ):
+                return ToolReply(canonical({
+                    "ok": False,
+                    "error": (
+                        "Cite a real result screenshot as 'event N' and its visible outcome "
+                        f"(current event {self._current_ref[0]}). If uncertain use in_progress."
+                    ),
+                }), success=False)
         if self._dispatcher is None:
             self._dispatcher = GameToolDispatcher(
                 controller=self,

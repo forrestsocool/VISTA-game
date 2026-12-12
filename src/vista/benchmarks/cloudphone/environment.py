@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 PROTOCOL = "browser-cloudphone"
 DEFAULT_MAX_DECISIONS = 0
@@ -326,6 +326,32 @@ def _nonnegative_int(value: int, label: str) -> int:
     return value
 
 
+def _input_points(name: str, args: Mapping[str, Any]) -> list[tuple[int, int]]:
+    if name == "tap_sequence":
+        return [(int(s["x"]), int(s["y"])) for s in args["steps"]]
+    if name in {"swipe", "long_press_drag"}:
+        return [(int(args[f"x{i}"]), int(args[f"y{i}"])) for i in (1, 2)]
+    if name in {"tap", "long_press"}:
+        return [(int(args["x"]), int(args["y"]))]
+    return []
+
+
+def _target_changed(before: Frame, live: Frame, points: list[tuple[int, int]]) -> bool:
+    """Veto major changes at the intended control, ignoring motion elsewhere."""
+    if (before.width, before.height) != (live.width, live.height):
+        return True
+    with Image.open(io.BytesIO(before.png)) as old, Image.open(io.BytesIO(live.png)) as new:
+        for x, y in points:
+            box = (max(0, x - 36), max(0, y - 36),
+                   min(live.width, x + 36), min(live.height, y + 36))
+            a = old.crop(box).convert("L").resize((12, 12))
+            b = new.crop(box).convert("L").resize((12, 12))
+            # Ignore compression noise, highlights and small counter changes.
+            if sum(ImageChops.difference(a, b).histogram()[35:]) > 0.6 * 144:
+                return True
+    return False
+
+
 class CloudPhoneBrowser:
     """Playwright Chromium driving one browser-hosted cloud phone.
 
@@ -426,6 +452,7 @@ class CloudPhoneBrowser:
         )
         self._recovery_url: str | None = None
         self._last_capture_size: tuple[int, int] | None = None
+        self._shown_frame: Frame | None = None
         self._last_capture_box: dict[str, float] | None = None
         self._last_window_repair = -float("inf")
         self._last_redfinger_reconnect = -float("inf")
@@ -920,6 +947,7 @@ class CloudPhoneBrowser:
         self._wait(self.settle_ms)
         self._ensure_live_page()
         frames = self._capture_frames()
+        self._shown_frame = frames[-1]
         return BrowserStep(frames, self._state())
 
     def act(self, name: str, arguments: Mapping[str, Any]) -> BrowserStep:
@@ -927,11 +955,30 @@ class CloudPhoneBrowser:
 
     def _act(self, name: str, arguments: Mapping[str, Any]) -> BrowserStep:
         recovered = self._ensure_live_page()
-        if not recovered:
+        skipped = "stream recovered" if recovered else ""
+        if not skipped and (shown := self._shown_frame) and (points := _input_points(name, arguments)):
+            recheck = os.getenv("VISTA_RECHECK_TARGET") == "1"
+            if any(not (0 <= x < shown.width and 0 <= y < shown.height) for x, y in points):
+                skipped = "coordinates outside the screenshot"
+            elif recheck and name == "tap_sequence" and (
+                len(points) != 2 or math.dist(*points) > 12
+                or arguments["steps"][0].get("delay_ms", 400) > 350
+            ):
+                skipped = "use separate taps with fresh screenshots except for a quick double-tap"
+            elif recheck:
+                live = self._capture_one()
+                if _target_changed(shown, live, points):
+                    self._shown_frame = live
+                    return BrowserStep((live,), {**self._state(), "skipped": "target changed"})
+        if not skipped:
             self._apply_action(name, arguments)
             self._wait(self._jitter_ms(self.settle_ms, pct=0.15, minimum=0))
         frames = self._capture_frames()
-        return BrowserStep(frames, self._state())
+        self._shown_frame = frames[-1]
+        state = self._state()
+        if skipped:
+            state["skipped"] = skipped
+        return BrowserStep(frames, state)
 
     def _apply_action(self, name: str, arguments: Mapping[str, Any]) -> None:
         if name == "tap":

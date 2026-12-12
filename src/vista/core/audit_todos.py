@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -17,8 +18,10 @@ from .session import atomic_write_text
 ACTIVE_STATUSES = frozenset({"open", "in_progress", "deferred"})
 UPDATE_STATUSES = ("in_progress", "verified", "blocked", "deferred")
 RECEIPT_INSTRUCTION = (
-    "Use update_audit_todo to record progress or defer temporarily. For verified "
-    "or blocked, give observable evidence such as the observed result or blocker."
+    "Use update_audit_todo for one objective at a time. Give observable evidence. "
+    "For verified cite 'event N' from the result screenshot and the visible outcome. "
+    "A tap, empty list or unchanged balance alone proves no gain. If uncertain, "
+    "use in_progress with the next check or blocked with the exact obstacle."
 )
 _EXHAUSTED = (
     "Deferral budget exhausted. Attempt this directive or report an observed "
@@ -48,6 +51,12 @@ def active_todos(items: Sequence[AuditTodo]) -> list[AuditTodo]:
     return [item for item in items if item["status"] in ACTIVE_STATUSES]
 
 
+def focus_todo(items: Sequence[AuditTodo]) -> AuditTodo | None:
+    # Finish work already started before opening another panel. Park deferrals last.
+    rank = {"in_progress": 0, "open": 1, "deferred": 2}
+    return min(active_todos(items), key=lambda t: (rank[t["status"]], t["priority"]), default=None)
+
+
 def format_active_todos(items: Sequence[AuditTodo]) -> str:
     lines = []
     for item in active_todos(items):
@@ -55,14 +64,18 @@ def format_active_todos(items: Sequence[AuditTodo]) -> str:
         line = f'[{item["id"]}] {item["status"]} (defer_count={count}/{limit}) {item["text"]}'
         if count >= limit:
             line += f" {_EXHAUSTED}"
+        if item["evidence"]:
+            line += f' Last report: {item["evidence"][:400]}'
         lines.append(line)
-    if not lines:
+    focus = focus_todo(items)
+    if focus is None:
         return ""
     return "\n".join(
         [
             "ACTIVE_AUDIT_TODOS",
             *lines,
-            "Resume the highest-priority applicable directive at the next safe moment.",
+            f'FOCUS [{focus["id"]}] at the next safe moment. Check prerequisites first. '
+            "Finish or report the obstacle before switching objectives.",
             RECEIPT_INSTRUCTION,
         ]
     )
@@ -152,8 +165,7 @@ class AuditTodoLedger:
                 return previous
             seq = int(items[-1]["id"].split("-", 1)[0][1:]) + 1 if items else 1
             now = time.time()
-            for item in active_todos(items):
-                item.update(status="superseded", updated_at=now)
+            unfinished = {item["id"]: item for item in active_todos(items)}
             new_items: list[AuditTodo] = [
                 {
                     "id": f"A{seq}-{priority}",
@@ -169,6 +181,20 @@ class AuditTodoLedger:
                 }
                 for priority, text in enumerate(directives, 1)
             ]
+            # Carry state only on explicit references. Matching similar words
+            # could transfer an unrelated blocker or an outdated objective.
+            for new in new_items:
+                match = re.match(r"^\[(A\d+-\d+)\]\s+(.+)$", new["text"])
+                if match and (prior := unfinished.pop(match[1], None)):
+                    new.update(
+                        text=match[2],
+                        status=prior["status"],
+                        evidence=prior["evidence"],
+                        defer_count=prior["defer_count"],
+                        max_defers=prior["max_defers"],
+                    )
+            for item in active_todos(items):
+                item.update(status="superseded", updated_at=now)
             self._write((items + new_items)[-_MAX_HISTORY:], staging, owner)
             return new_items
 
@@ -213,6 +239,8 @@ class AuditTodoLedger:
                     reply["warning"] = _EXHAUSTED
             item.update(status=status, evidence=evidence, updated_at=time.time())
             self._write(items, staging, owner)
+            if focus := focus_todo(items):
+                reply["next_focus"] = {"id": focus["id"], "text": focus["text"]}
             return {
                 **reply,
                 "ok": True,

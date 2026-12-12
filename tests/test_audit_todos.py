@@ -20,6 +20,7 @@ from vista.benchmarks.cloudphone.profiles import make_experiment, make_profile
 from vista.benchmarks.cloudphone.run import play_loop
 from vista.benchmarks.cloudphone.session import CloudPhoneSession
 from vista.core.audit_todos import AuditTodoLedger
+from vista.core.profiles import Phase
 from vista.core.runtime import TaskRuntime
 
 
@@ -179,6 +180,47 @@ class AuditTodoTests(unittest.TestCase):
             receipts = list(workers.map(lambda _: self.ledger.update(arguments), range(5)))
         self.assertEqual(sorted(r["defer_count"] for r in receipts if r["ok"]), [1, 2, 3])
         self.assertEqual(self.ledger.read()[0]["defer_count"], 3)
+
+    def test_live_receipt_needs_a_real_frame_and_promotes_next_objective(self):
+        runtime = self.make_runtime()
+        executor = tool_interface(runtime, "codex").executor
+        first, second = self.ledger.publish("audit-test", ["Expand bag.", "Collect mail."])
+        executor.execute("wait", {}, "wait")
+        runtime.acknowledge("wait")
+        runtime.begin_turn(runtime.prepare_input(Phase.STEP))
+        for index, note in enumerate(("No rewards, balance unchanged", "event 99: claimed stamp",
+                                      "event 1: 已领取 stamp visible")):
+            result = executor.execute("update_audit_todo", {
+                "todo_id": first["id"], "status": "verified", "evidence": note,
+            }, str(index))
+            runtime.acknowledge(str(index))
+            self.assertEqual(result.success, index == 2, result.text)
+        self.assertIn(second["id"], result.text)
+
+    def test_progress_and_next_action_survive_context_handoff(self):
+        runtime = self.make_runtime()
+        first, second = self.ledger.publish("audit-test", ["Enter dungeon.", "Check skill."])
+        self.ledger.update({"todo_id": first["id"], "status": "in_progress",
+                            "evidence": "Timer 29:36, check EXP next."})
+        message = runtime.context.active_audit_todos()
+        self.assertIn("Timer 29:36", message)
+        self.assertIn("FOCUS [A1-1]", message)
+        self.assertIn(second["id"], message)
+
+    def test_explicit_continuation_preserves_progress_and_deferral_budget(self):
+        self.ledger.publish("first", ["Enter dungeon.", "Inspect bag."])
+        for status in ("deferred", "in_progress"):
+            self.ledger.update({"todo_id": "A1-1", "status": status,
+                                "evidence": "Timer 29:36, check EXP next."})
+        auditor.apply_audit_result(
+            self.root, self.result("[A1-1] Check remaining time.", "Inspect supplies.")
+        )
+        resumed, fresh = self.ledger.read()[-2:]
+        self.assertEqual(resumed["status"], "in_progress")
+        self.assertEqual(resumed["defer_count"], 1)
+        self.assertIn("Timer 29:36", resumed["evidence"])
+        self.assertEqual(fresh["status"], "open")
+        self.assertEqual(fresh["evidence"], "")
 
     def test_expired_lock_recovers_and_fences_out_previous_writer(self) -> None:
         [todo] = self.ledger.publish("audit-test", ["Observe the current state."])

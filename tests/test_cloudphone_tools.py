@@ -13,7 +13,7 @@ from jsonschema import Draft202012Validator
 
 from tests.test_cloudphone_capture_geometry import FakeRuntime, make_frame
 from vista.backends.binding import tool_interface
-from vista.benchmarks.cloudphone.environment import BrowserStep
+from vista.benchmarks.cloudphone.environment import BrowserStep, CloudPhoneBrowser
 from vista.benchmarks.cloudphone.profiles import make_profile
 from vista.benchmarks.cloudphone.session import CloudPhoneSession
 from vista.core.contracts import EvidenceKind, Observation, ObservationBundle, Visual
@@ -178,6 +178,73 @@ class CloudPhoneToolTests(unittest.TestCase):
 
     def tap(self, x: int, y: int = 100):
         return self.execute("tap", {"x": x, "y": y})
+
+    def test_changed_target_is_refreshed_before_input_and_retry_uses_new_frame(self):
+        env = object.__new__(CloudPhoneBrowser)
+        env._ensure_live_page = Mock(return_value=False)
+        env._state = Mock(return_value={})
+        env._apply_action = Mock()
+        env._wait = Mock()
+        env.settle_ms = 0
+        env.frame_count = 1
+        black, white = make_frame(512, 288), make_frame(512, 288, color="white")
+        env._capture_one = Mock(side_effect=[black, white, white, white])
+        with patch.dict(os.environ, {"VISTA_RECHECK_TARGET": "1"}):
+            env._start()
+            args = {"x": 274, "y": 242}
+            refreshed = env._act("tap", args)
+            env._apply_action.assert_not_called()
+            self.assertEqual(refreshed.frames, (white,))
+            self.browser._action = refreshed
+            result = self.tap(274, 242)
+            self.assertFalse(result.success)
+            self.assertIn("NOT executed", result.text)
+            self.assertTrue(result.images)
+            self.assertEqual(self.session.no_change_streak, 0)
+            env._act("tap", args)
+            env._apply_action.assert_called_once_with("tap", args)
+
+    def test_repeat_warning_survives_animation_and_intervening_actions(self):
+        for x, color in [(480, "white"), (230, "black"), (475, "white"), (485, "black")]:
+            self.browser._action = BrowserStep((make_frame(512, 288, color=color),), {})
+            result = self.tap(x)
+        self.assertIn("Repeated target", result.text)
+
+    def test_reconnect_is_never_reported_as_successful_input(self):
+        env = object.__new__(CloudPhoneBrowser)
+        env._ensure_live_page = Mock(return_value=True)
+        env._state = Mock(return_value={})
+        env._apply_action = Mock()
+        env._capture_frames = Mock(return_value=self.browser._start.frames)
+        self.browser._action = env._act("tap", {"x": 100, "y": 100})
+        result = self.tap(100)
+        env._apply_action.assert_not_called()
+        self.assertFalse(result.success)
+        self.assertIn("stream recovered", result.text)
+
+    def test_guarded_sequence_cannot_click_across_panels_blindly(self):
+        env = object.__new__(CloudPhoneBrowser)
+        env._ensure_live_page = Mock(return_value=False)
+        env._state = Mock(return_value={})
+        env._apply_action = Mock()
+        env._capture_frames = Mock(return_value=self.browser._start.frames)
+        env._shown_frame = self.browser._start.frames[0]
+        env._capture_one = Mock(return_value=env._shown_frame)
+        env._wait = Mock()
+        env.settle_ms = 0
+        with patch.dict(os.environ, {"VISTA_RECHECK_TARGET": "1"}):
+            first = {"x": 440, "y": 31, "delay_ms": 180}
+            step = env._act("tap_sequence", {"steps": [first, {"x": 280, "y": 220}]})
+            env._apply_action.assert_not_called()
+            self.assertIn("separate taps", step.state["skipped"])
+            env._act("tap_sequence", {"steps": [first, first]})
+            env._apply_action.assert_called_once()
+
+    def test_tool_starts_have_a_wall_clock_for_the_auditor(self):
+        self.tap(100)
+        events = (self.root / "artifacts/events.jsonl").read_text().splitlines()
+        [start] = [json.loads(line) for line in events if '"tool_started"' in line]
+        self.assertGreater(start["ts"], 0)
 
     def test_nearby_no_change_taps_warn_starting_at_three(self) -> None:
         self.assertNotIn("consecutive taps", self.tap(100).text)
