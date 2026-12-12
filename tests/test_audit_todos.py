@@ -444,6 +444,35 @@ class AuditTodoTests(unittest.TestCase):
         self.assertIn("[A2-1] Current action.", received[1])
         self.assertTrue(all("Outdated action." not in turn for turn in received))
 
+    def test_closed_references_deliver_diagnosis_once_without_reopening(self):
+        runtime = self.make_runtime(max_decisions=3)
+        self.ledger.publish("first", ["Claim", "Upgrade"])
+        for ref, state in [("A1-1", "verified"), ("A1-2", "blocked")]:
+            self.ledger.update({"todo_id": ref, "status": state, "evidence": "event 9 observed"})
+        snapshot = self.ledger.read()
+        review = self.result("[A1-1] Claim again", "[A1-2] Retry upgrade")
+        review.update(diagnosis="Puzzle layout changed.", audit_todo_receipts=snapshot)
+        auditor.apply_audit_result(self.root, review)
+        self.write_control(id="user", text="/instruct Current user goal")
+        received = self.run_turns(runtime, ["text"] * 3)
+        self.assertIn("Current user goal", received[0])
+        self.assertEqual([i for i, t in enumerate(received) if "Puzzle layout changed." in t], [1])
+        self.assertNotIn("Claim again", received[1])
+        self.assertNotIn("Retry upgrade", received[1])
+        self.assertNotIn("FOCUS [", received[1])
+        self.assertEqual(self.ledger.read(), snapshot)
+        prompt = auditor.build_audit_prompt("", "", {}, todo_receipts=snapshot)
+        self.assertIn("No active IDs", prompt)
+
+    def test_review_completed_after_snapshot_is_not_replayed(self):
+        runtime = self.make_runtime(max_decisions=1)
+        snapshot = self.ledger.publish("first", ["Claim"])
+        self.ledger.update({"todo_id": "A1-1", "status": "verified", "evidence": "event 9 claimed"})
+        review = self.result("[A1-1] Claim again", "[A1-1] Retry")
+        review.update(diagnosis="Outdated diagnosis.", audit_todo_receipts=snapshot)
+        auditor.apply_audit_result(self.root, review)
+        self.assertNotIn("Outdated diagnosis.", self.run_turns(runtime, ["text"])[0])
+
     def test_unqueued_audit_is_recovered_from_the_published_ledger(self) -> None:
         runtime = self.make_runtime(max_decisions=1)
         self.control_dir.write_text("Temporarily unavailable", encoding="utf-8")
@@ -466,6 +495,7 @@ class AuditTodoTests(unittest.TestCase):
             result = auditor.run_audit_once(self.root)
         prompt = call.call_args.args[4]
         self.assertIn("Challenge weak claims", prompt)
+        self.assertIn("Allowed active IDs: A1-1, A1-2, A1-5", prompt)
         evidence = json.loads("{" + prompt.split("\n{", 1)[1])
         receipts = evidence["audit_todo_receipts"]
         self.assertEqual([item["status"] for item in receipts], list(statuses))

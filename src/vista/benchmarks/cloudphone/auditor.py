@@ -31,7 +31,7 @@ from vista.benchmarks.cloudphone.audit_dossier import (
     stage_dossier,
 )
 from vista.benchmarks.cloudphone.environment import capture_native_video
-from vista.core.audit_todos import RECEIPT_INSTRUCTION, AuditTodo, AuditTodoLedger, focus_todo
+from vista.core.audit_todos import RECEIPT_INSTRUCTION, AuditTodo, AuditTodoLedger, active_todos, focus_todo
 from vista.core.playbook import PLAYBOOK_NAME, Playbook
 from vista.core.session import atomic_write_text
 from vista.core.tools import MAX_GUIDE_CHARS
@@ -358,6 +358,11 @@ def build_audit_prompt(
     playbook_text: str = "",
     todo_receipts: list[AuditTodo] | None = None,
 ) -> str:
+    ids = ", ".join(t["id"] for t in active_todos(todo_receipts or []))
+    id_rule = (f"Allowed active IDs: {ids}. Continue each at most once using [ID] "
+               "with its exact ID to keep receipts. For NEW work dependent on an active "
+               "prerequisite, prefix [after ID] with the prerequisite's ID."
+               if ids else "No active IDs. Write new directives without any task ID prefix.")
     evidence = json.dumps(
         {
             "goal": goal_text,
@@ -420,12 +425,11 @@ PLAYBOOK.md says something different. Only the human may change PLAYBOOK.md.
    available evidence. Challenge weak claims and explicitly carry forward
    unresolved directives that still matter to the goal, especially repeated
    deferrals. Superseded entries were unfinished when a newer review arrived.
-   To continue an ACTIVE objective, prefix its new directive with the exact
-   previous ID in brackets, e.g. [A2-1], to carry forward evidence and deferrals.
-   Use only ACTIVE IDs from audit_todo_receipts. Ignore old IDs in GUIDE.md.
+   {id_rule} Ignore old IDs in GUIDE.md.
+   Verified and blocked IDs are history. If live evidence calls for a distinct
+   next step, write a NEW objective without the old ID. Never repeat a claimed reward.
    Active IDs persist even when omitted. Always reference an existing objective
-   by ID, never duplicate it. To resume a goal when an active prerequisite
-   completes, start a NEW directive with [after A2-1] using its actual ID.
+   by ID, never duplicate it.
    For example, after increasing daily activity revisit the 200-ring NPC and
    read the rolling four-day requirement. Do not assume daily points suffice.
    For a NEW objective requiring numeric gain, prefix the directive with
@@ -832,7 +836,10 @@ def apply_audit_result(
             lines.append(f'FOCUS [{focus["id"]}] first if still applicable. Re-check the live UI.')
             if focus["evidence"]:
                 lines.append(f'Last progress: {focus["evidence"][:400]}')
-        lines.append(RECEIPT_INSTRUCTION)
+        if todos:
+            lines.append(RECEIPT_INSTRUCTION)
+        else:
+            lines.append("Diagnosis only. Check live state first. Do not retry closed tasks.")
     instruction = "/instruct " + "\n".join(lines)
     control = None
     if audit_id is not None:
@@ -843,6 +850,10 @@ def apply_audit_result(
             "text": instruction,
             "created_at": time.time(),
         }
+        # A review of already closed work may still contain a useful diagnosis.
+        # Bind it to that exact ledger revision, never to a late completion.
+        if not todos and snapshot and not active_todos(snapshot):
+            control["closed_at"] = max(t["updated_at"] for t in snapshot)
         inbox = run_dir / "control/inbox.jsonl"
         inbox.parent.mkdir(parents=True, exist_ok=True)
         record = (json.dumps(control, ensure_ascii=False) + "\n").encode("utf-8")

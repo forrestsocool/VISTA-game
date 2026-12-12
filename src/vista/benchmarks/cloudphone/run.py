@@ -110,7 +110,7 @@ def play_loop(
     delivered: ObservationBundle | None = None
     redirect = _handoff(session.game_id)
     seen_controls: set[str] = set()
-    audit_controls: dict[str, str] = {}
+    audit_controls: dict[str, tuple[str, float | None]] = {}
     ledger = runtime.context.audit_todos
     playbook = runtime.context.playbook
     base_goal = session.goal
@@ -141,7 +141,7 @@ def play_loop(
                     text = str(control.get("text", "")).strip()
                     if kind == "strategic_audit":
                         if text:
-                            audit_controls[str(control.get("id", ""))] = text
+                            audit_controls[str(control.get("id", ""))] = (text, control.get("closed_at"))
                         continue
                     if kind == "playbook":
                         try:
@@ -250,9 +250,11 @@ def play_loop(
                     active = active_todos(items)
                     text = ""
                     if active:
-                        text = audit_controls.get(active[0]["audit_id"], "")
-                    elif not items:
-                        text = next(reversed(audit_controls.values()))
+                        text, _ = audit_controls.get(active[0]["audit_id"], ("", None))
+                    else:
+                        note, closed_at = next(reversed(audit_controls.values()))
+                        if not items or closed_at == max(t["updated_at"] for t in items):
+                            text = note
                     if text:
                         control_redirects.append(text.removeprefix("/instruct "))
                     audit_controls.clear()
