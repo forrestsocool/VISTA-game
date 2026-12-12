@@ -63,8 +63,8 @@ jobs:
 
           install -m 700 -d "$HOME/.ssh"
           umask 077
-          printf '%s\n' "$SG_SSH_PRIVATE_KEY" > "$HOME/.ssh/vista_deploy"
-          printf '%s\n' "$SG_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          printf '%s\n' "$SG_SSH_PRIVATE_KEY" | tr -d '\r' > "$HOME/.ssh/vista_deploy"
+          printf '%s\n' "$SG_KNOWN_HOSTS" | tr -d '\r' > "$HOME/.ssh/known_hosts"
           chmod 600 "$HOME/.ssh/vista_deploy" "$HOME/.ssh/known_hosts"
 
           test -s "$HOME/.ssh/vista_deploy"
