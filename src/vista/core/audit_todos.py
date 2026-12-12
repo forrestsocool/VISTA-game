@@ -234,7 +234,7 @@ class AuditTodoLedger:
                 seen = {t["id"]: t for t in snapshot}
                 queue: list[AuditTodo] = []
                 for new in new_items:
-                    match = re.match(r"^\[(after )?(A\d+-\d+)\]\s+(.+)$", new["text"])
+                    match = re.match(r"^\[(after )?(A\d+-\d+)\]\s*(\S.*)$", new["text"])
                     if match:
                         dependency, ref, new["text"] = match.groups()
                         if ref not in seen or ref not in known:

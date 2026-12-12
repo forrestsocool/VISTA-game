@@ -158,6 +158,14 @@ class AuditTodoTests(unittest.TestCase):
         self.assertEqual(len(pending), 1)
         self.assertEqual(pending[0]["priority"], 1)
 
+    def test_adjacent_gain_tag_resumes_same_workshop_objective(self):
+        snapshot = self.ledger.publish("first", ["[gain:silver] 工坊"], snapshot=[])
+        resumed = self.ledger.publish("second", ["[A1-1][gain:silver] 工坊采集变现"],
+                                      snapshot=snapshot)
+        self.assertEqual([t["id"] for t in resumed], ["A1-1"])
+        self.assertEqual(resumed[0]["text"], "[gain:silver] 工坊采集变现")
+        self.assertEqual(resumed[0]["gain"], "silver")
+
     def test_dry_run_preserves_existing_ledger(self) -> None:
         self.ledger.publish("audit-existing", ["Observe the current state."])
         before = self.ledger.path.read_bytes()
