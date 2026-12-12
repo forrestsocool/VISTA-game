@@ -336,19 +336,33 @@ def _input_points(name: str, args: Mapping[str, Any]) -> list[tuple[int, int]]:
     return []
 
 
-def _target_changed(before: Frame, live: Frame, points: list[tuple[int, int]]) -> bool:
+def _target_changed(
+    before: Frame, live: Frame, points: list[tuple[int, int]], *, after_swipe: bool = False
+) -> bool:
     """Veto major changes at the intended control, ignoring motion elsewhere."""
     if (before.width, before.height) != (live.width, live.height):
         return True
     with Image.open(io.BytesIO(before.png)) as old, Image.open(io.BytesIO(live.png)) as new:
         for x, y in points:
-            box = (max(0, x - 36), max(0, y - 36),
-                   min(live.width, x + 36), min(live.height, y + 36))
+            box = (
+                max(0, x - 36), max(0, y - 36),
+                min(live.width, x + 36), min(live.height, y + 36),
+            )
             a = old.crop(box).convert("L").resize((12, 12))
             b = new.crop(box).convert("L").resize((12, 12))
             # Ignore compression noise, highlights and small counter changes.
             if sum(ImageChops.difference(a, b).histogram()[35:]) > 0.6 * 144:
                 return True
+            if after_swipe:
+                # Identical buttons can belong to different rows as a list coasts.
+                row = (
+                    max(0, x - 300), max(0, y - 68),
+                    min(live.width, x + 300), min(live.height, y + 68),
+                )
+                a = old.crop(row).convert("L").resize((100, 32))
+                b = new.crop(row).convert("L").resize((100, 32))
+                if sum(ImageChops.difference(a, b).histogram()[25:]) > 0.18 * 3200:
+                    return True
     return False
 
 
@@ -948,6 +962,7 @@ class CloudPhoneBrowser:
         self._ensure_live_page()
         frames = self._capture_frames()
         self._shown_frame = frames[-1]
+        self._after_swipe = False
         return BrowserStep(frames, self._state())
 
     def act(self, name: str, arguments: Mapping[str, Any]) -> BrowserStep:
@@ -956,8 +971,8 @@ class CloudPhoneBrowser:
     def _act(self, name: str, arguments: Mapping[str, Any]) -> BrowserStep:
         recovered = self._ensure_live_page()
         skipped = "stream recovered" if recovered else ""
+        recheck = os.getenv("VISTA_RECHECK_TARGET") == "1"
         if not skipped and (shown := self._shown_frame) and (points := _input_points(name, arguments)):
-            recheck = os.getenv("VISTA_RECHECK_TARGET") == "1"
             if any(not (0 <= x < shown.width and 0 <= y < shown.height) for x, y in points):
                 skipped = "coordinates outside the screenshot"
             elif recheck and name == "tap_sequence" and (
@@ -967,12 +982,16 @@ class CloudPhoneBrowser:
                 skipped = "use separate taps with fresh screenshots except for a quick double-tap"
             elif recheck:
                 live = self._capture_one()
-                if _target_changed(shown, live, points):
+                if _target_changed(shown, live, points, after_swipe=self._after_swipe):
                     self._shown_frame = live
                     return BrowserStep((live,), {**self._state(), "skipped": "target changed"})
+        self._after_swipe = not skipped and name == "swipe"
         if not skipped:
             self._apply_action(name, arguments)
-            self._wait(self._jitter_ms(self.settle_ms, pct=0.15, minimum=0))
+            settle = self.settle_ms
+            if recheck and self._after_swipe and settle:
+                settle = max(settle, 1_200)
+            self._wait(self._jitter_ms(settle, pct=0.15, minimum=0))
         frames = self._capture_frames()
         self._shown_frame = frames[-1]
         state = self._state()

@@ -395,6 +395,9 @@ PLAYBOOK.md says something different. Only the human may change PLAYBOOK.md.
    deferrals. Superseded entries were unfinished when a newer review arrived.
    To continue an ACTIVE objective, prefix its new directive with the exact
    previous ID in brackets, e.g. [A2-1], to carry forward evidence and deferrals.
+   Use only ACTIVE IDs from audit_todo_receipts. Ignore old IDs in GUIDE.md.
+   A frame linked to an action shows its result. Read the PREVIOUS frame to
+   identify what was targeted. Check for scrolling rows with identical buttons.
    Do not recycle a completed check. If a prerequisite fails, make resolving that
    prerequisite the immediate objective. Give a stop condition after two failed
    attempts and a different route. Avoid unnecessary team exits.

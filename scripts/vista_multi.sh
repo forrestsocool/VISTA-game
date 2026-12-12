@@ -225,7 +225,7 @@ start_instance() {
         --goal "$GOAL" \
         --model agent2api/deepseek-v4.1-flash \
         --effort low \
-        --settle-ms 500 \
+        --settle-ms "${VISTA_SETTLE_MS:-850}" \
         "${extra_args[@]}" \
         --max-decisions 0 \
         --output "$run_dir" \

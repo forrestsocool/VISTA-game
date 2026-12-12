@@ -361,7 +361,8 @@ def system_prompt(
             PLAYBOOK_POLICY,
             (
                 "Re-locate targets on the current panel. GUIDE and review coordinates "
-                "can be stale. Check both ends of a drag on this layout. When a tap "
+                "can be stale. After a scroll check the row label beside the button. "
+                "Check both ends of a drag on this layout. When a tap "
                 "seems ineffective, wait once for a settled frame and inspect the local "
                 "control before retrying. Do not blindly toggle a menu or cancel matching. "
                 "For audit work, keep one objective active. Record in_progress with "

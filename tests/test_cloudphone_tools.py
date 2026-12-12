@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import tempfile
@@ -10,10 +11,11 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from jsonschema import Draft202012Validator
+from PIL import Image, ImageDraw
 
 from tests.test_cloudphone_capture_geometry import FakeRuntime, make_frame
 from vista.backends.binding import tool_interface
-from vista.benchmarks.cloudphone.environment import BrowserStep, CloudPhoneBrowser
+from vista.benchmarks.cloudphone.environment import BrowserStep, CloudPhoneBrowser, Frame
 from vista.benchmarks.cloudphone.profiles import make_profile
 from vista.benchmarks.cloudphone.session import CloudPhoneSession
 from vista.core.contracts import EvidenceKind, Observation, ObservationBundle, Visual
@@ -210,6 +212,34 @@ class CloudPhoneToolTests(unittest.TestCase):
             result = self.tap(x)
         self.assertIn("Repeated target", result.text)
 
+    def test_tap_after_swipe_checks_the_row_even_when_the_button_is_identical(self):
+        def row_frame(color):
+            image = Image.new("RGB", (1280, 720), "white")
+            draw = ImageDraw.Draw(image)
+            draw.rectangle((750, 425, 965, 545), fill=color)
+            draw.rectangle((1000, 465, 1090, 510), fill="green")
+            stream = io.BytesIO()
+            image.save(stream, format="PNG")
+            return Frame.from_png(stream.getvalue())
+
+        first, second = row_frame("gray"), row_frame("black")
+        env = object.__new__(CloudPhoneBrowser)
+        env._ensure_live_page = Mock(return_value=False)
+        env._state = Mock(return_value={})
+        env._apply_action = Mock()
+        env._wait = Mock()
+        env.settle_ms = 500
+        env.frame_count = 1
+        env._capture_one = Mock(side_effect=[first, first, first, second, second, second])
+        with patch.dict(os.environ, {"VISTA_RECHECK_TARGET": "1"}):
+            env._start()
+            env._act("swipe", {"x1": 600, "x2": 600, "y1": 480, "y2": 280})
+            result = env._act("tap", {"x": 1050, "y": 490})
+            self.assertEqual(env._apply_action.call_count, 1)
+            self.assertEqual(result.frames, (second,))
+            env._act("tap", {"x": 1050, "y": 490})
+            self.assertEqual(env._apply_action.call_count, 2)
+
     def test_reconnect_is_never_reported_as_successful_input(self):
         env = object.__new__(CloudPhoneBrowser)
         env._ensure_live_page = Mock(return_value=True)
@@ -229,6 +259,7 @@ class CloudPhoneToolTests(unittest.TestCase):
         env._apply_action = Mock()
         env._capture_frames = Mock(return_value=self.browser._start.frames)
         env._shown_frame = self.browser._start.frames[0]
+        env._after_swipe = False
         env._capture_one = Mock(return_value=env._shown_frame)
         env._wait = Mock()
         env.settle_ms = 0

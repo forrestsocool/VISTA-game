@@ -222,6 +222,13 @@ class AuditTodoTests(unittest.TestCase):
         self.assertEqual(fresh["status"], "open")
         self.assertEqual(fresh["evidence"], "")
 
+    def test_previous_run_ids_do_not_leak_from_guide_into_new_todos(self):
+        result = auditor.apply_audit_result(
+            self.root, self.result("[A3-1] Finish quiz.", "[A3-3] Check balance.")
+        )
+        self.assertNotIn("[A3-1]", result["instruction"])
+        self.assertEqual(self.ledger.read()[0]["text"], "Finish quiz.")
+
     def test_expired_lock_recovers_and_fences_out_previous_writer(self) -> None:
         [todo] = self.ledger.publish("audit-test", ["Observe the current state."])
         with self.ledger._locked() as (staging, owner):

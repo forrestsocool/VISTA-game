@@ -185,9 +185,11 @@ class AuditTodoLedger:
             # could transfer an unrelated blocker or an outdated objective.
             for new in new_items:
                 match = re.match(r"^\[(A\d+-\d+)\]\s+(.+)$", new["text"])
-                if match and (prior := unfinished.pop(match[1], None)):
+                if not match:
+                    continue
+                new["text"] = match[2]
+                if prior := unfinished.pop(match[1], None):
                     new.update(
-                        text=match[2],
                         status=prior["status"],
                         evidence=prior["evidence"],
                         defer_count=prior["defer_count"],
