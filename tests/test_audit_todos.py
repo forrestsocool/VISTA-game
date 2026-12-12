@@ -19,7 +19,7 @@ from vista.benchmarks.cloudphone.environment import BrowserStep, Frame
 from vista.benchmarks.cloudphone.profiles import make_experiment, make_profile
 from vista.benchmarks.cloudphone.run import play_loop
 from vista.benchmarks.cloudphone.session import CloudPhoneSession
-from vista.core.audit_todos import AuditTodoLedger
+from vista.core.audit_todos import AuditTodoLedger, focus_todo
 from vista.core.profiles import Phase
 from vista.core.runtime import TaskRuntime
 
@@ -165,6 +165,29 @@ class AuditTodoTests(unittest.TestCase):
         self.assertEqual([t["id"] for t in resumed], ["A1-1"])
         self.assertEqual(resumed[0]["text"], "[gain:silver] 工坊采集变现")
         self.assertEqual(resumed[0]["gain"], "silver")
+
+    def test_review_redirects_parked_work_to_replanned_prerequisite(self):
+        first = self.ledger.publish("first", ["Dungeon", "Timed event"], snapshot=[])
+        self.ledger.publish("second", ["[after A1-1] Reach 100 activity"], snapshot=first)
+        self.ledger.update({"todo_id": "A1-1", "status": "blocked", "evidence": "Dungeon failed"})
+        self.ledger.update({"todo_id": "A1-2", "status": "in_progress", "evidence": "Next at 01:30"})
+        snapshot = self.ledger.read()
+        self.ledger.publish("third", ["[A2-1] Try another activity", "Guild"], snapshot=snapshot)
+        self.assertEqual(focus_todo(self.ledger.read())["id"], "A2-1")
+        reply = self.ledger.update({"todo_id": "A2-1", "status": "deferred", "evidence": "Not open"})
+        self.assertEqual(reply["next_focus"]["id"], "A1-2")
+        self.assertEqual(focus_todo(self.ledger.read())["evidence"], "Next at 01:30")
+        queue = self.ledger.publish("fourth", ["[A2-1] Try again"], snapshot=self.ledger.read())
+        self.assertEqual(focus_todo(queue)["id"], "A1-2")
+
+    def test_review_does_not_interrupt_progress_since_snapshot(self):
+        snapshot = self.ledger.publish("first", ["In team", "Activity"], snapshot=[])
+        self.ledger.update({"todo_id": "A1-1", "status": "in_progress", "evidence": "Team entered"})
+        queue = self.ledger.publish("second", ["[A1-2] Check activity"], snapshot=snapshot)
+        self.assertEqual(focus_todo(queue)["id"], "A1-1")
+        queue = self.ledger.publish("third", ["[A1-2] Check activity", "[A1-1] Stay in team"],
+                                    snapshot=queue)
+        self.assertEqual(focus_todo(queue)["id"], "A1-1")
 
     def test_dry_run_preserves_existing_ledger(self) -> None:
         self.ledger.publish("audit-existing", ["Observe the current state."])

@@ -51,6 +51,7 @@ class AuditTodo(TypedDict):
     after: NotRequired[str]
     generation: NotRequired[int]
     checkpoint: NotRequired[bool]
+    review_focus: NotRequired[bool]
     gain: NotRequired[str]
     measurements: NotRequired[list[dict[str, object]]]
 
@@ -79,7 +80,8 @@ def focus_todo(items: Sequence[AuditTodo]) -> AuditTodo | None:
     # Finish work already started before opening another panel. Park deferrals last.
     rank = {"in_progress": 0, "open": 1, "deferred": 2}
     ready = [item for item in active_todos(items) if not item.get("after")]
-    return min(ready, key=lambda t: (rank[t["status"]], t["priority"]), default=None)
+    return min(ready, key=lambda t: (0 if t.get("review_focus") else rank[t["status"]],
+                                    t["priority"]), default=None)
 
 
 def format_active_todos(items: Sequence[AuditTodo]) -> str:
@@ -261,10 +263,25 @@ class AuditTodoLedger:
                     # Bound new work, never evict existing unresolved objectives.
                     if len(queue) + len(unfinished) < 6:
                         queue.append(new)
-                # Schedule a prerequisite ahead of unrelated fresh work.
+                # An explicit first choice can outrank parked work omitted from
+                # this review. Preserve receipts and protect concurrent progress.
+                first = queue[0] if queue else None
                 queue.extend(unfinished.values())
+                for item in queue:
+                    item.pop("review_focus", None)
+                # Schedule a prerequisite ahead of unrelated fresh work.
                 required = {t.get("after") for t in queue}
                 queue.sort(key=lambda t: not (t["id"] in required or t.get("checkpoint")))
+                def unchanged(t: AuditTodo) -> bool:
+                    prior = seen.get(t["id"])
+                    return prior is not None and prior["updated_at"] == t["updated_at"]
+
+                ongoing = [t for t in queue if t["status"] == "in_progress"]
+                if (first and queue[0] is first and not first.get("after")
+                        and (first["id"] not in known or unchanged(first))
+                        and not (first["status"] == "deferred" and first["defer_count"])
+                        and ongoing and all(t["id"] in unfinished and unchanged(t) for t in ongoing)):
+                    first["review_focus"] = True
                 for priority, item in enumerate(queue, 1):
                     item.update(audit_id=audit_id, priority=priority, generation=seq)
                 closed = [t for t in items if t["status"] not in ACTIVE_STATUSES]
@@ -336,6 +353,9 @@ class AuditTodoLedger:
                 item["defer_count"] += 1
                 if item["defer_count"] >= item["max_defers"]:
                     reply["warning"] = _EXHAUSTED
+            for task in items:
+                if task is item or status == "in_progress":
+                    task.pop("review_focus", None)
             item.update(status=status, evidence=evidence, updated_at=time.time())
             if readings:
                 item["measurements"] = (item.get("measurements", []) + readings)[-12:]
