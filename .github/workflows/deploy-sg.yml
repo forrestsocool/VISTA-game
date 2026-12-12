@@ -1,0 +1,110 @@
+name: Deploy SG
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-sg
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONPATH: src
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pillow requests numpy jsonschema python-dotenv
+
+      - name: Validate deploy script syntax
+        run: bash -n scripts/deploy_sg.sh
+
+      - name: Run tests
+        run: >-
+          python -m unittest
+          tests/test_audit_dossier.py
+          tests/test_system2_auditor.py
+          tests/test_live_view_auth.py
+
+  deploy:
+    name: Deploy to SG
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SG_HOST: ${{ secrets.SG_HOST }}
+      SG_USER: ${{ secrets.SG_USER }}
+    steps:
+      - name: Configure SSH
+        env:
+          SG_SSH_PRIVATE_KEY: ${{ secrets.SG_SSH_PRIVATE_KEY }}
+          SG_KNOWN_HOSTS: ${{ secrets.SG_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+
+          install -m 700 -d "$HOME/.ssh"
+          umask 077
+          printf '%s\n' "$SG_SSH_PRIVATE_KEY" > "$HOME/.ssh/vista_deploy"
+          printf '%s\n' "$SG_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/vista_deploy" "$HOME/.ssh/known_hosts"
+
+          test -s "$HOME/.ssh/vista_deploy"
+          test -s "$HOME/.ssh/known_hosts"
+          test -n "$SG_HOST"
+          test -n "$SG_USER"
+
+      - name: Refresh deployment checkout
+        run: |
+          set -euo pipefail
+
+          SSH_OPTS=(
+            -i "$HOME/.ssh/vista_deploy"
+            -o BatchMode=yes
+            -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts"
+            -o ConnectTimeout=15
+          )
+
+          # Refresh before invoking the script so the newest deploy helper runs.
+          ssh "${SSH_OPTS[@]}" "${SG_USER}@${SG_HOST}" \
+            'set -euo pipefail
+             cd /opt/vista-game
+             git fetch --prune origin main
+             git reset --hard origin/main
+             test -f scripts/deploy_sg.sh'
+
+      - name: Run deployment script
+        run: |
+          set -euo pipefail
+
+          SSH_OPTS=(
+            -i "$HOME/.ssh/vista_deploy"
+            -o BatchMode=yes
+            -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts"
+            -o ConnectTimeout=15
+          )
+
+          ssh "${SSH_OPTS[@]}" "${SG_USER}@${SG_HOST}" \
+            'bash /opt/vista-game/scripts/deploy_sg.sh'
