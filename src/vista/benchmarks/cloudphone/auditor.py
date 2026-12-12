@@ -170,6 +170,28 @@ def _tap_bucket(arguments: Any) -> tuple[int, int] | None:
     )
 
 
+def _hud_summary(samples: list[dict[str, Any]]) -> dict[str, Any]:
+    summary = {}
+    for key in ("money", "silver", "bound", "activity"):
+        values = [(e["decision"], e["hud"][key], e.get("ts")) for e in samples
+                  if type(e["hud"].get(key)) is int and "decision" in e]
+        if len(values) < 2:
+            continue
+        first, last = values[0], values[-1]
+        jumps = [[i, j, b-a] for (i, a, _), (j, b, _) in zip(values, values[1:])
+                 if abs(b-a) >= 10000]
+        net = last[1] - first[1]
+        summary[key] = {
+            "first": first, "last": last, "samples": len(values), "net": net,
+            "unattributed_jumps": jumps[-8:],
+            "outside_jumps": net - sum(j[2] for j in jumps),
+        }
+    alerts = [[e.get("decision"), e["progress_alert"][:100]] for e in samples if e.get("progress_alert")]
+    if alerts:
+        summary["alerts"] = alerts[-8:]
+    return summary
+
+
 def summarize_recent_behavior(
     run_dir: Path, window_sec: float = 1800.0, now: float | None = None
 ) -> dict[str, Any]:
@@ -181,9 +203,12 @@ def summarize_recent_behavior(
     tool_counts: Counter[str] = Counter()
     taps: Counter[tuple[int, int]] = Counter()
     no_change_events = streak = max_streak = latest_turn_index = 0
+    samples = []
 
     for event in _recent_events(path, end - window_sec, end):
         kind = event.get("event")
+        if kind == "cloudphone_step" and isinstance(event.get("hud"), dict):
+            samples.append(event)
         if kind == "tool_started":
             tool = event.get("tool")
             if isinstance(tool, str) and tool:
@@ -208,7 +233,9 @@ def summarize_recent_behavior(
 
     total_actions = tool_counts.total()
     total_taps = taps.total()
+    hud = _hud_summary(samples)
     return {
+        **({"hud_estimates": hud} if hud else {}),
         "total_actions": total_actions,
         "tool_counts": dict(tool_counts),
         "wait_ratio": tool_counts["wait"] / total_actions if total_actions else 0.0,
@@ -396,6 +423,20 @@ PLAYBOOK.md says something different. Only the human may change PLAYBOOK.md.
    To continue an ACTIVE objective, prefix its new directive with the exact
    previous ID in brackets, e.g. [A2-1], to carry forward evidence and deferrals.
    Use only ACTIVE IDs from audit_todo_receipts. Ignore old IDs in GUIDE.md.
+   Active IDs persist even when omitted. Always reference an existing objective
+   by ID, never duplicate it. To resume a goal when an active prerequisite
+   completes, start a NEW directive with [after A2-1] using its actual ID.
+   For example, after increasing daily activity revisit the 200-ring NPC and
+   read the rolling four-day requirement. Do not assume daily points suffice.
+   For a NEW objective requiring numeric gain, prefix the directive with
+   [gain:silver], [gain:money], [gain:activity], [gain:xp], [gain:level] or
+   [gain:power]. Pick one, require before/after evidence and positive delta.
+   Keep spending and upgrades separate from earning. Never count a one-off
+   reward as a farming rate. Verify reported measurements against HUD samples.
+   hud_estimates are noisy OCR hints. First/last are [event,value,time].
+   Confirm large jumps [from_event,to_event,delta] in screenshots. Outside
+   jumps is the residual net, not necessarily recurring income. Activity
+   is approximate. Check exact values at the NPC. Resolve low HP before AFK.
    A frame linked to an action shows its result. Read the PREVIOUS frame to
    identify what was targeted. Check for scrolling rows with identical buttons.
    Do not recycle a completed check. If a prerequisite fails, make resolving that
@@ -407,6 +448,9 @@ PLAYBOOK.md says something different. Only the human may change PLAYBOOK.md.
    or icon and actual balance delta. Separate XP, items and currencies. Never
    infer zero spending from an unchanged net balance or cost from color alone.
    Cite frame numbers for material claims and flag unresolved discrepancies.
+   Separate one-off chests from sustained income. For farming require observed
+   kills and rising XP or currency after entry. For upgrades verify both the
+   cost and level change. Starting a fallback never proves the primary goal.
 
 Return only one valid JSON object with exactly these fields:
 - "diagnosis": a concise 2-4 sentence string.
@@ -726,6 +770,13 @@ def apply_audit_result(
 ) -> dict[str, Any]:
     """Archive the result, publish any valid guide correction, and enqueue the review."""
     normalized = _normalize_result(result)
+    snapshot = result.get("audit_todo_receipts")
+    ledger = AuditTodoLedger(run_dir / "run/artifacts")
+    late = []
+    if snapshot is not None:
+        sampled = {item["id"]: item["updated_at"] for item in snapshot}
+        late = [item for item in ledger.read() if item["id"] in sampled
+                and item["updated_at"] != sampled[item["id"]]]
     audit_path = None
     guide_updated = False
     audit_id = f"audit-{_next_audit_ns()}" if not dry_run else None
@@ -740,7 +791,7 @@ def apply_audit_result(
             audit_path, json.dumps(result, ensure_ascii=False, indent=2) + "\n", mode=0o600
         )
         updated = result.get("updated_guide")
-        if isinstance(updated, str) and updated.strip() and len(updated) <= MAX_GUIDE_CHARS:
+        if not late and isinstance(updated, str) and updated.strip() and len(updated) <= MAX_GUIDE_CHARS:
             guide = run_dir / "run/transport/visible/GUIDE.md"
             context_guide = run_dir / "run/artifacts/context/GUIDE.md"
             playbook = Playbook.for_run(run_dir, playbook_path)
@@ -761,6 +812,9 @@ def apply_audit_result(
                     guide_updated = True
 
     lines = [f"[System-2 Strategic Review] {normalized['diagnosis']}"]
+    if late:
+        lines.append("Newer receipts take precedence. Skip duplicate checks and obsolete steps:")
+        lines.extend(f'{item["id"]} {item["status"]}: {item["evidence"][:250]}' for item in late)
     if guide_updated:
         lines.append("GUIDE.md has been corrected by System-2; call read_guide first to sync.")
     elif normalized["stale_or_wrong_guide_claims"]:
@@ -770,8 +824,10 @@ def apply_audit_result(
         lines.extend(normalized["directives"])
     else:
         directives = [item.split(". ", 1)[1] for item in normalized["directives"]]
-        todos = AuditTodoLedger(run_dir / "run/artifacts").publish(audit_id, directives)
-        lines.extend(f'{todo["priority"]}. [{todo["id"]}] {todo["text"]}' for todo in todos)
+        todos = ledger.publish(audit_id, directives, snapshot=snapshot)
+        for todo in todos:
+            gate = f' (wait for {todo["after"]})' if todo.get("after") else ""
+            lines.append(f'{todo["priority"]}. [{todo["id"]}] {todo["text"]}{gate}')
         if focus := focus_todo(todos):
             lines.append(f'FOCUS [{focus["id"]}] first if still applicable. Re-check the live UI.')
             if focus["evidence"]:

@@ -14,7 +14,7 @@ from typing import Any
 from vista.backends.preflight import source_fingerprint
 from vista.backends.session import BackendSession
 from vista.core.artifacts import ArtifactStore
-from vista.core.audit_todos import active_todos, focus_todo, format_active_todos
+from vista.core.audit_todos import AuditTodoLedger, active_todos, focus_todo, format_active_todos
 from vista.core.contracts import ObservationBundle
 from vista.core.json import canonical
 from vista.core.playbook import parse_playbook_command, playbook_prompt
@@ -74,6 +74,29 @@ def _pending_controls(control_dir: Path, seen: set[str]) -> list[dict[str, Any]]
     return pending
 
 
+def _handoff(game_id: str) -> str:
+    previous = Path(os.getenv("VISTA_PREVIOUS_RUN", ""))
+    if not game_id.startswith("redfinger-") or not previous.name.startswith(
+        f"cloudphone-{game_id.removeprefix('redfinger-')}-"
+    ):
+        return ""
+    ledger = AuditTodoLedger(previous / "run/artifacts")
+    try:
+        if time.time() - ledger.path.stat().st_mtime > 3 * 3600:
+            return ""
+        pending = active_todos(ledger.read())
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+    if not pending:
+        return ""
+    return (
+        "Previous session hints only. Recheck current time, eligibility and balances. "
+        "Old actions, event IDs and spending permissions do not carry over. "
+        "Resume only if still relevant and safe.\n"
+        + "\n".join(t["text"][:350] for t in pending[:3] if not t.get("after"))
+    )
+
+
 def play_loop(
     session: CloudPhoneSession,
     runtime: TaskRuntime,
@@ -85,7 +108,7 @@ def play_loop(
 
     turns = 0
     delivered: ObservationBundle | None = None
-    redirect = ""
+    redirect = _handoff(session.game_id)
     seen_controls: set[str] = set()
     audit_controls: dict[str, str] = {}
     ledger = runtime.context.audit_todos
@@ -97,8 +120,17 @@ def play_loop(
     wait_streak = 0
     remind_after_wait = False
     step_started = time.monotonic()
+    checkpoint_queued = False
     try:
         while not session.finished and not runtime.terminal:
+            if ledger and session.progress.activity_alerted and not checkpoint_queued:
+                ledger.ensure_checkpoint(
+                    "At a safe break check 护园大将 for 200环. Verify four-day activity "
+                    "and record actual acceptance or exact blocker. Never leave a team to check.",
+                    "200环",
+                )
+                checkpoint_queued = True
+                remind_after_wait = True
             control_redirects: list[str] = []
             playbook_redirect = ""
             if control_dir is not None:
@@ -267,6 +299,11 @@ def play_loop(
                     wait_streak = wait_streak + 1 if action_name == "wait" else 0
                     if wait_streak == _WAIT_REMINDER_THRESHOLD:
                         remind_after_wait = True
+                    if wait_streak and wait_streak % 5 == 0:
+                        session.action_warning += (
+                            " Check the latest task counter, rewards and new badges against prior frames. "
+                            "Keep productive auto combat running. If progress stopped, inspect and recover."
+                        )
                 now = time.monotonic()
                 runtime.artifacts.record(
                     "cloudphone_step",
@@ -275,6 +312,8 @@ def play_loop(
                         "latency_s": now - step_started,
                         "changed": session.last_action_changed,
                         "skipped": session.private[-1]["state"].get("skipped"),
+                        "hud": session.hud,
+                        "progress_alert": session.private[-1]["state"].get("progress_alert"),
                         "ts": round(time.time(), 3),
                         "viewport": session.private[-1]["state"].get("viewport"),
                         "capture_box": session.private[-1]["state"].get("capture_box"),

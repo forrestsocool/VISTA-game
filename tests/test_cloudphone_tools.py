@@ -63,6 +63,16 @@ class CloudPhoneToolTests(unittest.TestCase):
             self.runtime.begin_turn(self.runtime.prepare_input(Phase.STEP))
         return self.dispatcher.execute(tool, args, str(self.call_number))
 
+    def test_m2_blocks_exit_and_repeated_blind_tap_but_allows_new_target(self):
+        self.session.game_id = "redfinger-m2"
+        with patch.object(self.browser, "act", wraps=self.browser.act) as act:
+            self.assertFalse(self.execute("key", {"key": "Escape"}).success)
+            for _ in range(2):
+                self.assertTrue(self.execute("tap", {"x": 42, "y": 208}).success)
+            self.assertFalse(self.execute("tap", {"x": 44, "y": 210}).success)
+            self.assertTrue(self.execute("tap", {"x": 151, "y": 200}).success)
+            self.assertEqual([c.args[0] for c in act.call_args_list], ["wait", "tap", "tap", "wait", "tap"])
+
     def test_m2_inspect_calls_validate_and_render_archived_frames(self) -> None:
         frame = make_frame(1280, 720)
         archived_events = {61, 73, 249, 270, 309}

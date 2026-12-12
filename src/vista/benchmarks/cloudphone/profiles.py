@@ -369,7 +369,11 @@ def system_prompt(
                 "the next check before changing panels or waiting through combat. "
                 "Report results promptly. Verify a claim by its stamp or item change, "
                 "and report currency separately using matching icons and before/after "
-                "balances. Never assume unlabeled rewards are spendable money."
+                "balances. Never assume unlabeled rewards are spendable money. "
+                "In crowded areas verify the NPC name and dialog before choosing an option. "
+                "After two misses switch route. Never exit a team or dungeon or spend on "
+                "a confirmation screen without verifying the target, cost and consequence. "
+                "After a prerequisite changes, return to the original goal at the first safe break."
             ),
             (
                 f"Input mode: {input_mode}. Each action costs one decision. "

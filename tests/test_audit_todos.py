@@ -121,6 +121,43 @@ class AuditTodoTests(unittest.TestCase):
         self.assertEqual(len(reopened.read()), 30)
         self.assertEqual(reopened.read()[-1]["id"], "A19-2")
 
+    def test_live_review_reconciles_late_receipt_and_preserves_active_identity(self):
+        snapshot = self.ledger.publish("first", ["Treasure", "200 rings", "Skill"])
+        self.ledger.update({"todo_id": "A1-1", "status": "verified", "evidence": "event 188 15/15"})
+        self.ledger.update({"todo_id": "A1-2", "status": "in_progress", "evidence": "NPC needs 4"})
+        result = self.result("[A1-1] Repeat treasure", "[A1-2] Check NPC again", "Claim mail")
+        result["audit_todo_receipts"] = snapshot
+        applied = auditor.apply_audit_result(self.root, result)
+        self.assertNotIn("Repeat treasure", applied["instruction"])
+        self.assertIn("FOCUS [A1-2]", applied["instruction"])
+        self.assertIn("NPC needs 4", applied["instruction"])
+        self.assertTrue(self.ledger.update({"todo_id": "A1-3", "status": "verified",
+                                           "evidence": "event 200 skill +1"})["ok"])
+
+    def test_resume_after_prerequisite_and_reject_unproven_economic_gain(self):
+        snapshot = self.ledger.publish("first", ["Increase activity", "Mail"])
+        queue = self.ledger.publish("second", ["[after A1-1] Recheck 200 rings",
+                                              "[gain:silver] Earn silver"], snapshot=snapshot)
+        ring, gain = sorted((t for t in queue if t["id"].startswith("A2-")), key=lambda t: t["id"])
+        self.assertFalse(self.ledger.update({"todo_id": ring["id"], "status": "verified",
+                                            "evidence": "event 1 ring"})["ok"])
+        reply = self.ledger.update({"todo_id": "A1-1", "status": "verified",
+                                    "evidence": "event 188 activity up"})
+        self.assertEqual(reply["next_focus"]["id"], ring["id"])
+        for value, ok in ((104987, False), (105012, True)):
+            reply = self.ledger.update({"todo_id": gain["id"], "status": "verified",
+                                        "evidence": f"event 9 -> event 188 silver=104987->{value}"})
+            self.assertEqual(reply["ok"], ok)
+
+    def test_activity_checkpoint_survives_next_review_without_duplication(self):
+        snapshot = self.ledger.publish("first", ["Collect a reward"])
+        self.ledger.ensure_checkpoint("Check 200环 gate", "200环")
+        self.ledger.publish("second", ["Claim mail"], snapshot=snapshot)
+        self.ledger.ensure_checkpoint("Check 200环 gate", "200环")
+        pending = [t for t in self.ledger.read() if "200环" in t["text"]]
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["priority"], 1)
+
     def test_dry_run_preserves_existing_ledger(self) -> None:
         self.ledger.publish("audit-existing", ["Observe the current state."])
         before = self.ledger.path.read_bytes()
@@ -196,6 +233,22 @@ class AuditTodoTests(unittest.TestCase):
             runtime.acknowledge(str(index))
             self.assertEqual(result.success, index == 2, result.text)
         self.assertIn(second["id"], result.text)
+
+    def test_live_receipt_cannot_invent_a_balance_gain(self):
+        runtime = self.make_runtime()
+        executor = tool_interface(runtime, "codex").executor
+        self.ledger.publish("audit", ["[gain:silver] earn silver"], snapshot=[])
+        for index in (1, 2):
+            executor.execute("wait", {}, str(index))
+            runtime.acknowledge(str(index))
+            runtime.session.private[-1]["state"]["hud"] = {"silver": 104987}
+            runtime.begin_turn(runtime.prepare_input(Phase.STEP))
+        result = executor.execute("update_audit_todo", {
+            "todo_id": "A1-1", "status": "verified",
+            "evidence": "event 1 -> event 2 silver=104987->404987 source=quest",
+        }, "receipt")
+        self.assertFalse(result.success, result.text)
+        self.assertIn("HUD", result.text)
 
     def test_progress_and_next_action_survive_context_handoff(self):
         runtime = self.make_runtime()
@@ -329,6 +382,19 @@ class AuditTodoTests(unittest.TestCase):
             [i for i, text in enumerate(received) if "ACTIVE_AUDIT_TODOS" in text],
             [0, 2, 4],
         )
+
+    def test_handoff_only_rechecks_outstanding_work_from_same_instance(self):
+        previous = self.root / "cloudphone-m2-codex-20261212-200302"
+        ledger = AuditTodoLedger(previous / "run/artifacts")
+        ledger.publish("old", ["Review eligibility", "Claimed item"])
+        ledger.update({"todo_id": "A1-2", "status": "verified", "evidence": "Already claimed"})
+        runtime = self.make_runtime(max_decisions=1)
+        runtime.session.game_id = "redfinger-m2"
+        with patch.dict(os.environ, {"VISTA_PREVIOUS_RUN": str(previous)}):
+            received = self.run_turns(runtime, ["wait"])
+        self.assertIn("Review eligibility", received[0])
+        self.assertNotIn("Claimed item", received[0])
+        self.assertNotIn("A1-1", received[0])
 
     def test_user_redirect_delays_audit_and_stale_audits_are_skipped(self) -> None:
         runtime = self.make_runtime(max_decisions=3)

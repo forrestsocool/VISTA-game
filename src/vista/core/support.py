@@ -686,6 +686,9 @@ class TaskContext(SessionController):
                         f"(current event {self._current_ref[0]}). If uncertain use in_progress."
                     ),
                 }), success=False)
+            verify = getattr(self.runtime.session, "verify_measurements", None)
+            if verify and (error := verify(evidence)):
+                return ToolReply(canonical({"ok": False, "error": error}), success=False)
         if self._dispatcher is None:
             self._dispatcher = GameToolDispatcher(
                 controller=self,

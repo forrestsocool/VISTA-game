@@ -157,9 +157,13 @@ start_instance() {
 
     # Preserve durable per-game GUIDE.md across restarts (strictly isolated per instance)
     local seed_guide="$state/GUIDE.md"
+    unset VISTA_PREVIOUS_RUN
     if [ -f "$state/current_run" ]; then
         local prev_run
         prev_run=$(cat "$state/current_run" 2>/dev/null || true)
+        if [[ "$prev_run" == runs/cloudphone-"$name"-* && "$prev_run" != *..* ]]; then
+            export VISTA_PREVIOUS_RUN="$ROOT/$prev_run"
+        fi
         local prev_guide="$ROOT/$prev_run/run/transport/visible/GUIDE.md"
         if [ -n "$prev_run" ] && [ -f "$prev_guide" ]; then
             if ! grep -qxF "No reliable model yet." "$prev_guide" 2>/dev/null; then

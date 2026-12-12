@@ -86,6 +86,16 @@ class AuditorTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "empty"):
             auditor.resolve_run_dir(None, state_dir, self.workspace)
 
+    def test_hud_summary_flags_large_jumps_for_separate_attribution(self):
+        self.write_jsonl(self.artifacts / "events.jsonl", [
+            dict(event="cloudphone_step", decision=i, ts=i*10, hud={"money": money})
+            for i, money in enumerate([7198730, 7198778, 7248801, 7248841], 300)
+        ])
+        hud = auditor.summarize_recent_behavior(self.run_dir, now=3040)["hud_estimates"]
+        self.assertEqual(hud["money"]["net"], 50111)
+        self.assertEqual(hud["money"]["unattributed_jumps"], [[301, 302, 50023]])
+        self.assertEqual(hud["money"]["outside_jumps"], 88)
+
     def test_summary_uses_the_time_window_and_actual_screen_change_events(self) -> None:
         rows = [
             {"event": "tool_started", "timestamp": 799, "tool": "wait"},

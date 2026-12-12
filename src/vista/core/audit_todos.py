@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from errno import EACCES, EEXIST, ENOTEMPTY
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from .session import atomic_write_text
 
@@ -22,6 +22,9 @@ RECEIPT_INSTRUCTION = (
     "For verified cite 'event N' from the result screenshot and the visible outcome. "
     "A tap, empty list or unchanged balance alone proves no gain. If uncertain, "
     "use in_progress with the next check or blocked with the exact obstacle."
+    " For gains cite two distinct frames in order, e.g. event 12 -> event 20 "
+    "silver=100->120 source=farm. Use ungrouped digits, and source=chest, "
+    "mail, quest, upgrade, farm or other. Separate one-off income."
 )
 _EXHAUSTED = (
     "Deferral budget exhausted. Attempt this directive or report an observed "
@@ -45,6 +48,27 @@ class AuditTodo(TypedDict):
     evidence: str
     created_at: float
     updated_at: float
+    after: NotRequired[str]
+    generation: NotRequired[int]
+    checkpoint: NotRequired[bool]
+    gain: NotRequired[str]
+    measurements: NotRequired[list[dict[str, object]]]
+
+
+def measurements(evidence: str) -> list[dict[str, object]]:
+    """Keep model-reported deltas separate from the automatic HUD samples."""
+    frames = [int(n) for n in re.findall(r"\bevent[ =#]+(\d{1,9})(?!\d)", evidence, re.I)]
+    if len(frames) < 2 or frames[-1] <= frames[0]:
+        return []
+    source = re.search(r"\bsource=(chest|mail|quest|upgrade|farm|other)\b", evidence)
+    return [
+        dict(metric=metric, before=int(a), after=int(b), delta=int(b)-int(a),
+             source=source[1] if source else "unknown", frames=[frames[0], frames[-1]])
+        for metric, a, b in re.findall(
+            r"\b(silver|bound|money|xp|power|level|potions|activity)=(\d{1,15})->(\d{1,15})(?!\d|[,.]\d)",
+            evidence,
+        )
+    ]
 
 
 def active_todos(items: Sequence[AuditTodo]) -> list[AuditTodo]:
@@ -54,7 +78,8 @@ def active_todos(items: Sequence[AuditTodo]) -> list[AuditTodo]:
 def focus_todo(items: Sequence[AuditTodo]) -> AuditTodo | None:
     # Finish work already started before opening another panel. Park deferrals last.
     rank = {"in_progress": 0, "open": 1, "deferred": 2}
-    return min(active_todos(items), key=lambda t: (rank[t["status"]], t["priority"]), default=None)
+    ready = [item for item in active_todos(items) if not item.get("after")]
+    return min(ready, key=lambda t: (rank[t["status"]], t["priority"]), default=None)
 
 
 def format_active_todos(items: Sequence[AuditTodo]) -> str:
@@ -62,6 +87,8 @@ def format_active_todos(items: Sequence[AuditTodo]) -> str:
     for item in active_todos(items):
         count, limit = item["defer_count"], item["max_defers"]
         line = f'[{item["id"]}] {item["status"]} (defer_count={count}/{limit}) {item["text"]}'
+        if item.get("after"):
+            line += f' Waiting for [{item["after"]}].'
         if count >= limit:
             line += f" {_EXHAUSTED}"
         if item["evidence"]:
@@ -155,7 +182,25 @@ class AuditTodoLedger:
                     raise
                 time.sleep(0.025)
 
-    def publish(self, audit_id: str, directives: Sequence[str]) -> list[AuditTodo]:
+    def ensure_checkpoint(self, text: str, objective: str) -> None:
+        """Queue a sensor-triggered recheck without replacing a strategic review."""
+        with self._locked() as (staging, owner):
+            items = self.read()
+            if any(objective in item["text"] and (item["status"] in ACTIVE_STATUSES
+                   or item["status"] == "verified") for item in items):
+                return
+            now = time.time()
+            latest = items[-1]["audit_id"] if items else "checkpoint"
+            checkpoint = AuditTodo(
+                id=f"A0-{1 + sum(bool(t.get('checkpoint')) for t in items)}",
+                audit_id=latest, priority=0, text=text,
+                status="open", defer_count=0, max_defers=_DEFAULT_MAX_DEFERS,
+                evidence="", created_at=now, updated_at=now, checkpoint=True,
+            )
+            self._write(items + [checkpoint], staging, owner)
+
+    def publish(self, audit_id: str, directives: Sequence[str], *,
+                snapshot: Sequence[AuditTodo] | None = None) -> list[AuditTodo]:
         if not 1 <= len(directives) <= 5:
             raise ValueError("An audit must have 1–5 directives.")
         with self._locked() as (staging, owner):
@@ -163,7 +208,8 @@ class AuditTodoLedger:
             previous = [item for item in items if item["audit_id"] == audit_id]
             if previous:
                 return previous
-            seq = int(items[-1]["id"].split("-", 1)[0][1:]) + 1 if items else 1
+            seq = max((t.get("generation", int(t["id"].split("-")[0][1:]))
+                       for t in items), default=0) + 1
             now = time.time()
             unfinished = {item["id"]: item for item in active_todos(items)}
             new_items: list[AuditTodo] = [
@@ -181,6 +227,50 @@ class AuditTodoLedger:
                 }
                 for priority, text in enumerate(directives, 1)
             ]
+            if snapshot is not None:
+                # Live reviews run concurrently with the player. Reconcile while
+                # holding the receipt lock; never rename an outstanding ID.
+                known = {t["id"]: t for t in items}
+                seen = {t["id"]: t for t in snapshot}
+                queue: list[AuditTodo] = []
+                for new in new_items:
+                    match = re.match(r"^\[(after )?(A\d+-\d+)\]\s+(.+)$", new["text"])
+                    if match:
+                        dependency, ref, new["text"] = match.groups()
+                        if ref not in seen or ref not in known:
+                            continue
+                        prior = known[ref]
+                        if dependency:
+                            if prior["status"] in ACTIVE_STATUSES:
+                                new["after"] = ref
+                            elif prior["status"] != "verified":
+                                continue
+                        else:
+                            if ref not in unfinished:
+                                continue
+                            current = unfinished.pop(ref)
+                            if current["updated_at"] == seen[ref]["updated_at"]:
+                                tag = f'[gain:{current["gain"]}] ' if current.get("gain") else ""
+                                current["text"] = tag + new["text"].removeprefix(tag)
+                            queue.append(current)
+                            continue
+                    if gain := re.match(r"^\[gain:(silver|money|xp|power|level|activity)\] ", new["text"]):
+                        new["gain"] = gain[1]
+                    if any(t["text"] == new["text"] for t in [*unfinished.values(), *queue]):
+                        continue
+                    # Bound new work, never evict existing unresolved objectives.
+                    if len(queue) + len(unfinished) < 6:
+                        queue.append(new)
+                # Schedule a prerequisite ahead of unrelated fresh work.
+                queue.extend(unfinished.values())
+                required = {t.get("after") for t in queue}
+                queue.sort(key=lambda t: not (t["id"] in required or t.get("checkpoint")))
+                for priority, item in enumerate(queue, 1):
+                    item.update(audit_id=audit_id, priority=priority, generation=seq)
+                closed = [t for t in items if t["status"] not in ACTIVE_STATUSES]
+                self._write((closed + queue)[-_MAX_HISTORY:], staging, owner)
+                return queue
+            # Standalone replacement without an audit snapshot.
             # Carry state only on explicit references. Matching similar words
             # could transfer an unrelated blocker or an outdated objective.
             for new in new_items:
@@ -233,6 +323,13 @@ class AuditTodoLedger:
             reply.update(id=todo_id, status=item["status"], defer_count=item["defer_count"])
             if item["status"] not in ACTIVE_STATUSES:
                 return {**reply, "error": "This audit todo is no longer active."}
+            if item.get("after") and status != "blocked":
+                return {**reply, "error": f'Finish prerequisite {item["after"]} first.'}
+            readings = measurements(evidence)
+            if status == "verified" and (metric := item.get("gain")):
+                if not any(r["metric"] == metric and int(r["delta"]) > 0 for r in readings):
+                    return {**reply, "error": f"Need rising {metric}, e.g. event 1 -> event 8 "
+                            f"{metric}=100->120 source=quest. Otherwise report blocked/in_progress."}
             if status == "deferred":
                 if item["defer_count"] >= item["max_defers"]:
                     return {**reply, "warning": _EXHAUSTED}
@@ -240,6 +337,18 @@ class AuditTodoLedger:
                 if item["defer_count"] >= item["max_defers"]:
                     reply["warning"] = _EXHAUSTED
             item.update(status=status, evidence=evidence, updated_at=time.time())
+            if readings:
+                item["measurements"] = (item.get("measurements", []) + readings)[-12:]
+            if status in ("verified", "blocked"):
+                for child in active_todos(items):
+                    if child.get("after") == todo_id:
+                        child.pop("after")
+                        child.update(
+                            status="in_progress" if status == "verified" else "deferred",
+                            priority=0, updated_at=time.time(),
+                            evidence=f"Prerequisite {todo_id} {status}: {evidence[:240]}. "
+                                     "Recheck eligibility before proceeding.",
+                        )
             self._write(items, staging, owner)
             if focus := focus_todo(items):
                 reply["next_focus"] = {"id": focus["id"], "text": focus["text"]}
