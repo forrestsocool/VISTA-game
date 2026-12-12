@@ -139,6 +139,7 @@ start_instance() {
     local pad_id="$2"
     local port="$3"
     local state="$ROOT/runs/vista-watchdog-$name"
+    local -x VISTA_PLAYBOOK_PATH="$state/PLAYBOOK.md"
     mkdir -p "$state"
 
     stop_instance "$name"
@@ -205,7 +206,6 @@ start_instance() {
     export VISTA_PAGE_URL_MATCH="padId=$pad_id"
     export VISTA_REDFINGER_PAD_NAME="$name"
     export VISTA_SEED_GUIDE_PATH="$seed_guide"
-    export VISTA_PLAYBOOK_PATH="$state/PLAYBOOK.md"
     export ARC3_CLAUDE_BASE_URL="${ARC3_CODEX_BASE_URL%/}"
     export ANTHROPIC_AUTH_TOKEN="$ARC3_CODEX_BEARER_TOKEN"
 

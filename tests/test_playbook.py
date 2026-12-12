@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from http import HTTPStatus
@@ -320,6 +323,51 @@ class PlaybookTests(unittest.TestCase):
         self.assertEqual(status, HTTPStatus.BAD_REQUEST)
         self.assertEqual(len(state.controls.list()), 3)
         self.assertIn("PLAYBOOK.md", live_view.INDEX_HTML)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Linux launcher")
+    def test_multi_launcher_gives_each_dashboard_its_own_playbook(self) -> None:
+        launcher = Path(live_view.__file__).with_name("vista_multi.sh").resolve()
+        # Exercise the real two-instance startup order without starting game services.
+        script = r"""
+        ss() { printf 'LISTEN 0 0 127.0.0.1:9222 0.0.0.0:*\n'; }
+        sleep() { :; }
+        pkill() { :; }
+        docker() { :; }
+        .() { :; }
+        setsid() {
+            case "$*" in
+                *scripts/live_view.py*)
+                    printf '%s\n' "${VISTA_PLAYBOOK_PATH:-}" >"$VISTA_ROOT/playbook-${!#}"
+                    ;;
+            esac
+        }
+        builtin source "$1" codex all
+        wait
+        """
+        result = subprocess.run(
+            ["bash", "-c", script, "test-launcher", str(launcher)],
+            env={
+                **os.environ,
+                "VISTA_ROOT": str(self.root),
+                "VISTA_PYTHON": "true",
+                "VISTA_BIN": "true",
+                "VISTA_AUDITOR_ENABLED": "0",
+                "VISTA_INSTANCES": "m2:test-m2:8765,m3:test-m3:8766",
+                "VISTA_PLAYBOOK_PATH": str(self.persistent),
+                "ARC3_CODEX_BASE_URL": "https://example.invalid",
+                "ARC3_CODEX_BEARER_TOKEN": "unused",
+            },
+            timeout=10,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name, port in (("m2", 8765), ("m3", 8766)):
+            with self.subTest(instance=name):
+                self.assertEqual(
+                    (self.root / f"playbook-{port}").read_text().strip(),
+                    str(self.root / "runs" / f"vista-watchdog-{name}" / "PLAYBOOK.md"),
+                )
 
     def test_pure_ui_actions_preserve_base_goal_and_expose_docs_and_analytics(self) -> None:
         runtime = self.make_runtime(turns=3)
