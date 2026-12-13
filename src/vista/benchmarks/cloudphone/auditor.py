@@ -172,7 +172,8 @@ def _tap_bucket(arguments: Any) -> tuple[int, int] | None:
 
 def _hud_summary(samples: list[dict[str, Any]]) -> dict[str, Any]:
     summary = {}
-    for key in ("money", "silver", "bound", "activity"):
+    flags = {"auto", "low_hp", "input_bar", "collapsed", "alerts"}
+    for key in sorted({k for sample in samples for k in sample["hud"]} - flags):
         values = [(e["decision"], e["hud"][key], e.get("ts")) for e in samples
                   if type(e["hud"].get(key)) is int and "decision" in e]
         if len(values) < 2:
@@ -361,7 +362,8 @@ def build_audit_prompt(
     ids = ", ".join(t["id"] for t in active_todos(todo_receipts or []))
     id_rule = (f"Allowed active IDs: {ids}. Continue each at most once using [ID] "
                "with its exact ID to keep receipts. For NEW work dependent on an active "
-               "prerequisite, prefix [after ID] with the prerequisite's ID."
+               "prerequisite, prefix [after ID]. To gate an EXISTING objective use "
+               "[after prerequisiteID] [objectiveID]. Do not change its gain metric."
                if ids else "No active IDs. Write new directives without any task ID prefix.")
     evidence = json.dumps(
         {
@@ -430,17 +432,17 @@ PLAYBOOK.md says something different. Only the human may change PLAYBOOK.md.
    next step, write a NEW objective without the old ID. Never repeat a claimed reward.
    Active IDs persist even when omitted. Always reference an existing objective
    by ID, never duplicate it.
-   For example, after increasing daily activity revisit the 200-ring NPC and
-   read the rolling four-day requirement. Do not assume daily points suffice.
-   For a NEW objective requiring numeric gain, prefix the directive with
-   [gain:silver], [gain:money], [gain:activity], [gain:xp], [gain:level] or
-   [gain:power]. Pick one, require before/after evidence and positive delta.
+   Recheck eligibility on the live entry screen after a prerequisite changes.
+   For numeric gains prefix [gain:metric] after any ID tags. Use one stable
+   lowercase ASCII key (letters, digits, underscores, up to 32 characters,
+   starting with a letter) matching the HUD metric when available. Require a
+   positive before/after delta. Separate successful checks from actual gains.
    Keep spending and upgrades separate from earning. Never count a one-off
    reward as a farming rate. Verify reported measurements against HUD samples.
    hud_estimates are noisy OCR hints. First/last are [event,value,time].
    Confirm large jumps [from_event,to_event,delta] in screenshots. Outside
-   jumps is the residual net, not necessarily recurring income. Activity
-   is approximate. Check exact values at the NPC. Resolve low HP before AFK.
+   jumps is the residual net, not necessarily recurring income. Bar widths
+   are pixels, not XP. Check exact values on screen. Resolve low HP before AFK.
    A frame linked to an action shows its result. Read the PREVIOUS frame to
    identify what was targeted. Check for scrolling rows with identical buttons.
    Do not recycle a completed check. If a prerequisite fails, make resolving that

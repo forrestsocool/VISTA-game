@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
+import json
 import os
 import re
 import threading
@@ -663,6 +664,7 @@ class TaskContext(SessionController):
             raise ValueError("The context port does not execute environment actions")
 
     def _memory_reply(self, name: str, arguments: Any) -> ToolReply:
+        refs = []
         if (
             name == "update_audit_todo"
             and arguments.get("status") == "verified"
@@ -699,6 +701,13 @@ class TaskContext(SessionController):
             )
         self._calls += 1
         execution = self._dispatcher.execute(name, arguments, f"memory-{self._calls}")
+        if refs and not execution.success:
+            receipt = json.loads(execution.text)
+            hint = getattr(self.runtime.session, "measurement_hint", None)
+            if hint and (metric := receipt.get("required_gain")):
+                if suggestion := hint(metric, sorted(set(map(int, refs)))):
+                    receipt["error"] = suggestion
+                    return ToolReply(canonical(receipt), success=False)
         return ToolReply(
             execution.text,
             success=execution.success,

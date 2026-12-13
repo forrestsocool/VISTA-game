@@ -96,6 +96,12 @@ class AuditorTests(unittest.TestCase):
         self.assertEqual(hud["money"]["unattributed_jumps"], [[301, 302, 50023]])
         self.assertEqual(hud["money"]["outside_jumps"], 88)
 
+    def test_hud_summary_includes_new_metrics_but_not_control_flags(self):
+        samples = [{"decision": i, "hud": {"ore": 10+i, "auto": 1, "low_hp": 1}} for i in range(3)]
+        result = auditor._hud_summary(samples)
+        self.assertEqual(set(result), {"ore"})
+        self.assertEqual(result["ore"]["net"], 2)
+
     def test_summary_uses_the_time_window_and_actual_screen_change_events(self) -> None:
         rows = [
             {"event": "tool_started", "timestamp": 799, "tool": "wait"},

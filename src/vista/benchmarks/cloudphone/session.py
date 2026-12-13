@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 import time
 from functools import partial
 from typing import Any
@@ -30,7 +31,8 @@ from .environment import (
     redact_url,
 )
 from .profiles import action_specs
-from .progress import ProgressMonitor, paid_roll_warning, read_hud
+from .layouts import HudLayout
+from .progress import ProgressMonitor, TapHistory
 
 VIEW = "screen"
 SCREEN_PROMPT = "Cloud-phone screen: use this image's exact pixel dimensions for coordinates.\n"
@@ -53,6 +55,7 @@ class CloudPhoneSession:
         input_mode: str = "touch",
         capture_mode: str = "auto",
         allow_reload: bool | None = None,
+        layout: HudLayout = HudLayout(),
     ) -> None:
         if type(max_decisions) is not int or not 0 <= max_decisions <= 1_000_000:
             raise ValueError("max_decisions must be in 0..1000000 (0 = unlimited)")
@@ -84,12 +87,13 @@ class CloudPhoneSession:
         if not step.frames:
             raise RuntimeError("The cloud-phone browser returned no initial frame")
         self._last_frame_png = step.frames[-1].png
-        self.progress = ProgressMonitor(game_id)
-        self.hud = read_hud(game_id, self._last_frame_png)
+        self.layout = layout
+        self.progress = ProgressMonitor(layout.progress_metrics)
+        self.hud = layout.read(self._last_frame_png)
         self._bar_steps = 0
         self._bar_back_used = False
         self.action_warning = self.progress.observe(0, time.monotonic(), self.hud)
-        self._tap_history: list[tuple[int, int, bytes]] = []
+        self._taps = TapHistory()
         self.width = step.frames[-1].width
         self.height = step.frames[-1].height
         bundle = self._bundle(step.frames, 0)
@@ -251,22 +255,35 @@ class CloudPhoneSession:
         """Break the tap streak even when a support tool leaves the screen unchanged."""
         if name != "tap":
             self._reset_no_change_taps()
+            self._taps.reset()
 
     def _reset_no_change_taps(self) -> None:
         self._no_change_taps = 0
         self._last_no_change_tap = None
 
+    def measurement_hint(self, metric: str, refs: list[int]) -> str:
+        """Suggest a correction using only the player's cited frames, never close a task."""
+        samples = [(i, self.private[i]["state"].get("hud", {}).get(metric))
+                   for i in refs if 0 <= i < len(self.private)]
+        values = [(i, value) for i, value in samples if type(value) is int]
+        if len(values) < 2:
+            return ""
+        (start, before), (end, after) = values[0], values[-1]
+        if after <= before:
+            return f"No net increase in cited HUD estimates for {metric}. Check evidence or report the blocker."
+        return (f"Check these HUD estimates against both images and the objective. Only if confirmed, "
+                f"resubmit with event {start} -> event {end} {metric}={before}->{after} "
+                "and source=<actual source>. Otherwise report in_progress or blocked.")
+
     def verify_measurements(self, evidence: str) -> str:
         # The cloud-phone adapter records one environment reference per decision.
         for reading in measurements(evidence):
             metric = reading["metric"]
-            if metric not in ("money", "bound", "silver", "activity"):
-                continue
             for ref, key in zip(reading["frames"], ("before", "after"), strict=True):
                 if ref >= len(self.private):
                     return "Unknown HUD event."
                 sample = self.private[ref]["state"].get("hud", {}).get(metric)
-                if sample is not None and abs(sample - reading[key]) > (2 if metric == "activity" else 0):
+                if sample is not None and abs(sample - reading[key]) > self.layout.tolerance(metric):
                     return (
                         f"HUD estimate conflicts with {metric} at event {ref}. Recheck the icon "
                         "and use settled frames or report in_progress with the discrepancy."
@@ -274,33 +291,22 @@ class CloudPhoneSession:
         return ""
 
     def _guard(self, name: str, arguments: dict[str, Any]) -> str:
-        if self.game_id not in ("redfinger-m2", "redfinger-m3"):
-            return ""
-        if self.game_id == "redfinger-m2" and name == "key" and arguments["key"].strip().lower() in (
+        if name != "tap":
+            self._taps.reset()
+        if self.layout.protect_back and name == "key" and arguments["key"].strip().lower() in (
             "back", "goback", "browserback", "esc", "escape"
         ):
-            return "Back can exit M2. Use a visible panel close or cancel control"
-        if name not in ("tap", "tap_sequence"):
-            self._tap_history.clear()
-            if name != "long_press":
-                return ""
+            return "Back can exit the game. Use a visible panel close or cancel control"
+        if name not in ("tap", "tap_sequence", "long_press") or not self._last_frame_png:
+            return ""
         for point in arguments["steps"] if name == "tap_sequence" else [arguments]:
             x, y = point["x"], point["y"]
-            if self._last_frame_png:
-                if warning := paid_roll_warning(self.game_id, self._last_frame_png, x, y):
-                    return warning
-            if name != "long_press" and self.hud.get("collapsed") and 940 <= x <= 1185 and 560 <= y <= 700:
-                return "More is collapsed. Expand 更多 and locate the icon again"
-        if name == "tap" and self._last_frame_png:
-            with Image.open(io.BytesIO(self._last_frame_png)) as frame:
-                patch = frame.crop((x-48, y-36, x+48, y+36)).convert("L").resize((16, 12)).tobytes()
-            if len(self._tap_history) == 2 and all(
-                max(abs(x-px), abs(y-py)) <= 20
-                and sum(abs(a-b) for a,b in zip(patch, old)) < 8 * len(patch)
-                for px, py, old in self._tap_history
-            ):
-                return "same control unchanged after two taps. Inspect or change route"
-            self._tap_history = [*self._tap_history[-1:], (x, y, patch)]
+            warning = self.layout.warning(self._last_frame_png, self.hud, x, y, hold=name == "long_press")
+            if warning:
+                return warning
+        if name == "tap":
+            return self._taps.before(self._last_frame_png, x, y,
+                                     guard=os.getenv("VISTA_RECHECK_TARGET") == "1")
         return ""
 
     def _act(self, name: str, arguments: Any) -> ToolReply:
@@ -318,25 +324,37 @@ class CloudPhoneSession:
                 # A stale frame must never turn dismissal into a game exit.
                 if (name == "key" and self._bar_steps >= 2 and not self._bar_back_used
                         and not fresh.ended and not fresh.state.get("skipped")
-                        and read_hud(self.game_id, fresh.frames[-1].png).get("input_bar")):
+                        and self.layout.read(fresh.frames[-1].png).get("input_bar")):
                     self._bar_back_used = True
                     step = self.runtime.act(name, arguments)
                 else:
                     step = BrowserStep(fresh.frames, {**fresh.state, "skipped": reason})
             else:
-                if name == "wait" and self.game_id == "redfinger-m3":
-                    limit = 3000 if self.hud.get("low_hp") else (5000 if self.progress.stalled else 30000)
-                    actual = {**arguments, "ms": min(limit, arguments.get("ms", 1000))}
+                if name == "wait":
+                    limit = self.layout.wait_limit_ms
+                    if self.hud.get("low_hp"):
+                        limit = 3000
+                    elif self.progress.stalled:
+                        limit = 5000
+                    if limit is not None:
+                        actual = {**arguments, "ms": min(limit, arguments.get("ms", 1000))}
                 step = self.runtime.act(name, actual)
         except Exception as exc:
+            self._taps.reset()
             self._reset_no_change_taps()
             return ToolReply(
                 f"The browser action failed: {type(exc).__name__}: {exc}",
                 success=False,
             )
         bundle = self._advance({"name": name, "arguments": arguments}, step)
-        self.hud = read_hud(self.game_id, step.frames[-1].png)
+        self.hud = self.layout.read(step.frames[-1].png)
         alert = self.progress.observe(self.decisions, time.monotonic(), self.hud)
+        if self.last_capture_size_change or step.state.get("skipped") == "stream recovered":
+            self._taps.reset()
+        elif name == "tap" and not step.state.get("skipped") and self._taps.alternating():
+            alert += (" Nearby taps are alternating between two panel states. Check the counter "
+                      "and labels. If no progress, stop toggling and change route or report blocked.")
+            self._taps.reset()
         self._bar_steps = self._bar_steps + 1 if self.hud.get("input_bar") else 0
         if not self._bar_steps:
             self._bar_back_used = False
@@ -347,7 +365,7 @@ class CloudPhoneSession:
         self.private[-1]["state"].update(hud=self.hud, progress_alert=alert)
         if skipped := step.state.get("skipped"):
             if not reason:
-                self._tap_history.clear()
+                self._taps.reset()
             self._reset_no_change_taps()
             self.no_change_streak = 0
             self.action_warning = (

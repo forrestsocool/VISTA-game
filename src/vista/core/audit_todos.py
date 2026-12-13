@@ -23,7 +23,8 @@ RECEIPT_INSTRUCTION = (
     "A tap, empty list or unchanged balance alone proves no gain. If uncertain, "
     "use in_progress with the next check or blocked with the exact obstacle."
     " For gains cite two distinct frames in order, e.g. event 12 -> event 20 "
-    "silver=100->120 source=farm. Use ungrouped digits, and source=chest, "
+    "metric=100->120 source=farm. Replace metric with the exact [gain:...] key. "
+    "Use ungrouped digits and source=chest, "
     "mail, quest, upgrade, farm or other. Separate one-off income."
 )
 _EXHAUSTED = (
@@ -35,6 +36,11 @@ _DEFAULT_MAX_DEFERS = 3
 _MIN_EVIDENCE_LENGTH = 8
 _LOCK_TIMEOUT = 5.0
 _LOCK_EXPIRY = 30.0
+_METRIC = r"[a-z][a-z0-9_]{0,31}"
+_EVENT = r"\bevent[ =#]+(\d{1,9})(?!\d)"
+_PAIR = re.compile(rf"{_EVENT}\s*(?:->|→)\s*{_EVENT}", re.I)
+_GAIN = re.compile(rf"^\[gain:({_METRIC})\]\s*(?=\S)")
+_DIRECTIVE = re.compile(r"^(?:\[after (A\d+-\d+)\]\s*)?(?:\[(A\d+-\d+)\]\s*)?(\S.*)$")
 
 
 class AuditTodo(TypedDict):
@@ -58,18 +64,40 @@ class AuditTodo(TypedDict):
 
 def measurements(evidence: str) -> list[dict[str, object]]:
     """Keep model-reported deltas separate from the automatic HUD samples."""
-    frames = [int(n) for n in re.findall(r"\bevent[ =#]+(\d{1,9})(?!\d)", evidence, re.I)]
-    if len(frames) < 2 or frames[-1] <= frames[0]:
+    # Scope each delta to its explicit pair. A later citation may only explain
+    # the result (or introduce an entirely separate measurement).
+    pairs = list(_PAIR.finditer(evidence))
+    if not pairs:
+        return _deltas(evidence, [int(n) for n in re.findall(_EVENT, evidence, re.I)])
+    result = []
+    for index, pair in enumerate(pairs):
+        end = pairs[index+1].start() if index+1 < len(pairs) else len(evidence)
+        result.extend(_deltas(evidence[pair.end():end], [int(n) for n in pair.groups()]))
+    return result
+
+
+def _deltas(evidence: str, frames: list[int]) -> list[dict[str, object]]:
+    if len(frames) != 2 or frames[1] <= frames[0]:
         return []
     source = re.search(r"\bsource=(chest|mail|quest|upgrade|farm|other)\b", evidence)
     return [
         dict(metric=metric, before=int(a), after=int(b), delta=int(b)-int(a),
              source=source[1] if source else "unknown", frames=[frames[0], frames[-1]])
         for metric, a, b in re.findall(
-            r"\b(silver|bound|money|xp|power|level|potions|activity)=(\d{1,15})->(\d{1,15})(?!\d|[,.]\d)",
+            rf"\b({_METRIC})=" r"(\d{1,15})->(\d{1,15})(?!\d|[,.]\d)",
             evidence,
         )
     ]
+
+
+def _would_cycle(items: dict[str, AuditTodo], child: str, parent: str) -> bool:
+    visited = {child}
+    while parent in items:
+        if parent in visited:
+            return True
+        visited.add(parent)
+        parent = items[parent].get("after", "")
+    return False
 
 
 def active_todos(items: Sequence[AuditTodo]) -> list[AuditTodo]:
@@ -84,7 +112,7 @@ def focus_todo(items: Sequence[AuditTodo]) -> AuditTodo | None:
                                     t["priority"]), default=None)
 
 
-def format_active_todos(items: Sequence[AuditTodo]) -> str:
+def format_active_todos(items: Sequence[AuditTodo], *, reminder: bool = False) -> str:
     lines = []
     for item in active_todos(items):
         count, limit = item["defer_count"], item["max_defers"]
@@ -99,6 +127,13 @@ def format_active_todos(items: Sequence[AuditTodo]) -> str:
     focus = focus_todo(items)
     if focus is None:
         return ""
+    if reminder:
+        metric = focus.get("gain")
+        evidence = (f"event N -> event M {metric}=before->after source=..." if metric
+                    else "event N and the observed result")
+        return "\n".join(["ACTIVE_AUDIT_TODOS", *lines,
+            f'FOCUS [{focus["id"]}] when safe. Verify prerequisites. '
+            f'Use update_audit_todo with {evidence} or report the blocker.'])
     return "\n".join(
         [
             "ACTIVE_AUDIT_TODOS",
@@ -236,28 +271,43 @@ class AuditTodoLedger:
                 seen = {t["id"]: t for t in snapshot}
                 queue: list[AuditTodo] = []
                 for new in new_items:
-                    match = re.match(r"^\[(after )?(A\d+-\d+)\]\s*(\S.*)$", new["text"])
-                    if match:
-                        dependency, ref, new["text"] = match.groups()
-                        if ref not in seen or ref not in known:
+                    match = _DIRECTIVE.fullmatch(new["text"].strip())
+                    if not match:
+                        continue
+                    dependency, ref, text = match.groups()
+                    if re.match(r"^\[(?:after )?A\d+-\d+\]", text):
+                        continue
+                    if dependency:
+                        if dependency not in seen or dependency not in known:
                             continue
-                        prior = known[ref]
-                        if dependency:
-                            if prior["status"] in ACTIVE_STATUSES:
-                                new["after"] = ref
-                            elif prior["status"] != "verified":
-                                continue
-                        else:
-                            if ref not in unfinished:
-                                continue
-                            current = unfinished.pop(ref)
-                            if current["updated_at"] == seen[ref]["updated_at"]:
-                                tag = f'[gain:{current["gain"]}] ' if current.get("gain") else ""
-                                current["text"] = tag + new["text"].removeprefix(tag)
-                            queue.append(current)
+                        status = known[dependency]["status"]
+                        if status in ACTIVE_STATUSES:
+                            new["after"] = dependency
+                        elif status != "verified":
                             continue
-                    if gain := re.match(r"^\[gain:(silver|money|xp|power|level|activity)\] ", new["text"]):
+                    gain = _GAIN.match(text)
+                    if gain:
                         new["gain"] = gain[1]
+                        text = text[gain.end():]
+                    elif text.startswith("[gain:"):
+                        continue  # Never silently turn an invalid gain into a check.
+                    if ref:
+                        if ref not in seen or ref not in unfinished:
+                            continue
+                        current = unfinished[ref]
+                        if current["updated_at"] == seen[ref]["updated_at"]:
+                            if "after" in new:
+                                if (current.get("after", dependency) != dependency
+                                        or _would_cycle(known, ref, dependency)):
+                                    continue
+                                current["after"] = dependency
+                            if gain:
+                                current.setdefault("gain", gain[1])
+                            tag = f'[gain:{current["gain"]}] ' if current.get("gain") else ""
+                            current["text"] = tag + text
+                        queue.append(unfinished.pop(ref))
+                        continue
+                    new["text"] = (f"[gain:{gain[1]}] " if gain else "") + text
                     if any(t["text"] == new["text"] for t in [*unfinished.values(), *queue]):
                         continue
                     # Bound new work, never evict existing unresolved objectives.
@@ -291,11 +341,17 @@ class AuditTodoLedger:
             # Carry state only on explicit references. Matching similar words
             # could transfer an unrelated blocker or an outdated objective.
             for new in new_items:
-                match = re.match(r"^\[(A\d+-\d+)\]\s+(.+)$", new["text"])
-                if not match:
-                    continue
-                new["text"] = match[2]
-                if prior := unfinished.pop(match[1], None):
+                match = re.match(r"^\[(A\d+-\d+)\]\s*(.+)$", new["text"])
+                if match:
+                    new["text"] = match[2]
+                if gain := _GAIN.match(new["text"]):
+                    new["gain"] = gain[1]
+                elif new["text"].startswith("[gain:"):
+                    raise ValueError("Invalid gain metric.")
+                if match and (prior := unfinished.pop(match[1], None)):
+                    if metric := prior.get("gain"):
+                        new["gain"] = metric
+                        new["text"] = f"[gain:{metric}] " + _GAIN.sub("", new["text"])
                     new.update(
                         status=prior["status"],
                         evidence=prior["evidence"],
@@ -345,7 +401,8 @@ class AuditTodoLedger:
             readings = measurements(evidence)
             if status == "verified" and (metric := item.get("gain")):
                 if not any(r["metric"] == metric and int(r["delta"]) > 0 for r in readings):
-                    return {**reply, "error": f"Need rising {metric}, e.g. event 1 -> event 8 "
+                    return {**reply, "required_gain": metric,
+                            "error": f"Need rising {metric}. Cite a pair, e.g. event 1 -> event 8 "
                             f"{metric}=100->120 source=quest. Otherwise report blocked/in_progress."}
             if status == "deferred":
                 if item["defer_count"] >= item["max_defers"]:

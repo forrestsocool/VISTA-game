@@ -19,7 +19,7 @@ from vista.benchmarks.cloudphone.environment import BrowserStep, Frame
 from vista.benchmarks.cloudphone.profiles import make_experiment, make_profile
 from vista.benchmarks.cloudphone.run import play_loop
 from vista.benchmarks.cloudphone.session import CloudPhoneSession
-from vista.core.audit_todos import AuditTodoLedger, focus_todo
+from vista.core.audit_todos import AuditTodoLedger, focus_todo, measurements
 from vista.core.profiles import Phase
 from vista.core.runtime import TaskRuntime
 
@@ -165,6 +165,70 @@ class AuditTodoTests(unittest.TestCase):
         self.assertEqual([t["id"] for t in resumed], ["A1-1"])
         self.assertEqual(resumed[0]["text"], "[gain:silver] 工坊采集变现")
         self.assertEqual(resumed[0]["gain"], "silver")
+
+    def test_gain_uses_explicit_pair_instead_of_unrelated_context_refs(self):
+        values = measurements("event 3 prep. event 10 -> event 18 ore=2->4 source=quest "
+                              "(event 14 victory). event 20 → event 30 xp=7->9 source=farm")
+        self.assertEqual([(v["metric"], v["frames"], v["source"]) for v in values],
+                         [("ore", [10, 18], "quest"), ("xp", [20, 30], "farm")])
+        self.assertFalse(measurements("event 9 -> event 1 ore=2->4 (event 12 context)"))
+
+    def test_routine_reminders_keep_the_exact_objective_and_metric(self):
+        runtime = self.make_runtime(max_decisions=3)
+        self.ledger.publish("test", ["[gain:ore] Gather only free ore"], snapshot=[])
+        with patch.dict(os.environ, {"VISTA_TODO_REMIND_INTERVAL": "2"}):
+            received = self.run_turns(runtime, ["text", "text", "text"])
+        self.assertIn("Gather only free ore", received[2])
+        self.assertIn("ore=", received[2])
+        self.assertNotIn("Use update_audit_todo for one objective", received[2])
+
+    def test_dependency_plus_existing_id_does_not_clone_or_weaken_gain(self):
+        old = self.ledger.publish("one", ["Gate", "[gain:ore] Mine"], snapshot=[])
+        items = self.ledger.publish("two", ["[after A1-1] [A1-2] Mine in zone 2"], snapshot=old)
+        self.assertEqual(len(items), 2)
+        child = next(t for t in items if t["id"] == "A1-2")
+        self.assertEqual(child["after"], "A1-1")
+        self.assertEqual(child["text"], "[gain:ore] Mine in zone 2")
+        self.assertEqual(child["gain"], "ore")
+        cycle = self.ledger.publish("three", ["[after A1-2][A1-1] Loop"], snapshot=items)
+        self.assertEqual(focus_todo(cycle)["id"], "A1-1")
+        self.assertFalse(self.ledger.update(dict(todo_id="A1-2", status="verified",
+            evidence="event 3 -> event 5 ore=1->2"))["ok"])
+        self.ledger.update(dict(todo_id="A1-1", status="verified", evidence="event 2 opened"))
+        for note, ok in (("event 3 -> event 5 ore=2->2", False),
+                         ("event 3 -> event 5 gold=2->4", False),
+                         ("event 3 -> event 5 ore=2->4", True)):
+            self.assertEqual(self.ledger.update(dict(todo_id="A1-2", status="verified", evidence=note))["ok"], ok)
+
+    def test_late_progress_wins_over_new_dependency_and_gain_tag(self):
+        old = self.ledger.publish("first", ["Gate", "Mine"], snapshot=[])
+        self.ledger.update(dict(todo_id="A1-2", status="in_progress", evidence="Already inside"))
+        items = self.ledger.publish("second", ["[after A1-1][A1-2] [gain:ore] New"], snapshot=old)
+        self.assertEqual(len(items), 2)
+        self.assertEqual(focus_todo(items)["id"], "A1-2")
+        self.assertNotIn("after", focus_todo(items))
+        self.assertNotIn("gain", focus_todo(items))
+
+    def test_rejected_prose_gain_offers_cited_hud_pair_but_never_auto_verifies(self):
+        runtime = self.make_runtime()
+        executor = tool_interface(runtime, "codex").executor
+        self.ledger.publish("first", ["[gain:ore] Mine"], snapshot=[])
+        for idx, hud in enumerate(({"ore": 55}, {}, {"ore": 75}), 1):
+            executor.execute("wait", {}, str(idx))
+            runtime.acknowledge(str(idx))
+            runtime.session.private[-1]["state"]["hud"] = hud
+            runtime.begin_turn(runtime.prepare_input(Phase.STEP))
+        def report(note, call):
+            result = executor.execute("update_audit_todo", dict(todo_id="A1-1",
+                status="verified", evidence=note), call)
+            runtime.acknowledge(call)
+            return result
+        result = report("event 2 panel, baseline 55 at event 1, event 3 now 75", "prose")
+        self.assertFalse(result.success)
+        self.assertIn("event 1 -> event 3 ore=55->75", result.text)
+        self.assertEqual(self.ledger.read()[0]["status"], "open")
+        self.assertFalse(report("event 1 -> event 3 ore=55->80", "false").success)
+        self.assertTrue(report("event 1 -> event 3 ore=55->75 source=quest", "fixed").success)
 
     def test_review_redirects_parked_work_to_replanned_prerequisite(self):
         first = self.ledger.publish("first", ["Dungeon", "Timed event"], snapshot=[])

@@ -16,6 +16,7 @@ from PIL import Image, ImageDraw
 from tests.test_cloudphone_capture_geometry import FakeRuntime, make_frame
 from vista.backends.binding import tool_interface
 from vista.benchmarks.cloudphone.environment import BrowserStep, CloudPhoneBrowser, Frame
+from vista.benchmarks.cloudphone.layouts import LAYOUTS, HudLayout
 from vista.benchmarks.cloudphone.profiles import make_profile
 from vista.benchmarks.cloudphone.session import CloudPhoneSession
 from vista.core.contracts import EvidenceKind, Observation, ObservationBundle, Visual
@@ -63,8 +64,42 @@ class CloudPhoneToolTests(unittest.TestCase):
             self.runtime.begin_turn(self.runtime.prepare_input(Phase.STEP))
         return self.dispatcher.execute(tool, args, str(self.call_number))
 
+    @patch.dict(os.environ, {"VISTA_RECHECK_TARGET": "1"})
+    def test_unseen_game_rechecks_unchanged_control_and_resets_after_inspection(self):
+        self.session.game_id = "unknown"
+        self.assertTrue(self.tap(100).success)
+        self.assertTrue(self.tap(100).success)
+        self.assertFalse(self.tap(100).success)
+        self.assertTrue(self.tap(220).success)
+        self.assertTrue(self.tap(220).success)
+        self.session.before_tool("inspect")
+        self.assertTrue(self.tap(220).success)
+
+    def test_panel_flipping_warns_without_blocking_at_multiple_sizes(self):
+        for w, h in ((512, 288), (1280, 720), (360, 640)):
+            closed = BrowserStep((make_frame(w, h),), {})
+            opened = BrowserStep((make_frame(w, h, color="white"),), {})
+            self.browser._start = closed
+            session = CloudPhoneSession(self.browser, game_id="unseen", goal="Gather ore")
+            for n, frame in enumerate([opened, closed, opened, closed]):
+                self.browser._action = frame
+                result = session._act("tap", {"x": w-25+n, "y": 20})
+                self.assertTrue(result.success)
+                self.assertEqual("alternating" in result.text, n == 3)
+
+    def test_sensors_are_optional_and_never_selected_by_game_id(self):
+        bare = CloudPhoneSession(self.browser, game_id="redfinger-m2", goal="test")
+        self.assertEqual(bare.hud, {})
+        self.assertFalse(bare._guard("key", {"key": "Back"}))
+        custom = HudLayout(reader=lambda frame: {"ore": 10})
+        sensor = CloudPhoneSession(self.browser, game_id="other", goal="test", layout=custom)
+        self.assertEqual(sensor.hud, {"ore": 10})
+        self.assertTrue(sensor._act("wait", {"ms": 100}).success)
+        self.assertEqual(sensor.private[-1]["state"]["hud"], {"ore": 10})
+
+    @patch.dict(os.environ, {"VISTA_RECHECK_TARGET": "1"})
     def test_m2_blocks_exit_and_repeated_blind_tap_but_allows_new_target(self):
-        self.session.game_id = "redfinger-m2"
+        self.session.layout = LAYOUTS["legacy-m2"]
         with patch.object(self.browser, "act", wraps=self.browser.act) as act:
             self.assertFalse(self.execute("key", {"key": "Escape"}).success)
             for _ in range(2):
@@ -84,7 +119,7 @@ class CloudPhoneToolTests(unittest.TestCase):
             image = Image.new("L", (1280, 720))
             point = {"x": x, "y": y}
             close = {"x": 1066, "y": 97}
-            self.session.game_id = game
+            self.session.layout = LAYOUTS[game.replace("redfinger", "legacy")]
             for box, bits in (price, title):
                 tile = Image.frombytes("1", (16, 8), bits.to_bytes(16, "big"))
                 image.paste(tile.resize((box[2]-box[0], box[3]-box[1])), box)
@@ -108,7 +143,7 @@ class CloudPhoneToolTests(unittest.TestCase):
         image.save(buf, format="PNG")
         bar = BrowserStep((Frame.from_png(buf.getvalue()),), {})
         plain = BrowserStep((make_frame(1280, 720),), {})
-        self.session.game_id = "redfinger-m2"
+        self.session.layout = LAYOUTS["legacy-m2"]
         with patch.object(self.browser, "act", side_effect=[
             bar, bar, plain, bar, bar, bar, bar, bar, bar,
         ]) as act:

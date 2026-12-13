@@ -209,6 +209,17 @@ start_instance() {
     export VISTA_CAPTURE_NATIVE_VIDEO=1
     export VISTA_PAGE_URL_MATCH="padId=$pad_id"
     export VISTA_REDFINGER_PAD_NAME="$name"
+    # Preserve the existing installation's calibrated readers. An empty map
+    # disables them. New devices use generic controls unless explicitly mapped.
+    export VISTA_HUD_LAYOUT=""
+    local pair
+    local -a layouts
+    IFS=',' read -ra layouts <<< "${VISTA_HUD_LAYOUTS-m2=legacy-m2,m3=legacy-m3}"
+    for pair in "${layouts[@]}"; do
+        if [[ "$pair" == "$name="* ]]; then
+            VISTA_HUD_LAYOUT="${pair#*=}"
+        fi
+    done
     export VISTA_SEED_GUIDE_PATH="$seed_guide"
     export ARC3_CLAUDE_BASE_URL="${ARC3_CODEX_BASE_URL%/}"
     export ANTHROPIC_AUTH_TOKEN="$ARC3_CODEX_BEARER_TOKEN"

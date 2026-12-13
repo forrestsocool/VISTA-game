@@ -32,6 +32,7 @@ from .environment import (
     CloudPhoneBrowser,
     redact_url,
 )
+from .layouts import LAYOUTS
 from .profiles import REVISION, make_experiment, make_profile
 from .session import SCREEN_PROMPT, CloudPhoneSession
 
@@ -120,17 +121,8 @@ def play_loop(
     wait_streak = 0
     remind_after_wait = False
     step_started = time.monotonic()
-    checkpoint_queued = False
     try:
         while not session.finished and not runtime.terminal:
-            if ledger and session.progress.activity_alerted and not checkpoint_queued:
-                ledger.ensure_checkpoint(
-                    "At a safe break check 护园大将 for 200环. Verify four-day activity "
-                    "and record actual acceptance or exact blocker. Never leave a team to check.",
-                    "200环",
-                )
-                checkpoint_queued = True
-                remind_after_wait = True
             control_redirects: list[str] = []
             playbook_redirect = ""
             if control_dir is not None:
@@ -260,7 +252,7 @@ def play_loop(
                     audit_controls.clear()
                 if not control_redirects and (focus := focus_todo(items)):
                     # Recovery includes the full queue. Keep ordinary reminders narrow.
-                    control_redirects.append(format_active_todos([focus] if turns else items))
+                    control_redirects.append(format_active_todos([focus] if turns else items, reminder=bool(turns)))
                 last_todo_check = turns
                 remind_after_wait = False
             if not turns and not playbook_redirect and playbook is not None:
@@ -466,6 +458,7 @@ def run_task(
             session = CloudPhoneSession(
                 browser,
                 game_id=game_id,
+                layout=LAYOUTS[os.getenv("VISTA_HUD_LAYOUT", "")],
                 goal=goal,
                 max_decisions=max_decisions,
                 url=url,

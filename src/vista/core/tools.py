@@ -302,6 +302,8 @@ UPDATE_AUDIT_TODO_TOOL = {
         "Record a receipt for an active System-2 audit directive. Use its todo ID. "
         "For verified or blocked, give at least 8 characters of observable evidence. "
         "For verified include 'event N' from the result image label and what changed. "
+        "For [gain:key] use 'event N -> event M key=100->120 source=quest' "
+        "with actual event numbers, metric key, values and source. "
         "If the expected outcome is unconfirmed, use in_progress or blocked. "
         "Deferring spends a limited budget and keeps the directive active."
     ),
