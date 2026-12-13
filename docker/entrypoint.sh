@@ -86,6 +86,7 @@ fi
 echo "[entrypoint] launching VISTA cloudphone stack (backend=${VISTA_BACKEND:-codex}, target=${VISTA_TARGET:-all})..."
 export VISTA_STACK_STATE=/run/vista
 mkdir -p "$VISTA_STACK_STATE"
+touch "$VISTA_STACK_STATE/boot"
 # Only an explicit stack restart resets the shared auditor quota latch.
 rm -f "$VISTA_STACK_STATE/audit-quota"
 if ! VISTA_FRESH_CONTAINER=1 bash "$ROOT/scripts/vista_multi.sh" "${VISTA_BACKEND:-codex}" "${VISTA_TARGET:-all}"; then

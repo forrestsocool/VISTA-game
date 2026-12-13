@@ -67,6 +67,31 @@ class LivenessTests(unittest.TestCase):
                 auditor.run_audit_once(self.run, guard=self.guard())
             load.assert_not_called()
 
+    def test_new_boot_does_not_report_previous_quota(self):
+        self.event("backend_result", returncode=1, failure_kind="usageLimitExceeded")
+        with patch.dict(os.environ, {"VISTA_STACK_STATE": str(self.root)}):
+            (self.root / "boot").touch()
+            os.utime(self.state / "current_run", (1, 1))
+            self.assertEqual(liveness.instance(self.root, "first").status, "pending")
+            liveness.switch(self.state, "runs/first-run")
+            self.assertEqual(liveness.instance(self.root, "first").status, "quota")
+
+    def test_late_player_tab_is_reacquired_without_another_click(self):
+        from unittest.mock import Mock
+        from scripts.vista_open_pad import wait_for_player_tab
+
+        tab = Mock(url="about:blank")
+        tab.is_closed.return_value = False
+        page = Mock()
+
+        def on_poll(_ms):
+            if page.wait_for_timeout.call_count == 24:
+                tab.url = "https://example.invalid/player?padId=123"
+
+        page.wait_for_timeout.side_effect = on_poll
+        self.assertIs(wait_for_player_tab(Mock(pages=[tab]), page, "padId=123"), tab)
+        self.assertEqual(page.wait_for_timeout.call_count, 24)
+
     def review(self, effect):
         def respond(*args, **kwargs):
             effect()

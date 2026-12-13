@@ -6,10 +6,21 @@ from __future__ import annotations
 import argparse
 import sys
 
-from playwright.sync_api import sync_playwright
+
+def wait_for_player_tab(context, webapp, url_match):
+    # A newly opened tab may still be about:blank when the launch dialog
+    # disappears. Pump Playwright events without clicking the launch button twice.
+    for _ in range(60):
+        for page in context.pages:
+            if not page.is_closed() and url_match in (page.url or ""):
+                return page
+        webapp.wait_for_timeout(500)
+    return None
 
 
 def main() -> int:
+    from playwright.sync_api import sync_playwright
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cdp-url", default="http://127.0.0.1:9222")
     parser.add_argument("--pad-name", required=True, help="Card label text, e.g. m2 or m3")
@@ -126,16 +137,7 @@ def main() -> int:
         start = webapp.get_by_text("开始控制", exact=True)
         if start.count():
             start.first.click()
-        webapp.wait_for_timeout(8_000)
-
-        player = next(
-            (
-                page
-                for page in context.pages
-                if not page.is_closed() and url_match in (page.url or "")
-            ),
-            None,
-        )
+        player = wait_for_player_tab(context, webapp, url_match)
         if player is not None:
             try:
                 player.bring_to_front()

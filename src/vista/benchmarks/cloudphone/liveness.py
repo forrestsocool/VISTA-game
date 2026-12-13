@@ -110,7 +110,13 @@ def configured() -> list[str]:
 def instance(root: Path, name: str) -> Player:
     state = root / "runs" / f"vista-watchdog-{name}"
     try:
-        run = (state / "current_run").read_text().strip()
+        pointer = state / "current_run"
+        # Persisted runs belong to the previous container until this boot
+        # publishes a new one. Never attribute an old quota error to a new boot.
+        boot = Path(os.getenv("VISTA_STACK_STATE", "/run/vista")) / "boot"
+        if boot.exists() and pointer.stat().st_mtime_ns < boot.stat().st_mtime_ns:
+            return Player("pending")
+        run = pointer.read_text().strip()
         return player(root / run, state, root)
     except (OSError, ValueError, TypeError):
         return Player("missing")
