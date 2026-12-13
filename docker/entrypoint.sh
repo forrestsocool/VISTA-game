@@ -84,8 +84,16 @@ if [ "$#" -gt 0 ]; then
 fi
 
 echo "[entrypoint] launching VISTA cloudphone stack (backend=${VISTA_BACKEND:-codex}, target=${VISTA_TARGET:-all})..."
-bash "$ROOT/scripts/vista_multi.sh" "${VISTA_BACKEND:-codex}" "${VISTA_TARGET:-all}"
+export VISTA_STACK_STATE=/run/vista
+mkdir -p "$VISTA_STACK_STATE"
+# Only an explicit stack restart resets the shared auditor quota latch.
+rm -f "$VISTA_STACK_STATE/audit-quota"
+if ! VISTA_FRESH_CONTAINER=1 bash "$ROOT/scripts/vista_multi.sh" "${VISTA_BACKEND:-codex}" "${VISTA_TARGET:-all}"; then
+    echo "[entrypoint] startup paused. Check player health before restarting."
+fi
 
-echo "[entrypoint] all services started; streaming logs..."
+echo "[entrypoint] monitoring player health..."
 touch "$ROOT/runs/vista-watchdog/chrome.log"
-tail -F "$ROOT"/runs/vista-watchdog*/auditor.log "$ROOT"/runs/vista-watchdog*/live.log "$ROOT"/runs/vista-watchdog/chrome.log 2>/dev/null || sleep infinity
+tail -n 0 -F "$ROOT"/runs/vista-watchdog*/auditor.log "$ROOT"/runs/vista-watchdog*/live.log "$ROOT"/runs/vista-watchdog/chrome.log 2>/dev/null &
+"$VISTA_PYTHON" "$ROOT/src/vista/benchmarks/cloudphone/liveness.py" --watch &
+wait "$!"

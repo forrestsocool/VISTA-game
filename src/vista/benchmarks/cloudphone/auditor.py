@@ -16,9 +16,10 @@ import time
 from collections import Counter, deque
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from types import FrameType
 from typing import Any
 
@@ -31,6 +32,7 @@ from vista.benchmarks.cloudphone.audit_dossier import (
     stage_dossier,
 )
 from vista.benchmarks.cloudphone.environment import capture_native_video
+from vista.benchmarks.cloudphone.liveness import player, publication_lock
 from vista.core.audit_todos import RECEIPT_INSTRUCTION, AuditTodo, AuditTodoLedger, active_todos, focus_todo
 from vista.core.playbook import PLAYBOOK_NAME, Playbook
 from vista.core.session import atomic_write_text
@@ -636,6 +638,76 @@ def _is_transient_dsh_failure(returncode: int, stderr: str) -> bool:
     return any(marker in lowered for marker in _DSH_TRANSIENT_MARKERS)
 
 
+class ReviewSkipped(Exception):
+    """The review has no live recipient or no new input."""
+
+
+@dataclass
+class ReviewGuard:
+    run: Path
+    state: Path | None
+    stop: threading.Event
+    quota: Path
+    workspace: Path | None = None
+    decision: int = 0
+
+    @property
+    def cursor(self) -> Path:
+        return self.run / "run/artifacts/auditor/last_decision"
+
+    def check(self) -> None:
+        if self.stop.is_set() or self.quota.exists():
+            raise ReviewSkipped("shutdown or auditor quota exhausted")
+        current = player(self.run, self.state, self.workspace)
+        if current.status != "ready":
+            raise ReviewSkipped(current.status)
+        try:
+            last = int(self.cursor.read_text())
+        except FileNotFoundError:
+            last = 0
+        if not self.decision:
+            self.decision = current.decision
+        if self.decision <= last or current.decision < self.decision:
+            raise ReviewSkipped("no new actions")
+
+
+def _guarded_dsh(cmd, guard: ReviewGuard, prompt: str, timeout: float, **options):
+    """Cancel the CLI and its descendants when the player exits or switches."""
+    guard.check()
+    deadline = time.monotonic() + timeout
+    # A timed-out communicate(input=...) can leave a long prompt partially
+    # written to the pipe. Give the CLI a complete, private stdin from the start.
+    with TemporaryFile() as source:
+        source.write(prompt.encode("utf-8"))
+        source.seek(0)
+        return _poll_dsh(cmd, guard, deadline, stdin=source, **options)
+
+
+def _poll_dsh(cmd, guard: ReviewGuard, deadline: float, **options):
+    with subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        start_new_session=os.name == "posix", **options,
+    ) as proc:
+        try:
+            while True:
+                try:
+                    out, err = proc.communicate(timeout=min(1, max(0, deadline - time.monotonic())))
+                    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise
+                    guard.check()
+        finally:
+            if proc.poll() is None:
+                try:
+                    if os.name == "posix":
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    else:
+                        proc.kill()
+                except ProcessLookupError:
+                    pass
+
+
 def call_dsh_headless(
     base_url: str,
     bearer_token: str,
@@ -649,6 +721,7 @@ def call_dsh_headless(
     work_root: Path | None = None,
     retry_backoff_sec: float = 12.0,
     dossier: DossierSnapshot | None = None,
+    guard: ReviewGuard | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Invoke `dsh --profile headless` with a staged image, optional 1h dossier, and dynamic model patch."""
     cmd_prefix, uses_windows_paths = resolve_dsh_command()
@@ -713,17 +786,13 @@ def call_dsh_headless(
         for attempt in range(2):
             started = time.monotonic()
             try:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=str(work_dir),
-                    input=full_prompt,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=timeout_sec,
-                    env=env,
-                )
+                options = dict(cwd=str(work_dir), text=True, encoding="utf-8", errors="replace", env=env)
+                if guard:
+                    proc = _guarded_dsh(cmd, guard, full_prompt, timeout_sec, **options)
+                else:
+                    proc = subprocess.run(
+                        cmd, input=full_prompt, capture_output=True, timeout=timeout_sec, **options
+                    )
             except subprocess.TimeoutExpired:
                 raise RuntimeError(f"DSH auditor timed out after {timeout_sec}s") from None
             except OSError as exc:
@@ -735,6 +804,12 @@ def call_dsh_headless(
             if proc.returncode == 0 and stdout:
                 return stdout, {"harness": "dsh", "exit_code": 0, "latency_s": elapsed}
 
+            if re.search(r"insufficient_quota|usageLimitExceeded", stderr + stdout, re.I):
+                if guard:
+                    guard.quota.parent.mkdir(parents=True, exist_ok=True)
+                    guard.quota.touch()
+                    raise ReviewSkipped("auditor quota exhausted")
+                raise RuntimeError("DSH auditor quota exhausted")
             last_err = stderr[-300:] if stderr else f"exit={proc.returncode}, empty output"
             if attempt == 0 and (_is_transient_dsh_failure(proc.returncode, stderr) or not stdout):
                 _LOGGER.info(
@@ -742,7 +817,10 @@ def call_dsh_headless(
                     last_err,
                     retry_backoff_sec,
                 )
-                time.sleep(retry_backoff_sec)
+                if guard:
+                    guard.stop.wait(retry_backoff_sec)
+                else:
+                    time.sleep(retry_backoff_sec)
                 continue
             break
 
@@ -961,8 +1039,11 @@ def run_audit_once(
     dry_run: bool = False,
     env_path: Path | None = None,
     goal_text: str | None = None,
+    guard: ReviewGuard | None = None,
 ) -> dict[str, Any]:
     """Collect a run snapshot and apply one model review."""
+    if guard:
+        guard.check()
     if not run_dir.is_dir():
         raise RuntimeError(f"Auditor run directory does not exist: {run_dir}")
     base_url, bearer_token = load_provider_env(env_path)
@@ -1000,6 +1081,7 @@ def run_audit_once(
                 timeout_sec=timeout_sec,
                 work_root=Path(dry_tmp),
                 dossier=dossier,
+                guard=guard,
             )
     else:
         dossier = build_dossier(
@@ -1020,6 +1102,7 @@ def run_audit_once(
             timeout_sec=timeout_sec,
             work_root=run_dir / "run/artifacts/auditor",
             dossier=dossier,
+            guard=guard,
         )
     result = {
         **parse_audit_response(text),
@@ -1039,16 +1122,16 @@ def run_audit_once(
         "usage": usage,
         "raw_response": text,
     }
-    return {
-        **result,
-        **apply_audit_result(
-            run_dir,
-            result,
-            seed_guide_path=seed_guide_path,
-            playbook_path=playbook_path,
-            dry_run=dry_run,
-        ),
-    }
+    with publication_lock(guard.state if guard else None):
+        if guard:
+            guard.check()
+        applied = apply_audit_result(
+            run_dir, result, seed_guide_path=seed_guide_path,
+            playbook_path=playbook_path, dry_run=dry_run,
+        )
+        if guard and not dry_run:
+            atomic_write_text(guard.cursor, str(guard.decision), mode=0o600)
+        return {**result, **applied}
 
 
 @contextmanager
@@ -1095,12 +1178,14 @@ def run_audit_loop(
         if stop.wait(initial_delay_sec):
             _LOGGER.info("Auditor stopped")
             return
+        quota = Path(os.getenv("VISTA_STACK_STATE", workspace_root / "runs/vista-watchdog")) / "audit-quota"
         while not stop.is_set():
             try:
                 current = resolve_run_dir(run_dir, state_dir, workspace_root)
                 _LOGGER.info("Reviewing %s", current.name)
                 result = run_audit_once(
                     current,
+                    guard=ReviewGuard(current, state_dir, stop, quota, workspace_root),
                     cdp_url=cdp_url,
                     page_url_match=page_url_match,
                     model=model,
@@ -1111,6 +1196,8 @@ def run_audit_loop(
                     playbook_path=playbook_path,
                 )
                 _LOGGER.info("Audit %s", result["audit_path"] or "completed (dry run)")
+            except ReviewSkipped as exc:
+                _LOGGER.info("Review skipped (%s)", exc)
             except Exception as exc:
                 _LOGGER.warning("Audit failed (%s): %s", type(exc).__name__, exc)
             stop.wait(interval_sec)

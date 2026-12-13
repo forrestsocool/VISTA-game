@@ -11,6 +11,7 @@ VISTA_LIVE_HOST="${VISTA_LIVE_HOST:-127.0.0.1}"
 
 BACKEND="${1:-}"
 TARGET="${2:-all}"
+LIVENESS="$ROOT/src/vista/benchmarks/cloudphone/liveness.py"
 # Share the private credential file across instances, with explicit environment overrides.
 vista_live_user="vista"
 vista_live_password=""
@@ -142,7 +143,12 @@ start_instance() {
     local -x VISTA_PLAYBOOK_PATH="$state/PLAYBOOK.md"
     mkdir -p "$state"
 
-    stop_instance "$name"
+    if [ -n "${VISTA_FRESH_CONTAINER:-}" ]; then
+        # Host-mounted pidfiles belong to the old container's PID namespace.
+        cleanup_orphan_containers "$name"
+    else
+        stop_instance "$name"
+    fi
     sleep 1
     # Clean any lingering vista/live processes for this specific game-id/port
     pkill -TERM -f "game-id redfinger-$name" 2>/dev/null || true
@@ -175,7 +181,7 @@ start_instance() {
     local ts
     ts=$(date +%Y%m%d-%H%M%S)
     local run_dir="runs/cloudphone-$name-$BACKEND-$ts"
-    echo "$run_dir" > "$state/current_run"
+    "$VISTA_PYTHON" "$LIVENESS" --switch "$state" "$run_dir" || return 1
     if [ "$name" = "m2" ]; then
         mkdir -p "$ROOT/runs/vista-watchdog"
         echo "$run_dir" > "$ROOT/runs/vista-watchdog/current_run"
@@ -267,6 +273,22 @@ start_instance() {
 
 ensure_chrome
 
+# One real player is the quota probe. Do not exit the container on failure:
+# restart: unless-stopped would otherwise repeatedly submit the same request.
+pilot=""
+pilot_started=0
+launch() {
+    if [ -n "$pilot" ]; then
+        "$VISTA_PYTHON" "$LIVENESS" --wait "$pilot" || return 1
+        pilot=""
+    fi
+    start_instance "$@" || return 1
+    if [ "$pilot_started" = 0 ]; then
+        pilot="$1"
+        pilot_started=1
+    fi
+}
+
 # Configure instances via VISTA_INSTANCES="m2:<pad_id>:8765,m3:<pad_id>:8766"
 # or per-instance VISTA_M2_PAD_ID / VISTA_M3_PAD_ID environment variables.
 if [ -n "${VISTA_INSTANCES:-}" ]; then
@@ -275,14 +297,14 @@ if [ -n "${VISTA_INSTANCES:-}" ]; then
         IFS=':' read -r _name _pad_id _port <<< "$spec"
         [ -z "$_name" ] || [ -z "$_pad_id" ] || [ -z "$_port" ] && continue
         if [ "$TARGET" = "all" ] || [ "$TARGET" = "$_name" ]; then
-            start_instance "$_name" "$_pad_id" "$_port"
+            launch "$_name" "$_pad_id" "$_port" || exit 1
         fi
     done
 else
     if ([ "$TARGET" = "all" ] || [ "$TARGET" = "m2" ]) && [ -n "${VISTA_M2_PAD_ID:-}" ]; then
-        start_instance "m2" "$VISTA_M2_PAD_ID" "${VISTA_M2_PORT:-8765}"
+        launch "m2" "$VISTA_M2_PAD_ID" "${VISTA_M2_PORT:-8765}" || exit 1
     fi
     if ([ "$TARGET" = "all" ] || [ "$TARGET" = "m3" ]) && [ -n "${VISTA_M3_PAD_ID:-}" ]; then
-        start_instance "m3" "$VISTA_M3_PAD_ID" "${VISTA_M3_PORT:-8766}"
+        launch "m3" "$VISTA_M3_PAD_ID" "${VISTA_M3_PORT:-8766}" || exit 1
     fi
 fi

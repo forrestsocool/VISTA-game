@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -89,6 +90,11 @@ def main(argv: list[str] | None = None) -> int:
                 logger.info("First review in %gs", delay)
                 time.sleep(delay)
             run_dir = auditor.resolve_run_dir(args.run_dir, state_dir, workspace)
+            if state_dir is not None:
+                stack = Path(os.getenv("VISTA_STACK_STATE", workspace / "runs/vista-watchdog"))
+                options["guard"] = auditor.ReviewGuard(
+                    run_dir, state_dir, threading.Event(), stack / "audit-quota", workspace
+                )
             logger.info("Reviewing %s", run_dir.name)
             result = auditor.run_audit_once(run_dir, **options)
             logger.info("Audit %s", result["audit_path"] or "completed (dry run)")
@@ -101,6 +107,9 @@ def main(argv: list[str] | None = None) -> int:
                 initial_delay_sec=delay,
                 **options,
             )
+    except auditor.ReviewSkipped as exc:
+        logger.info("Review skipped (%s)", exc)
+        return 0
     except KeyboardInterrupt:
         logger.info("Auditor stopped")
         return 130

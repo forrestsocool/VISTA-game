@@ -5,7 +5,7 @@ readonly APP_DIR="/opt/vista-game"
 readonly CONTAINER_NAME="vista-game"
 readonly PLAYER_IMAGE="arc3-codex-player:0.1"
 readonly PLAYER_DOCKERFILE="Dockerfile.codex-player"
-readonly WAIT_SECONDS=45
+readonly WAIT_SECONDS=300
 
 log() {
   printf '[deploy-sg] %s\n' "$*"
@@ -65,11 +65,11 @@ fi
 log "Starting vista service"
 sudo docker compose up -d --build vista
 
-log "Waiting up to ${WAIT_SECONDS}s for $CONTAINER_NAME to be running"
+log "Waiting up to ${WAIT_SECONDS}s for every configured player to be ready"
 status=""
 for ((attempt = 1; attempt <= WAIT_SECONDS; attempt++)); do
-  status="$(sudo docker inspect --format '{{.State.Status}}' "$CONTAINER_NAME" 2>/dev/null || true)"
-  if [[ "$status" == "running" ]]; then
+  status="$(sudo docker inspect --format '{{.State.Health.Status}}' "$CONTAINER_NAME" 2>/dev/null || true)"
+  if [[ "$status" == "healthy" ]]; then
     break
   fi
   if ((attempt < WAIT_SECONDS)); then
@@ -77,9 +77,10 @@ for ((attempt = 1; attempt <= WAIT_SECONDS; attempt++)); do
   fi
 done
 
-if [[ "$status" != "running" ]]; then
+if [[ "$status" != "healthy" ]]; then
   print_container_status
-  die "Container $CONTAINER_NAME did not reach running state within ${WAIT_SECONDS}s"
+  sudo docker exec "$CONTAINER_NAME" python3 src/vista/benchmarks/cloudphone/liveness.py || true
+  die "Not all players reached readiness within ${WAIT_SECONDS}s"
 fi
 
 print_container_status

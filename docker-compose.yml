@@ -14,6 +14,12 @@ services:
     container_name: vista-game
     hostname: vista-game
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/opt/vista-venv/bin/python", "/opt/vista-game/src/vista/benchmarks/cloudphone/liveness.py"]
+      interval: 10s
+      timeout: 5s
+      start_period: 90s
+      retries: 2
     shm_size: "2g"
     dns: ["1.1.1.1", "8.8.8.8"]
     env_file:
