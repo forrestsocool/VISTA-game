@@ -80,6 +80,47 @@ class RedfingerReconnectTests(unittest.TestCase):
     os.getenv("VISTA_TEST_CHROME"), "requires a local Chromium executable"
 )
 class PlayerWindowTests(unittest.TestCase):
+    @patch.dict(os.environ, {
+        "VISTA_CAPTURE_NATIVE_VIDEO": "1", "VISTA_CAPTURE_MAX_PIXELS": "921600",
+        "VISTA_RECHECK_TARGET": "1",
+    })
+    def test_late_video_after_reconnect_replaces_page_and_vetoes_old_tap(self):
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=os.environ["VISTA_TEST_CHROME"])
+            page = browser.new_page(viewport={"width": 396, "height": 567})
+            env = object.__new__(CloudPhoneBrowser)
+            env._page, env._context = page, page.context
+            env.cdp_url, env._cdp_session = "attached", None
+            env._redfinger_pad_name = "fixture"
+            env.capture_mode, env.capture_selector = "auto", None
+            env._ensure_live_page = Mock(return_value=False)
+            env._apply_action, env._state = Mock(), Mock(return_value={})
+            env._after_swipe, env.settle_ms, env.frames_per_step = False, 0, 1
+            env._find_capture_target()
+            self.assertIsNone(env._capture_locator)
+            env._capture_one()
+            page.set_viewport_size({"width": 676, "height": 390})
+            env._shown_frame = env._capture_one()
+            self.assertEqual(env._shown_frame.width, 676)
+            page.set_content('<video muted autoplay style="position:absolute;top:30px;left:0;width:640px;height:360px"></video>')
+            page.evaluate("""() => {
+                const canvas = document.createElement('canvas');
+                canvas.width = 1280; canvas.height = 720;
+                document.querySelector('video').srcObject = canvas.captureStream(5);
+                canvas.getContext('2d').fillRect(0, 0, 1280, 720);
+            }""")
+            page.wait_for_function("document.querySelector('video').readyState >= 2", timeout=5000)
+            step = env._act("tap", {"x": 320, "y": 210})
+            env._apply_action.assert_not_called()
+            self.assertEqual(step.state["skipped"], "target changed")
+            self.assertEqual((step.frames[0].width, step.frames[0].height), (1280, 720))
+            self.assertEqual(env._to_page_point(640, 360), (320, 210))
+            env.capture_mode, env._capture_locator = "page", None
+            self.assertEqual(env._capture_one().width, 676)
+            browser.close()
+
     def test_dashboard_and_game_capture_one_popup_concurrently(self):
         from playwright.sync_api import sync_playwright
         from scripts.live_view import LiveCapture

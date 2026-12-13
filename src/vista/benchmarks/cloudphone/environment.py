@@ -860,6 +860,10 @@ class CloudPhoneBrowser:
         viewport = self._page.viewport_size or self._page.evaluate(
             "() => ({width: innerWidth, height: innerHeight})"
         )
+        # A reopened player can still be loading when we first look for video.
+        # Retry only while auto capture is falling back to the whole player.
+        if self._capture_locator is None and self._redfinger_pad_name and self.capture_mode == "auto":
+            self._find_capture_target()
         box = None
         if self._capture_locator is not None:
             try:
