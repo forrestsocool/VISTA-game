@@ -22,6 +22,7 @@ from vista.benchmarks.cloudphone.environment import BrowserStep, Frame
 from vista.benchmarks.cloudphone.profiles import make_experiment, make_profile
 from vista.benchmarks.cloudphone.run import play_loop
 from vista.benchmarks.cloudphone.session import CloudPhoneSession
+from vista.core.game_memory import GameMemory, scope
 from vista.core.playbook import MAX_PLAYBOOK_CHARS, Playbook
 from vista.core.profiles import Phase
 from vista.core.runtime import TaskRuntime
@@ -206,6 +207,127 @@ class PlaybookTests(unittest.TestCase):
             self.assertTrue(executor.execute("save_compact_checkpoint", checkpoint, "checkpoint").success)
         for path in runtime.context.playbook.paths:
             self.assertEqual(path.read_text(encoding="utf-8"), SEED)
+
+    def test_recall_after_repeated_checkpoint_and_restart(self):
+        seed = self.root / "state/GUIDE.md"
+        seed.write_text("## Equipment\nRing risk 40%\n" + "long note " * 3000)
+        self.enterContext(patch.dict("os.environ", {
+            "VISTA_SEED_GUIDE_PATH": str(seed),
+            "VISTA_MEMORY_DIR": str(self.root / "memory"),
+        }))
+        runtime = self.make_runtime()
+        for i in range(3):
+            runtime.context.request_compact_checkpoint(reason="handoff")
+            runtime.begin_turn(runtime.prepare_input(Phase.CHECKPOINT))
+            args = {"guide": f"Status {i}", "working_memory": "Inspect ring"}
+            self.assertTrue(runtime.execute("save_compact_checkpoint", args, str(i)).success)
+            runtime.acknowledge(str(i))
+            recovery = runtime.context.begin_compact_recovery()
+            prompt = recovery_prompts(runtime).compact(recovery)
+            self.assertIn("Equipment", prompt)
+            self.assertNotIn("long note " * 800, prompt)
+            runtime.context.complete_compact_recovery(recovery)
+        restarted = self.make_runtime("second")
+        result = restarted.execute("read_guide", {"query": "ring"}, "r")
+        self.assertTrue(result.success, result.text)
+        self.assertEqual(result.text.count("Ring risk 40%"), 1)
+        self.assertLessEqual(len(result.text.encode()), 4096)
+        self.assertIn("Status 2", seed.read_text())
+
+    def test_assets_require_current_evidence_and_keep_binding_separate(self):
+        self.enterContext(patch.dict("os.environ", {"VISTA_MEMORY_DIR": str(self.root / "memory")}))
+        runtime = self.make_runtime()
+        row = {"item": "violet ring", "kind": "equipment", "binding": "bound",
+               "event": 0, "amount": 1, "facts": "+5 E, destruction risk 40%"}
+        self.assertFalse(runtime.execute("record_asset", dict(row, event=42), "x").success)
+        runtime.acknowledge("x")
+        for i, binding in enumerate(("bound", "unknown")):
+            result = runtime.execute("record_asset", dict(row, binding=binding), f"a{i}")
+            self.assertTrue(result.success, result.text)
+            runtime.acknowledge()
+        restarted = self.make_runtime("second")
+        text = restarted.execute("read_guide", {"query": "violet"}, "lookup").text
+        self.assertIn("40%", text)
+        self.assertIn("bound", text)
+        self.assertIn("unknown", text)
+        self.assertIn("active", text)
+
+    def test_live_spend_checks_reserve_policy_and_current_event_before_input(self):
+        self.enterContext(patch.dict("os.environ", {"VISTA_MEMORY_DIR": str(self.root / "memory")}))
+        self.persistent.write_text("Reserve enough for the next item.")
+        runtime = self.make_runtime(turns=10)
+        cost = dict(item="coin", binding="ordinary", balance=440, cost=400, reserve=100)
+        plan = dict(event=0, rule="Reserve enough", basis="Recipe 100, first slot",
+                    risk="safe", costs=[cost])
+        def attempt(key, **changes):
+            return runtime.execute("tap", {"x": 1, "y": 2, "intent": "spend",
+                                           "spend": {**plan, **changes}}, key)
+        self.assertIn("reserve", attempt("low").text.lower())
+        cost["cost"] = 200
+        self.assertFalse(attempt("other", rule="imagined policy").success)
+        self.assertFalse(attempt("duplicate", costs=[cost, cost]).success)
+        self.assertFalse(attempt("risk", risk="unknown").success)
+        self.assertFalse(attempt("stale", event=1).success)
+        self.assertFalse(attempt("protected", costs=[dict(cost, binding="tradable")]).success)
+        self.assertFalse(runtime.execute("tap", {"x": 1, "y": 2}, "missing").success)
+        self.assertEqual(runtime.session.decisions, 0)
+        success = attempt("ok")
+        self.assertTrue(success.success, success.text)
+        self.assertEqual(runtime.session.decisions, 1)
+
+    def test_policy_blocks_conflicting_audit_without_overwriting_current_guide(self):
+        self.enterContext(patch.dict("os.environ", {"VISTA_MEMORY_DIR": str(self.root / "memory")}))
+        self.persistent.write_text("Reserve materials until recipe confirmed.")
+        runtime = self.make_runtime()
+        runtime.context.guide_path.write_text("Current observations")
+        checks = [dict(rule="Reserve materials", decision="conflict", spends=True,
+                       evidence="unknown"), dict(rule="Reserve materials", decision="aligned",
+                       spends=False, evidence="inspect recipe panel first")]
+        response = {"diagnosis": "Spend all coins.", "stale_or_wrong_guide_claims": [],
+                    "updated_guide": "Obsolete", "policy_checks": checks,
+                    "directives": ["Spend all coins.", "Inspect recipe."]}
+        result = auditor.parse_audit_response(json.dumps(response))
+        applied = auditor.apply_audit_result(self.root / "active", result, playbook_path=self.persistent)
+        self.assertNotIn("Spend all", applied["instruction"])
+        self.assertIn("Inspect recipe", applied["instruction"])
+        self.assertEqual(runtime.context.guide_path.read_text(), "Current observations")
+        self.assertEqual(len(runtime.context.audit_todos.read()), 1)
+
+    def test_recovered_observations_survive_direct_and_checkpoint_replacements(self):
+        folder = self.root / "memory"
+        folder.mkdir()
+        self.enterContext(patch.dict("os.environ", {"VISTA_MEMORY_DIR": str(folder)}))
+        (folder / "recovered.txt").write_text("## Historical observations\nVerified old threshold.")
+        runtime = self.make_runtime()
+        for i in range(2):
+            text = "New local state" if i == 0 else runtime.context.guide_path.read_text()
+            result = runtime.execute("write_guide", {"content": text}, f"write-{i}")
+            self.assertTrue(result.success)
+            runtime.acknowledge()
+            self.assertEqual(runtime.context.guide_path.read_text().count("Verified old threshold."), 1)
+        runtime.context.request_compact_checkpoint(reason="test")
+        result = runtime.execute("save_compact_checkpoint", {"guide": "Latest", "working_memory": "Now"}, "checkpoint")
+        self.assertTrue(result.success)
+        self.assertIn("Verified old threshold.", runtime.context.guide_path.read_text())
+
+    def test_game_scope_is_stable_for_edits_and_separate_for_new_heading(self):
+        state = self.persistent.parent
+        self.persistent.write_text("# Blue\nAvoid spending.")
+        memory = GameMemory(state / scope(state), "first")
+        memory.archive("## Equipment\nBlue only")
+        self.persistent.write_text("# Blue\nNew target.")
+        self.assertIn("Blue only", GameMemory(state / scope(state), "next").search("Blue"))
+        self.persistent.write_text("# Red\nNew target.")
+        self.assertNotIn("Blue only", GameMemory(state / scope(state), "next").search("Blue"))
+
+    def test_audit_spend_requires_a_complete_feasible_budget(self):
+        check = dict(rule="Keep enough", decision="aligned", spends=True,
+                     evidence="current inventory, recipe cost 80")
+        cost = dict(item="coins", binding="ordinary", balance=90, cost=10, reserve=80)
+        for budget in (None, [], [dict(cost, reserve=81)], [dict(cost, reserve=None)], [cost]):
+            payload = {"directives": ["1. Upgrade."], "policy_checks": [dict(check, budget=budget)]}
+            safe = auditor.checked_directives(payload, "Keep enough for crafting.")
+            self.assertEqual("1. Upgrade." in safe, budget == [cost])
 
     def test_every_compact_recovery_restores_current_playbook(self) -> None:
         for backend in ("codex", "claude"):

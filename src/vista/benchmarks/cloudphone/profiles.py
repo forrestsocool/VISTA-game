@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from vista.core.contracts import Capability, Effect, ToolSpec
+from vista.core.game_memory import SPEND_SCHEMA
 from vista.core.playbook import PLAYBOOK_POLICY
 from vista.core.profiles import (
     AgentProfile,
@@ -33,6 +35,7 @@ VISTA_TOOLS = (
     "read_pixels",
     "history",
     "read_guide",
+    "record_asset",
     "read_playbook",
     "write_guide",
     "read_working",
@@ -60,6 +63,12 @@ def action_specs(*, allow_reload: bool = True) -> tuple[ToolSpec, ...]:
     """
 
     image_bound = MAX_FRAMES_PER_DECISION
+    intent = {
+        "intent": {"type": "string", "enum": ["ui", "spend"],
+                   "description": "ui for no cost, spend for any resource consumption or upgrade."},
+        "spend": SPEND_SCHEMA,
+    }
+    required = ["x", "y"] + (["intent"] if os.getenv("VISTA_MEMORY_DIR") else [])
     specs: list[ToolSpec] = [
         ToolSpec(
             "tap",
@@ -72,8 +81,9 @@ def action_specs(*, allow_reload: bool = True) -> tuple[ToolSpec, ...]:
             {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["x", "y"],
+                "required": required,
                 "properties": {
+                    **intent,
                     "x": _bounded_number("Horizontal screenshot pixel.", 0, 100_000),
                     "y": _bounded_number("Vertical screenshot pixel.", 0, 100_000),
                     "duration_ms": _bounded_number(
@@ -98,8 +108,9 @@ def action_specs(*, allow_reload: bool = True) -> tuple[ToolSpec, ...]:
             {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["x", "y"],
+                "required": required,
                 "properties": {
+                    **intent,
                     "x": _bounded_number("Horizontal screenshot pixel.", 0, 100_000),
                     "y": _bounded_number("Vertical screenshot pixel.", 0, 100_000),
                     "duration_ms": _bounded_number(
@@ -359,6 +370,12 @@ def system_prompt(
                 "cloud-phone client."
             ),
             PLAYBOOK_POLICY,
+            "Use a single tap for spending, including upgrades. Never use a sequence, key or "
+            "gesture to confirm costs. Set intent=ui for free interactions. For intent=spend "
+            "include spend with current event, exact applicable rule, visible prerequisite "
+            "and reserve basis, destruction risk, and every resource's spendable balance, "
+            "total cost and reserved amount. Never guess zero reserve. If uncertain inspect "
+            "or mark blocked. Afterward verify actual balances and attributes with record_asset.",
             (
                 "Re-locate targets on the current panel. GUIDE and review coordinates "
                 "can be stale. After a scroll check the row label beside the button. "
@@ -387,8 +404,13 @@ def system_prompt(
             (
                 "Use `inspect` sparingly (only when stuck, after no screen change, "
                 "or for genuinely small/ambiguous UI) and `read_pixels` only for "
-                "exact color checks. Store durable game layout/rules in GUIDE.md "
-                "and short-term plans in WORKING.md; verify state visually."
+                "exact color checks. Use record_asset at first discovery and after material "
+                "changes. For risky actions recall relevant facts with read_guide(query=label). "
+                "Keep GUIDE for observed mechanics only, WORKING for immediate state. "
+                "Distinguish preview, actual outcome and historical evidence. "
+                "Keep feature access separate from use. Record untested, panel opened, "
+                "explicit restriction (quote it), and completed action separately. "
+                "Never infer a lock from an unvisited icon or an empty balance."
             ),
         )
     )

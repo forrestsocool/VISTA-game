@@ -51,8 +51,8 @@ READ_PLAYBOOK_TOOL = {
     **READ_GUIDE_TOOL,
     "name": "read_playbook",
     "description": (
-        "Read optional read-only reference tips in PLAYBOOK.md (heuristic inspiration "
-        "only; always verify against the live screen and obey the top-level goal)."
+        "Read human priorities, constraints and reference tips in PLAYBOOK.md. "
+        "Verify mechanics on screen and obey the top-level goal."
     ),
 }
 

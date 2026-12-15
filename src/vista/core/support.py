@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from vista.core.audit_todos import AuditTodoLedger, format_active_todos
 from vista.core.dispatcher import GameToolDispatcher
+from vista.core.game_memory import ASSET_TOOL, GameMemory
 from vista.core.playbook import PLAYBOOK_NAME, Playbook, persistent_playbook_path
 from vista.core.session import (
     MAX_GUIDE_CHARS,
@@ -87,6 +88,7 @@ class TaskContext(SessionController):
         self.directory: Path | None = None
         self.audit_todos: AuditTodoLedger | None = None
         self.playbook: Playbook | None = None
+        self.game_memory: GameMemory | None = None
         self._lock = threading.RLock()
         self._retry_boundary_step = None
         self.retry_boundary_marker = None
@@ -165,8 +167,26 @@ class TaskContext(SessionController):
                         seed_text = loaded[:MAX_GUIDE_CHARS] + "\n"
             except OSError:
                 pass
+        if self.task.task_id.startswith("cloudphone/"):
+            run = self.directory.parents[2].name
+            self.game_memory = GameMemory.configured(run) or GameMemory(self.directory / "memory", run)
+            seed_text = self.game_memory.restore(seed_text)
+            self.game_memory.archive(seed_text, "seed")
         atomic_write_text(self.guide_path, seed_text, mode=0o600)
         self.record_event(self.task.observation, result=self.task.objective)
+
+    def spending_error(self, arguments: dict) -> str:
+        if not self.game_memory:
+            return ""
+        if arguments.get("intent") != "spend":
+            return "Use intent=spend with costs." if "spend" in arguments else ""
+        if not arguments.get("spend") or not self._current_ref:
+            return "Provide a spend plan matching the current screenshot."
+        try:
+            book = self.playbook.read() if self.playbook else ""
+            return self.game_memory.check_spend(arguments["spend"], self._current_ref[0], book or "")
+        except OSError:
+            return "Cannot verify the current policy or recorded assets. Do not spend."
 
     def active_audit_todos(self) -> str:
         if self.audit_todos is None:
@@ -664,6 +684,15 @@ class TaskContext(SessionController):
             raise ValueError("The context port does not execute environment actions")
 
     def _memory_reply(self, name: str, arguments: Any) -> ToolReply:
+        if name == "record_asset":
+            if (not self.game_memory or not self._current_ref
+                    or arguments["event"] != self._current_ref[0]):
+                return ToolReply("Use only the current screenshot event.", success=False)
+            try:
+                self.game_memory.observe(arguments)
+            except (OSError, ValueError) as exc:
+                return ToolReply(str(exc), success=False)
+            return ToolReply("Asset observation recorded.")
         refs = []
         if (
             name == "update_audit_todo"
@@ -819,7 +848,7 @@ class TaskContext(SessionController):
         definitions = build_tools(
             self.display_size, include_compact_checkpoint=self.backend == "codex"
         )
-        for original in (*definitions, UPDATE_AUDIT_TODO_TOOL):
+        for original in (*definitions, UPDATE_AUDIT_TODO_TOOL, ASSET_TOOL):
             definition = copy.deepcopy(original)
             name = definition["name"]
             if name == "play":
@@ -837,6 +866,12 @@ class TaskContext(SessionController):
                     "turn/frame", "event/moment/view"
                 )
             schema = definition["inputSchema"]
+            if name == "read_guide" and self.task.task_id.startswith("cloudphone/"):
+                schema["properties"]["query"] = {"type": "string", "minLength": 1, "maxLength": 120}
+                definition["description"] = (
+                    "Read current GUIDE or search archived observations by query (item or topic, "
+                    "including original UI labels). Historical evidence may be obsolete."
+                )
             if name in {"inspect", "read_pixels"}:
                 item = schema["properties"]["views"]["items"]
                 item["required"] = [
@@ -901,7 +936,7 @@ class TaskContext(SessionController):
             effect = (
                 Effect.MEMORY
                 if name.startswith("write_")
-                or name in {"save_compact_checkpoint", "update_audit_todo"}
+                or name in {"save_compact_checkpoint", "update_audit_todo", "record_asset"}
                 else Effect.NONE
             )
             bindings.append(

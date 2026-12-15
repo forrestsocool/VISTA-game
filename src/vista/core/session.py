@@ -59,6 +59,14 @@ class RuntimeRecovery:
 
 
 class SessionController:
+    def archive_guide(self, content: str) -> str:
+        if memory := getattr(self, "game_memory", None):
+            if self.guide_path.is_file():
+                memory.archive(self.guide_path.read_text(encoding="utf-8"), "previous")
+            content = memory.restore(content)
+            memory.archive(content)
+        return content
+
     def playbook_write_conflict(self, path: Path) -> bool:
         playbook = getattr(self, "playbook", None)
         return playbook is not None and (
@@ -454,6 +462,7 @@ class SessionController:
         try:
             if guide is not None:
                 normalized_guide = guide.strip() + "\n"
+                normalized_guide = self.archive_guide(normalized_guide)
                 self._atomic_write_text(
                     self.guide_path, normalized_guide, mode=0o600
                 )

@@ -162,6 +162,14 @@ class GameToolDispatcher:
         return ToolExecution("Unknown tool.", False)
 
     def _read_guide(self, arguments: dict[str, Any]) -> ToolExecution:
+        if set(arguments) == {"query"} and isinstance(arguments["query"], str):
+            memory = getattr(self.controller, "game_memory", None)
+            if memory is None:
+                return ToolExecution("Archive not configured. Read current GUIDE without query.", False)
+            try:
+                return ToolExecution(memory.search(arguments["query"]), True)
+            except OSError:
+                return ToolExecution("Archive unavailable.", False)
         if arguments:
             return ToolExecution("Invalid arguments.", False)
         try:
@@ -212,6 +220,8 @@ class GameToolDispatcher:
             normalized = content.strip() + "\n"
             if self.playbook_write_conflict(self.guide_path):
                 return ToolExecution("GUIDE.md overlaps the read-only PLAYBOOK.md.", False)
+            if getattr(self.controller, "game_memory", None):
+                normalized = self.controller.archive_guide(normalized)
             atomic_write_text(self.guide_path, normalized)
             seed_env = os.getenv("VISTA_SEED_GUIDE_PATH", "").strip()
             if seed_env:

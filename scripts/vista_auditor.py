@@ -76,7 +76,9 @@ def main(argv: list[str] | None = None) -> int:
         "model": args.model,
         "effort": args.effort,
         "timeout_sec": args.timeout_sec,
-        "seed_guide_path": state_dir.expanduser() / "GUIDE.md" if state_dir is not None else None,
+        "seed_guide_path": (Path(os.environ["VISTA_MEMORY_DIR"]) / "GUIDE.md"
+                            if os.environ.get("VISTA_MEMORY_DIR") else
+                            state_dir.expanduser() / "GUIDE.md" if state_dir is not None else None),
         "playbook_path": args.playbook_path,
         "dry_run": args.dry_run,
     }

@@ -14,13 +14,12 @@ from typing import Literal
 MAX_PLAYBOOK_CHARS = 16384
 PLAYBOOK_NAME = "PLAYBOOK.md"
 PLAYBOOK_POLICY = (
-    "Follow the top-level goal and all its safety rules first. Treat PLAYBOOK.md "
-    "as optional, read-only external reference tips (such as community or internet "
-    "guides) for heuristic inspiration—it may contain version differences, level-gated "
-    "items, or inaccurate claims. Always trust live screen observations and empirically "
-    "verified GUIDE.md findings over PLAYBOOK.md when they conflict; never force "
-    "unverified playbook suggestions against live UI evidence. Only the human may "
-    "change PLAYBOOK.md."
+    "Follow the top-level goal and all its safety rules first. Human constraints, priorities, "
+    "reserves and prerequisites in PLAYBOOK.md govern both systems, including audits. "
+    "Mechanics in it are optional, read-only external reference tips. Always trust live "
+    "screen observations over factual assumptions. If a condition is unknown verify first, "
+    "do not spend or override restrictions. Never copy strategy into empirical notes. "
+    "Only the human may change PLAYBOOK.md."
 )
 
 PlaybookOperation = Literal["append", "replace", "clear"]

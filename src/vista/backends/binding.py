@@ -65,7 +65,7 @@ def recovery_prompts(runtime: TaskRuntime) -> RecoveryPrompts:
         playbook = runtime.context.playbook
         content = playbook.read() if playbook is not None else ""
         human_context = playbook_prompt(content) if content else ""
-        return "\n\n".join(filter(None, (prompt, todos, human_context)))
+        return "\n\n".join(filter(None, (human_context, prompt, todos)))
 
     if runtime.experiment.profile.policy.compaction == CompactionMode.NATIVE:
 
@@ -75,6 +75,7 @@ def recovery_prompts(runtime: TaskRuntime) -> RecoveryPrompts:
         return RecoveryPrompts(native, native, native, native)
 
     def complete(recovery):
+        memory = getattr(runtime.context, "game_memory", None)
         working = recovery.working_memory
         provenance = getattr(recovery, "working_provenance", None)
         if working is not None and provenance is not None:
@@ -94,7 +95,8 @@ def recovery_prompts(runtime: TaskRuntime) -> RecoveryPrompts:
                 "",
                 "Agent-authored notes:",
                 json.dumps(
-                    {"guide": recovery.guide, "working_memory": working},
+                    {"guide": memory.hot(recovery.guide or "") if memory else recovery.guide,
+                     "working_memory": working},
                     ensure_ascii=False,
                     separators=(",", ":"),
                 ),

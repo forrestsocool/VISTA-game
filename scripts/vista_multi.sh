@@ -162,16 +162,28 @@ start_instance() {
     fi
 
     # Preserve durable per-game GUIDE.md across restarts (strictly isolated per instance)
-    local seed_guide="$state/GUIDE.md"
+    local scope previous_scope=""
+    scope=$(PYTHONPATH="$ROOT/src" "$VISTA_PYTHON" -c 'from vista.core.game_memory import scope; from pathlib import Path; import sys; print(scope(Path(sys.argv[1])))' "$state") || return 1
+    local -x VISTA_MEMORY_DIR="$state/memory/$scope"
+    mkdir -p "$VISTA_MEMORY_DIR" || return 1
+    local seed_guide="$VISTA_MEMORY_DIR/GUIDE.md"
+    if [ -s "$state/memory/current" ]; then
+        previous_scope=$(cat "$state/memory/current")
+    else
+        previous_scope="$scope"
+        if [ ! -f "$seed_guide" ] && [ -f "$state/GUIDE.md" ]; then
+            cp "$state/GUIDE.md" "$seed_guide" || return 1
+        fi
+    fi
     unset VISTA_PREVIOUS_RUN
-    if [ -f "$state/current_run" ]; then
+    if [ "$scope" = "$previous_scope" ] && [ -f "$state/current_run" ]; then
         local prev_run
         prev_run=$(cat "$state/current_run" 2>/dev/null || true)
         if [[ "$prev_run" == runs/cloudphone-"$name"-* && "$prev_run" != *..* ]]; then
             export VISTA_PREVIOUS_RUN="$ROOT/$prev_run"
         fi
         local prev_guide="$ROOT/$prev_run/run/transport/visible/GUIDE.md"
-        if [ -n "$prev_run" ] && [ -f "$prev_guide" ]; then
+        if [ -n "${VISTA_PREVIOUS_RUN:-}" ] && [ -f "$prev_guide" ]; then
             if ! grep -qxF "No reliable model yet." "$prev_guide" 2>/dev/null; then
                 cp -f "$prev_guide" "$seed_guide" 2>/dev/null || true
             fi
@@ -182,6 +194,7 @@ start_instance() {
     ts=$(date +%Y%m%d-%H%M%S)
     local run_dir="runs/cloudphone-$name-$BACKEND-$ts"
     "$VISTA_PYTHON" "$LIVENESS" --switch "$state" "$run_dir" || return 1
+    printf '%s\n' "$scope" > "$state/memory/current" || return 1
     if [ "$name" = "m2" ]; then
         mkdir -p "$ROOT/runs/vista-watchdog"
         echo "$run_dir" > "$ROOT/runs/vista-watchdog/current_run"

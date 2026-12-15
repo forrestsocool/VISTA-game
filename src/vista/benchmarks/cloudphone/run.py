@@ -259,7 +259,9 @@ def play_loop(
                 if content := playbook.read():
                     playbook_redirect = playbook_prompt(content)
             if playbook_redirect:
-                control_redirects.append(playbook_redirect)
+                control_redirects.insert(0, playbook_redirect)
+            if not turns and (memory := getattr(runtime.context, "game_memory", None)):
+                control_redirects.append(memory.hot(runtime.context.guide_path.read_text(encoding="utf-8")))
             if session.action_warning:
                 control_redirects.append(session.action_warning)
                 session.action_warning = ""

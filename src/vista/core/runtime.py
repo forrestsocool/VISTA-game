@@ -399,6 +399,9 @@ class TaskRuntime:
                     arguments = None
             if argument_error and not binding.spec.dispatch_invalid:
                 return self._rejected(call_id, tool, argument_error)
+            if tool in ("tap", "long_press") and isinstance(arguments, dict):
+                if reason := self.context.spending_error(arguments):
+                    return self._rejected(call_id, tool, reason)
             if tool == "inspect" and (
                 remaining := self.context.inspection_cooldown_remaining()
             ):
