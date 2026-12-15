@@ -474,6 +474,9 @@ Return only one valid JSON object with exactly these fields:
 - "directives": give 2 or 3 short strings in priority order. Each covers one
   outcome, a visible next action and a measurable completion check. Put the
   highest-value feasible objective first. Other directives are follow-ups.
+  Never combine a free task with spending. Using up even one bound item, opening
+  a consumable box, paying entry or upgrading counts as spending. If budget is
+  unknown, request only a read-only check with record_asset and stop there.
 - "policy_checks": one object per directive in order. Use "rule" (short EXACT
   applicable substring of PLAYBOOK.md, empty if absent), "decision" ("aligned",
   "conflict" or "uncertain"), "spends" (boolean), "evidence" (visible condition
@@ -854,6 +857,18 @@ def _next_audit_ns() -> int:
         return _last_audit_ns
 
 
+# Secondary screen for mixed actions incorrectly classified as free. The
+# executor must still verify the actual cost on its own confirmation frame.
+_CONSUMPTION = re.compile(
+    r"\b(?:spend|consume|buy|purchase|pay|upgrade|enhance|craft|reroll)\b|"
+    r"(?:click|tap|press)\s+[\"'“]?use\b|"
+    r"升级|强化|购买|支付|花费|合成|(?:点击?|按).{0,16}[「『“【]使用|"
+    r"(?:使用|消耗).{0,12}(?:道具|礼包|宝箱|材料)|"
+    r"구매|소모|결제|합성|강화\s*(?:실행|시도|진행|버튼)|업그레이드",
+    re.IGNORECASE,
+)
+
+
 def checked_directives(normalized: dict[str, Any], book: str) -> list[str]:
     actions = normalized["directives"]
     checks = normalized.get("policy_checks")
@@ -869,13 +884,14 @@ def checked_directives(normalized: dict[str, Any], book: str) -> list[str]:
             if check.get("spends") is True:
                 if budget_error(check.get("budget")):
                     continue
-            elif check.get("spends") is not False:
+            elif check.get("spends") is not False or _CONSUMPTION.search(action):
                 continue
             accepted.append(action)
     if len(accepted) != len(actions):
         normalized["diagnosis"] = "Some proposals lacked verified playbook or budget evidence."
         normalized["stale_or_wrong_guide_claims"] = []
-    return accepted or ["1. Check the current objective, prerequisites and reserves on screen without spending. Report the missing evidence."]
+    return accepted or ["1. Inspect the current objective's prerequisites, binding and reserves. "
+                        "Use record_asset for visible balances and report missing evidence. Do not spend."]
 
 
 def apply_audit_result(
@@ -890,9 +906,8 @@ def apply_audit_result(
     normalized = _normalize_result(result)
     if os.getenv("VISTA_MEMORY_DIR"):
         book = Playbook.for_run(run_dir, playbook_path).read() or ""
-        if book.strip() or "policy_checks" in normalized:
-            normalized["directives"] = checked_directives(normalized, book)
-            result = {**result, "published_directives": normalized["directives"]}
+        normalized["directives"] = checked_directives(normalized, book)
+        result = {**result, "published_directives": normalized["directives"]}
     snapshot = result.get("audit_todo_receipts")
     ledger = AuditTodoLedger(run_dir / "run/artifacts")
     late = []

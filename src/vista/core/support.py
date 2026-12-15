@@ -89,6 +89,7 @@ class TaskContext(SessionController):
         self.audit_todos: AuditTodoLedger | None = None
         self.playbook: Playbook | None = None
         self.game_memory: GameMemory | None = None
+        self._blocked_spend_targets: set[tuple[int, int, int]] = set()
         self._lock = threading.RLock()
         self._retry_boundary_step = None
         self.retry_boundary_marker = None
@@ -178,15 +179,26 @@ class TaskContext(SessionController):
     def spending_error(self, arguments: dict) -> str:
         if not self.game_memory:
             return ""
+        event = self._current_ref[0] if self._current_ref else None
+        x, y = arguments["x"], arguments["y"]
+        self._blocked_spend_targets = {
+            target for target in self._blocked_spend_targets if target[0] == event
+        }
         if arguments.get("intent") != "spend":
-            return "Use intent=spend with costs." if "spend" in arguments else ""
-        if not arguments.get("spend") or not self._current_ref:
-            return "Provide a spend plan matching the current screenshot."
-        try:
-            book = self.playbook.read() if self.playbook else ""
-            return self.game_memory.check_spend(arguments["spend"], self._current_ref[0], book or "")
-        except OSError:
-            return "Cannot verify the current policy or recorded assets. Do not spend."
+            if "spend" in arguments or any(abs(x - tx) <= 12 and abs(y - ty) <= 12
+                                            for _, tx, ty in self._blocked_spend_targets):
+                return "Blocked spend target. Use intent=spend with verified costs or leave the panel."
+            return ""
+        error = "Provide a spend plan matching the current screenshot."
+        if arguments.get("spend") and event is not None:
+            try:
+                book = self.playbook.read() if self.playbook else ""
+                error = self.game_memory.check_spend(arguments["spend"], event, book or "")
+            except OSError:
+                error = "Cannot verify the current policy or recorded assets. Do not spend."
+        if error and event is not None:
+            self._blocked_spend_targets.add((event, x, y))
+        return error
 
     def active_audit_todos(self) -> str:
         if self.audit_todos is None:

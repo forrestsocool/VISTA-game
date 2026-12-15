@@ -183,7 +183,7 @@ class GameMemory:
         if plan["risk"] != "safe" or len(plan["basis"].strip()) < 8:
             return "Unsafe or unverified outcome. Inspect prerequisites and risk."
         if not cited(plan["rule"], book):
-            return "Read the current PLAYBOOK and cite the applicable constraint."
+            return "Call read_playbook and copy a short exact applicable quote. Do not retry as ui."
         if error := budget_error(plan["costs"]):
             return error
         for row in plan["costs"]:

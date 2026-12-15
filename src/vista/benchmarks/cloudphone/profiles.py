@@ -370,7 +370,9 @@ def system_prompt(
                 "cloud-phone client."
             ),
             PLAYBOOK_POLICY,
-            "Use a single tap for spending, including upgrades. Never use a sequence, key or "
+            "Record one clearly readable currency with record_asset on first sight each session. "
+            "Use a single tap for spending, including upgrades and using up any item, even bound. "
+            "Never use a sequence, key or "
             "gesture to confirm costs. Set intent=ui for free interactions. For intent=spend "
             "include spend with current event, exact applicable rule, visible prerequisite "
             "and reserve basis, destruction risk, and every resource's spendable balance, "

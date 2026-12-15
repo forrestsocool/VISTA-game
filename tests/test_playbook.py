@@ -263,6 +263,9 @@ class PlaybookTests(unittest.TestCase):
             return runtime.execute("tap", {"x": 1, "y": 2, "intent": "spend",
                                            "spend": {**plan, **changes}}, key)
         self.assertIn("reserve", attempt("low").text.lower())
+        for name in ("tap", "long_press"):
+            retry = runtime.execute(name, {"x": 3, "y": 4, "intent": "ui"}, name)
+            self.assertFalse(retry.success)
         cost["cost"] = 200
         self.assertFalse(attempt("other", rule="imagined policy").success)
         self.assertFalse(attempt("duplicate", costs=[cost, cost]).success)
@@ -328,6 +331,18 @@ class PlaybookTests(unittest.TestCase):
             payload = {"directives": ["1. Upgrade."], "policy_checks": [dict(check, budget=budget)]}
             safe = auditor.checked_directives(payload, "Keep enough for crafting.")
             self.assertEqual("1. Upgrade." in safe, budget == [cost])
+
+    def test_mixed_directives_cannot_hide_consumption_behind_free_steps(self):
+        check = dict(rule="Verify binding", decision="aligned", spends=False,
+                     evidence="Visible icon and inventory count")
+        for text in ("领取奖励，同时用现有绑定资源完成一次可负担的技能熟练度或心法升级",
+                     "点详情右侧绿色「使用」领取奖励", "Claim rewards then spend coins.",
+                     "인벤토리 확인 후 장비 강화 실행"):
+            safe = "1. Inspect inventory without spending."
+            payload = {"directives": [safe, "2. " + text], "policy_checks": [check, check]}
+            self.assertEqual(auditor.checked_directives(payload, "Verify binding."), [safe])
+        payload = {"directives": [safe], "policy_checks": [check]}
+        self.assertEqual(auditor.checked_directives(payload, "Verify binding."), [safe])
 
     def test_every_compact_recovery_restores_current_playbook(self) -> None:
         for backend in ("codex", "claude"):
