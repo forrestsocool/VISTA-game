@@ -234,6 +234,50 @@ class PlaybookTests(unittest.TestCase):
         self.assertLessEqual(len(result.text.encode()), 4096)
         self.assertIn("Status 2", seed.read_text())
 
+    def test_feature_entry_and_confirmation_recall_without_manual_query(self):
+        self.enterContext(patch.dict("os.environ", {"VISTA_MEMORY_DIR": str(self.root / "memory")}))
+        runtime = self.make_runtime(turns=8)
+        memory = runtime.context.game_memory
+        memory.archive("## Harbor\nPier gate needs ticket A.\n## Elsewhere\nIgnore me.")
+        memory.archive("## Token\nToken has separate locked stacks.")
+        entered = runtime.execute("tap", dict(x=2, y=3, intent="ui", topic="Harbor"), "enter")
+        self.assertTrue(entered.success, entered.text)
+        self.assertIn("ticket A", entered.text)
+        self.assertNotIn("Ignore me", entered.text)
+        runtime.acknowledge()
+        runtime.begin_turn(runtime.prepare_input(Phase.STEP))
+        cost = dict(item="Token", binding="ordinary", balance=90, cost=10, reserve=80)
+        spend = dict(rule="", event=1, basis="10 on preview", risk="safe", costs=[cost])
+        attempt = runtime.execute("tap", dict(x=2, y=3, intent="spend", spend=spend), "buy")
+        self.assertFalse(attempt.success)
+        self.assertIn("separate locked stacks", attempt.text)
+        self.assertEqual(runtime.session.decisions, 1)
+
+    def test_fact_history_survives_unknown_conflict_and_rewrite(self):
+        self.enterContext(patch.dict("os.environ", {"VISTA_MEMORY_DIR": str(self.root / "memory")}))
+        runtime = self.make_runtime()
+        row = dict(topic="Harbor", field="entry", value="visited", state="verified",
+                   event=0, evidence="Pier title visible")
+        def record(**changes):
+            result = runtime.execute("record_fact", {**row, **changes}, str(changes))
+            runtime.acknowledge()
+            return result
+        self.assertFalse(record(event=999).success)
+        self.assertTrue(record().success)
+        self.assertTrue(record(field="boats", value="3 ships", state="snapshot").success)
+        runtime = self.make_runtime("second")
+        self.assertTrue(record(state="unknown", value="", evidence="not checked").success)
+        memory = runtime.context.game_memory
+        hot = memory.hot("Harbor unchecked" + "?" * 9000)
+        self.assertIn("visited", hot)
+        self.assertIn("3 ships", hot)
+        self.assertIn("active", hot)
+        self.assertIn("pending", hot)
+        self.assertTrue(record(value="closed", evidence="Locked overlay").success)
+        lookup = runtime.execute("read_guide", {"query": "Harbor"}, "query").text
+        for key in ("conflict", "visited", "closed", "Pier title visible", "Locked overlay"):
+            self.assertIn(key, lookup)
+
     def test_assets_require_current_evidence_and_keep_binding_separate(self):
         self.enterContext(patch.dict("os.environ", {"VISTA_MEMORY_DIR": str(self.root / "memory")}))
         runtime = self.make_runtime()
@@ -266,6 +310,8 @@ class PlaybookTests(unittest.TestCase):
         for name in ("tap", "long_press"):
             retry = runtime.execute(name, {"x": 3, "y": 4, "intent": "ui"}, name)
             self.assertFalse(retry.success)
+        double = runtime.execute("tap_sequence", {"steps": [{"x": 3, "y": 4}] * 2}, "sequence")
+        self.assertFalse(double.success)
         cost["cost"] = 200
         self.assertFalse(attempt("other", rule="imagined policy").success)
         self.assertFalse(attempt("duplicate", costs=[cost, cost]).success)
@@ -274,9 +320,41 @@ class PlaybookTests(unittest.TestCase):
         self.assertFalse(attempt("protected", costs=[dict(cost, binding="tradable")]).success)
         self.assertFalse(runtime.execute("tap", {"x": 1, "y": 2}, "missing").success)
         self.assertEqual(runtime.session.decisions, 0)
-        success = attempt("ok")
+        record = runtime.execute("record_asset", dict(event=0, item="coin", amount=440,
+            kind="currency", binding="ordinary", facts="440 coins in inventory"), "balance")
+        self.assertTrue(record.success, record.text)
+        runtime.acknowledge()
+        runtime.context.game_memory.archive("## Workshop\nCheck item tier on preview.")
+        args = dict(x=1, y=2, intent="spend", spend=plan, topic="Workshop")
+        preflight = runtime.execute("tap", args, "review")
+        self.assertFalse(preflight.success)
+        self.assertIn("Check item tier", preflight.text)
+        self.assertEqual(runtime.session.decisions, 0)
+        success = runtime.execute("tap", args, "ok")
         self.assertTrue(success.success, success.text)
         self.assertEqual(runtime.session.decisions, 1)
+
+    def test_sparse_review_preserves_specific_goals_and_counts_only_accepted_work(self):
+        self.enterContext(patch.dict("os.environ", {"VISTA_MEMORY_DIR": str(self.root / "memory")}))
+        self.persistent.write_text("No spending.")
+        runtime = self.make_runtime()
+        ledger = runtime.context.audit_todos
+        ledger.publish("old", ["Finish route"])
+        review = auditor.parse_audit_response(json.dumps({"directives": [
+            "打开升级小助手，不购买强化石", "[A99-1] stale reference",
+            {"objective": "Check recipe", "kind": "observation", "next": "Read tooltip",
+             "verify": "Recipe name visible"},
+        ]}))
+        review["audit_todo_receipts"] = ledger.read()
+        applied = auditor.apply_audit_result(self.root / "active", review)
+        saved = json.loads(Path(applied["audit_path"]).read_text())
+        self.assertEqual(len(saved["published_directives"]), 2)
+        self.assertEqual(len(ledger.read()), 3)
+        self.assertIn("不购买强化石", applied["instruction"])
+        self.assertNotIn("Inspect the current objective", applied["instruction"])
+        self.assertNotIn("stale reference", applied["instruction"])
+        self.assertIn("No spending authority", applied["instruction"])
+        self.assertEqual(saved["audit_status"], "success")
 
     def test_policy_blocks_conflicting_audit_without_overwriting_current_guide(self):
         self.enterContext(patch.dict("os.environ", {"VISTA_MEMORY_DIR": str(self.root / "memory")}))
@@ -332,17 +410,60 @@ class PlaybookTests(unittest.TestCase):
             safe = auditor.checked_directives(payload, "Keep enough for crafting.")
             self.assertEqual("1. Upgrade." in safe, budget == [cost])
 
-    def test_mixed_directives_cannot_hide_consumption_behind_free_steps(self):
+    def test_free_classification_in_review_cannot_authorize_a_live_purchase(self):
+        self.enterContext(patch.dict("os.environ", {"VISTA_MEMORY_DIR": str(self.root / "memory")}))
+        self.persistent.write_text("Verify binding.")
+        runtime = self.make_runtime()
         check = dict(rule="Verify binding", decision="aligned", spends=False,
                      evidence="Visible icon and inventory count")
-        for text in ("领取奖励，同时用现有绑定资源完成一次可负担的技能熟练度或心法升级",
-                     "点详情右侧绿色「使用」领取奖励", "Claim rewards then spend coins.",
-                     "인벤토리 확인 후 장비 강화 실행"):
-            safe = "1. Inspect inventory without spending."
-            payload = {"directives": [safe, "2. " + text], "policy_checks": [check, check]}
-            self.assertEqual(auditor.checked_directives(payload, "Verify binding."), [safe])
-        payload = {"directives": [safe], "policy_checks": [check]}
-        self.assertEqual(auditor.checked_directives(payload, "Verify binding."), [safe])
+        applied = auditor.apply_audit_result(self.root / "active", {
+            "directives": ["Claim rewards then spend coins."], "policy_checks": [check]})
+        self.assertIn("No spending authority", applied["instruction"])
+        self.assertIn("Free steps only", runtime.context.active_audit_todos())
+        cost = dict(item="coins", binding="ordinary", balance=90, cost=10, reserve=80)
+        spend = dict(rule="Verify binding", event=0, basis=check["evidence"], risk="safe", costs=[cost])
+        attempt = runtime.execute("tap", dict(x=1, y=2, intent="spend", spend=spend), "unsafe")
+        self.assertFalse(attempt.success)
+        self.assertIn("record_asset", attempt.text)
+        self.assertEqual(runtime.session.decisions, 0)
+
+    def test_review_reports_checks_separately_and_preserves_actionable_alternative(self):
+        runtime = self.make_runtime()
+        result = auditor.apply_audit_result(self.root / "active", {"directives": [
+            {"objective": "Buy blindly", "spends": True, "observe": "Check recipe slot 2"},
+            {"objective": "Complete route", "kind": "outcome"}]})
+        self.assertNotIn("Buy blindly", result["instruction"])
+        ledger = runtime.context.audit_todos
+        for todo in ledger.read():
+            ledger.update(dict(todo_id=todo["id"], status="verified", evidence="event 3 shows result"))
+        report = auditor.apply_audit_result(self.root / "active", {
+            "audit_todo_receipts": ledger.read(),
+            "directives": [{"objective": "Repeat", "decision": "conflict"}]})
+        self.assertEqual(report["published_directives"], [])
+        self.assertEqual(report["verified_receipts"]["observation"], ["A1-1"])
+        self.assertEqual(report["verified_receipts"]["outcome"], ["A1-2"])
+        self.assertNotIn("Inspect the current objective", report["instruction"])
+
+    def test_uncertain_observation_does_not_replace_an_outcome(self):
+        runtime = self.make_runtime()
+        ledger = runtime.context.audit_todos
+        ledger.publish("old", ["Complete route"], kinds=["outcome"])
+        result = auditor.apply_audit_result(self.root / "active", {
+            "audit_todo_receipts": ledger.read(), "directives": [
+                {"objective": "[A1-1] Read distance", "kind": "observation"},
+                {"objective": "Read station name", "kind": "observation", "decision": "uncertain"},
+                {"objective": "Consume", "spends": True, "budget": []}]})
+        self.assertEqual(result["published_directives"], ["Read station name"])
+        self.assertIn("Complete route", result["instruction"])
+        self.assertNotIn("Consume", result["instruction"])
+
+    def test_inline_partial_check_keeps_specific_read_only_step(self):
+        runtime = self.make_runtime()
+        applied = auditor.apply_audit_result(self.root / "active", {
+            "directives": [None, {"observe": "Inspect exchange eligibility"},
+                           {"objective": "Discard stock", "decision": "conflict"}]})
+        self.assertEqual(applied["published_directives"], ["Inspect exchange eligibility"])
+        self.assertIn("Read only", runtime.context.active_audit_todos())
 
     def test_every_compact_recovery_restores_current_playbook(self) -> None:
         for backend in ("codex", "claude"):

@@ -18,7 +18,8 @@ from .session import atomic_write_text
 ACTIVE_STATUSES = frozenset({"open", "in_progress", "deferred"})
 UPDATE_STATUSES = ("in_progress", "verified", "blocked", "deferred")
 RECEIPT_INSTRUCTION = (
-    "Use update_audit_todo for one objective at a time. Give observable evidence. "
+    "Proposals never authorize spending. Use update_audit_todo for one objective at a time. "
+    "Give observable evidence. "
     "For verified cite 'event N' from the result screenshot and the visible outcome. "
     "A tap, empty list or unchanged balance alone proves no gain. If uncertain, "
     "use in_progress with the next check or blocked with the exact obstacle."
@@ -60,6 +61,8 @@ class AuditTodo(TypedDict):
     review_focus: NotRequired[bool]
     gain: NotRequired[str]
     measurements: NotRequired[list[dict[str, object]]]
+    proposed_by: NotRequired[str]
+    kind: NotRequired[str]
 
 
 def measurements(evidence: str) -> list[dict[str, object]]:
@@ -112,11 +115,21 @@ def focus_todo(items: Sequence[AuditTodo]) -> AuditTodo | None:
                                     t["priority"]), default=None)
 
 
+def proposal_text(item: AuditTodo) -> str:
+    if item.get("checkpoint"):
+        return item["text"]
+    if item.get("kind") == "observation":
+        return f'{item["text"]} (Read only)'
+    if item.get("kind") == "outcome":
+        return f'{item["text"]} (Goal only, no spending authority)'
+    return f'{item["text"]} (Free steps only from this unverified proposal)'
+
+
 def format_active_todos(items: Sequence[AuditTodo], *, reminder: bool = False) -> str:
     lines = []
     for item in active_todos(items):
         count, limit = item["defer_count"], item["max_defers"]
-        line = f'[{item["id"]}] {item["status"]} (defer_count={count}/{limit}) {item["text"]}'
+        line = f'[{item["id"]}] {item["status"]} (defer_count={count}/{limit}) {proposal_text(item)}'
         if item.get("after"):
             line += f' Waiting for [{item["after"]}].'
         if count >= limit:
@@ -237,6 +250,7 @@ class AuditTodoLedger:
             self._write(items + [checkpoint], staging, owner)
 
     def publish(self, audit_id: str, directives: Sequence[str], *,
+                kinds: Sequence[str] | None = None,
                 snapshot: Sequence[AuditTodo] | None = None) -> list[AuditTodo]:
         if not 1 <= len(directives) <= 5:
             raise ValueError("An audit must have 1–5 directives.")
@@ -253,6 +267,8 @@ class AuditTodoLedger:
                 {
                     "id": f"A{seq}-{priority}",
                     "audit_id": audit_id,
+                    "proposed_by": audit_id,
+                    "kind": kinds[priority - 1] if kinds else "unspecified",
                     "priority": priority,
                     "text": text,
                     "status": "open",
@@ -295,6 +311,9 @@ class AuditTodoLedger:
                         if ref not in seen or ref not in unfinished:
                             continue
                         current = unfinished[ref]
+                        if (new["kind"] != "unspecified" and current.get("kind", "unspecified") != "unspecified"
+                                and current["kind"] != new["kind"]):
+                            continue
                         if current["updated_at"] == seen[ref]["updated_at"]:
                             if "after" in new:
                                 if (current.get("after", dependency) != dependency
@@ -305,10 +324,17 @@ class AuditTodoLedger:
                                 current.setdefault("gain", gain[1])
                             tag = f'[gain:{current["gain"]}] ' if current.get("gain") else ""
                             current["text"] = tag + text
+                            current["proposed_by"] = audit_id
+                            if current.get("kind", "unspecified") == "unspecified":
+                                current["kind"] = new["kind"]
                         queue.append(unfinished.pop(ref))
                         continue
                     new["text"] = (f"[gain:{gain[1]}] " if gain else "") + text
                     if any(t["text"] == new["text"] for t in [*unfinished.values(), *queue]):
+                        continue
+                    if new["kind"] == "observation" and any(
+                        t["status"] == "verified" and t["text"] == new["text"] for t in items
+                    ):
                         continue
                     # Bound new work, never evict existing unresolved objectives.
                     if len(queue) + len(unfinished) < 6:
@@ -428,7 +454,7 @@ class AuditTodoLedger:
                         )
             self._write(items, staging, owner)
             if focus := focus_todo(items):
-                reply["next_focus"] = {"id": focus["id"], "text": focus["text"]}
+                reply["next_focus"] = {"id": focus["id"], "text": proposal_text(focus)}
             return {
                 **reply,
                 "ok": True,

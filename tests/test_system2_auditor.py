@@ -258,7 +258,7 @@ class AuditorTests(unittest.TestCase):
         for text in (
             "no audit object",
             json.dumps({**self.result(), "updated_guide": 24}),
-            json.dumps({**self.result(), "directives": ["Only one action."]}),
+            json.dumps({**self.result(), "directives": [""]}),
             json.dumps({**self.result(), "stale_or_wrong_guide_claims": "invalid"}),
         ):
             with self.subTest(text=text), self.assertRaises(ValueError):
@@ -369,7 +369,9 @@ class AuditorTests(unittest.TestCase):
         self.assertEqual(write_atomic.call_count, 5)
         path = Path(applied["audit_path"])
         self.assertRegex(path.name, r"^audit_\d{8}-\d{6}\.json$")
-        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), result)
+        archived = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual({k: archived[k] for k in result}, result)
+        self.assertEqual(archived["published_todo_ids"], ["A1-1", "A1-2"])
         backup = path.with_name(path.stem.replace("audit_", "guide_backup_") + ".md")
         self.assertEqual(backup.read_text(encoding="utf-8"), "Previous guide\n")
         for guide in (visible_guide, context_guide, seed):
@@ -385,7 +387,8 @@ class AuditorTests(unittest.TestCase):
         self.assertIsInstance(control["created_at"], float)
         self.assertTrue(control["text"].startswith("/instruct [System-2 Strategic Review] "))
         self.assertIn("GUIDE.md has been corrected by System-2; call read_guide first to sync.", control["text"])
-        self.assertIn("1. [A1-1] Open the marked panel.\n2. [A1-2] Verify the badge clears.", control["text"])
+        self.assertIn("1. [A1-1] Open the marked panel. (Free steps only", control["text"])
+        self.assertIn("2. [A1-2] Verify the badge clears.", control["text"])
         self.assertIn("update_audit_todo", control["text"])
         self.assertEqual(_pending_controls(self.inbox.parent, seen), [])
 

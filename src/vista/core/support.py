@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from vista.core.audit_todos import AuditTodoLedger, format_active_todos
 from vista.core.dispatcher import GameToolDispatcher
-from vista.core.game_memory import ASSET_TOOL, GameMemory
+from vista.core.game_memory import ASSET_TOOL, FACT_TOOL, GameMemory
 from vista.core.playbook import PLAYBOOK_NAME, Playbook, persistent_playbook_path
 from vista.core.session import (
     MAX_GUIDE_CHARS,
@@ -89,6 +89,7 @@ class TaskContext(SessionController):
         self.audit_todos: AuditTodoLedger | None = None
         self.playbook: Playbook | None = None
         self.game_memory: GameMemory | None = None
+        self._recent_recall: list[str] = []
         self._blocked_spend_targets: set[tuple[int, int, int]] = set()
         self._lock = threading.RLock()
         self._retry_boundary_step = None
@@ -176,6 +177,18 @@ class TaskContext(SessionController):
         atomic_write_text(self.guide_path, seed_text, mode=0o600)
         self.record_event(self.task.observation, result=self.task.objective)
 
+    def recall(self, context: str, *, label: bool = False) -> str:
+        if not self.game_memory or not context:
+            return ""
+        try:
+            notes = self.game_memory.related(context, label=label)
+        except OSError:
+            return ""
+        if not notes or notes in self._recent_recall:
+            return ""
+        self._recent_recall = self._recent_recall[-15:] + [notes]
+        return "\nHistorical evidence only. Verify live.\n" + notes
+
     def spending_error(self, arguments: dict) -> str:
         if not self.game_memory:
             return ""
@@ -194,6 +207,15 @@ class TaskContext(SessionController):
             try:
                 book = self.playbook.read() if self.playbook else ""
                 error = self.game_memory.check_spend(arguments["spend"], event, book or "")
+                # Stack history normally arrived with record_asset. If the feature
+                # itself first appears on confirmation, surface it before dispatch.
+                if notes := self.recall(arguments.get("topic", ""), label=True):
+                    error = (error or "No input sent. Review new evidence and recheck the live plan.") + notes
+                elif error:
+                    for cost in arguments["spend"]["costs"]:
+                        if notes := self.recall(cost["item"], label=True):
+                            error += notes
+                            break
             except OSError:
                 error = "Cannot verify the current policy or recorded assets. Do not spend."
         if error and event is not None:
@@ -350,6 +372,7 @@ class TaskContext(SessionController):
         return provenance
 
     def begin_compact_recovery(self):
+        self._recent_recall.clear()
         recovery = super().begin_compact_recovery()
         self.checkpoints += 1
         return recovery
@@ -696,15 +719,18 @@ class TaskContext(SessionController):
             raise ValueError("The context port does not execute environment actions")
 
     def _memory_reply(self, name: str, arguments: Any) -> ToolReply:
-        if name == "record_asset":
+        if name in ("record_asset", "record_fact"):
             if (not self.game_memory or not self._current_ref
                     or arguments["event"] != self._current_ref[0]):
                 return ToolReply("Use only the current screenshot event.", success=False)
             try:
+                if name == "record_fact":
+                    self.game_memory.record_fact(arguments)
+                    return ToolReply(self.game_memory.facts(arguments["topic"], 1024))
                 self.game_memory.observe(arguments)
             except (OSError, ValueError) as exc:
                 return ToolReply(str(exc), success=False)
-            return ToolReply("Asset observation recorded.")
+            return ToolReply("Asset observation recorded." + self.recall(arguments["item"], label=True))
         refs = []
         if (
             name == "update_audit_todo"
@@ -749,8 +775,17 @@ class TaskContext(SessionController):
                 if suggestion := hint(metric, sorted(set(map(int, refs)))):
                     receipt["error"] = suggestion
                     return ToolReply(canonical(receipt), success=False)
+        history = ""
+        if execution.success and self.game_memory:
+            if name == "write_working":
+                history = self.recall(arguments["content"])
+            elif name == "read_guide" and not arguments:
+                try:
+                    history = self.game_memory.facts()
+                except OSError:
+                    history = "Fact archive unavailable."
         return ToolReply(
-            execution.text,
+            execution.text + ("\n" + history if history else ""),
             success=execution.success,
             boundary=execution.boundary_reason,
         )
@@ -825,9 +860,11 @@ class TaskContext(SessionController):
                 observations.append(
                     Observation(identity, (visual,), EvidenceKind.DERIVED)
                 )
-        return ToolReply(
-            canonical(metadata), observation=ObservationBundle(tuple(observations))
-        )
+        if self.game_memory:
+            context = " ".join([arguments["question"], *(v["label"] for v in arguments["views"])])
+            if notes := self.recall(context):
+                metadata["historical_evidence"] = notes
+        return ToolReply(canonical(metadata), observation=ObservationBundle(tuple(observations)))
 
     def _history_reply(self, arguments: dict[str, Any]) -> ToolReply:
         events = self.public_events
@@ -860,7 +897,7 @@ class TaskContext(SessionController):
         definitions = build_tools(
             self.display_size, include_compact_checkpoint=self.backend == "codex"
         )
-        for original in (*definitions, UPDATE_AUDIT_TODO_TOOL, ASSET_TOOL):
+        for original in (*definitions, UPDATE_AUDIT_TODO_TOOL, ASSET_TOOL, FACT_TOOL):
             definition = copy.deepcopy(original)
             name = definition["name"]
             if name == "play":
@@ -948,7 +985,7 @@ class TaskContext(SessionController):
             effect = (
                 Effect.MEMORY
                 if name.startswith("write_")
-                or name in {"save_compact_checkpoint", "update_audit_todo", "record_asset"}
+                or name in {"save_compact_checkpoint", "update_audit_todo", "record_asset", "record_fact"}
                 else Effect.NONE
             )
             bindings.append(

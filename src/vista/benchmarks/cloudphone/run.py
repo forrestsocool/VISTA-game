@@ -255,6 +255,9 @@ def play_loop(
                     control_redirects.append(format_active_todos([focus] if turns else items, reminder=bool(turns)))
                 last_todo_check = turns
                 remind_after_wait = False
+            if control_redirects and getattr(runtime.context, "game_memory", None):
+                if history := runtime.context.recall("\n".join(control_redirects)):
+                    control_redirects.append(history)
             if not turns and not playbook_redirect and playbook is not None:
                 if content := playbook.read():
                     playbook_redirect = playbook_prompt(content)

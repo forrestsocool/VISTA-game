@@ -399,9 +399,10 @@ class TaskRuntime:
                     arguments = None
             if argument_error and not binding.spec.dispatch_invalid:
                 return self._rejected(call_id, tool, argument_error)
-            if tool in ("tap", "long_press") and isinstance(arguments, dict):
-                if reason := self.context.spending_error(arguments):
-                    return self._rejected(call_id, tool, reason)
+            if tool in ("tap", "long_press", "tap_sequence") and isinstance(arguments, dict):
+                for point in arguments["steps"] if tool == "tap_sequence" else [arguments]:
+                    if reason := self.context.spending_error(point):
+                        return self._rejected(call_id, tool, reason)
             if tool == "inspect" and (
                 remaining := self.context.inspection_cooldown_remaining()
             ):
@@ -429,6 +430,11 @@ class TaskRuntime:
                 reply = binding.handler(arguments)
                 if not isinstance(reply, ToolReply):
                     raise TypeError("A task handler did not return ToolReply")
+                if (tool in ("tap", "long_press") and reply.success
+                        and isinstance(arguments, dict) and arguments.get("topic")):
+                    notes = self.context.recall(arguments["topic"], label=True)
+                    if notes:
+                        reply = replace(reply, text=reply.text + notes)
                 if (
                     binding.spec.capability == Capability.ACTION
                     and self.experiment.profile.policy.one_action_per_turn

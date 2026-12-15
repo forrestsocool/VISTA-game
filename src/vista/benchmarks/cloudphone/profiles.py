@@ -36,6 +36,7 @@ VISTA_TOOLS = (
     "history",
     "read_guide",
     "record_asset",
+    "record_fact",
     "read_playbook",
     "write_guide",
     "read_working",
@@ -64,6 +65,8 @@ def action_specs(*, allow_reload: bool = True) -> tuple[ToolSpec, ...]:
 
     image_bound = MAX_FRAMES_PER_DECISION
     intent = {
+        "topic": {"type": "string", "minLength": 1, "maxLength": 80,
+                  "description": "Exact feature or item label on entry or change, for automatic recall."},
         "intent": {"type": "string", "enum": ["ui", "spend"],
                    "description": "ui for no cost, spend for any resource consumption or upgrade."},
         "spend": SPEND_SCHEMA,
@@ -370,10 +373,16 @@ def system_prompt(
                 "cloud-phone client."
             ),
             PLAYBOOK_POLICY,
+            "Include topic on tap/long_press when opening or switching features. "
+            "On first entry, material changes or contradictions use record_fact with the exact "
+            "feature label. Separate durable discoveries from counts, eligibility and settlements. "
+            "Unknown today cannot erase prior proof. Resolve conflicts on screen.",
             "Record one clearly readable currency with record_asset on first sight each session. "
             "Use a single tap for spending, including upgrades and using up any item, even bound. "
             "Never use a sequence, key or "
-            "gesture to confirm costs. Set intent=ui for free interactions. For intent=spend "
+            "gesture to confirm costs. Audit proposals never authorize consumption. Use "
+            "record_asset for each exact stack on the current confirmation event. "
+            "Set intent=ui for free interactions. For intent=spend name the feature in topic and "
             "include spend with current event, exact applicable rule, visible prerequisite "
             "and reserve basis, destruction risk, and every resource's spendable balance, "
             "total cost and reserved amount. Never guess zero reserve. If uncertain inspect "

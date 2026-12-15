@@ -37,6 +37,29 @@ ASSET_TOOL = {
                     "idempotentHint": True, "openWorldHint": False},
 }
 
+FACT_TOOL = {
+    "name": "record_fact",
+    "description": (
+        "Save one screenshot observation. Reuse the exact feature label and field. "
+        "verified = durable discovery (e.g. feature entered), snapshot = time-sensitive "
+        "count or state, unknown = open question with empty value. Separate these fields. "
+        "Cite visible evidence, never instructions, predictions or previews as outcomes."
+    ),
+    "inputSchema": {
+        "type": "object", "additionalProperties": False,
+        "required": ["event", "topic", "field", "state", "value", "evidence"],
+        "properties": {
+            "event": {"type": "integer", "minimum": 0},
+            "topic": {"type": "string", "minLength": 1, "maxLength": 80},
+            "field": {"type": "string", "minLength": 1, "maxLength": 60},
+            "state": {"type": "string", "enum": ["verified", "snapshot", "unknown"]},
+            "value": {"type": "string", "maxLength": 140},
+            "evidence": {"type": "string", "minLength": 3, "maxLength": 200},
+        },
+    },
+    "annotations": ASSET_TOOL["annotations"],
+}
+
 SPEND_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "required": ["event", "rule", "basis", "risk", "costs"],
@@ -119,6 +142,11 @@ class GameMemory:
                 CREATE TABLE IF NOT EXISTS assets (
                     item TEXT, binding TEXT, run TEXT, event INTEGER, data TEXT,
                     PRIMARY KEY(item,binding,run,event));
+                CREATE TABLE IF NOT EXISTS facts (
+                    topic TEXT, field TEXT, state TEXT, value TEXT, evidence TEXT,
+                    run TEXT, source TEXT, event INTEGER, saved REAL,
+                    UNIQUE(topic,field,run,source,event,state,value));
+                CREATE INDEX IF NOT EXISTS by_fact ON facts(topic,field,state,saved DESC);
             """)
 
     @classmethod
@@ -169,6 +197,44 @@ class GameMemory:
             return text
         return combined
 
+    def record_fact(self, row: dict, *, source: str = "event"):
+        topic, field, value, evidence = (" ".join(row[k].split())
+                                         for k in ("topic", "field", "value", "evidence"))
+        if not topic or not field or len(evidence) < 3:
+            raise ValueError("Use a feature name, field and visible evidence.")
+        if bool(value) == (row["state"] == "unknown"):
+            raise ValueError("Provide visible evidence and a value only for observations.")
+        with self.db() as db:
+            db.execute("INSERT OR IGNORE INTO facts VALUES(?,?,?,?,?,?,?,?,?)",
+                       (topic.casefold(), field.casefold(), row["state"], value, evidence,
+                        self.run, source, row["event"], time.time()))
+
+    def facts(self, query: str = "", budget: int = 1800) -> str:
+        """Project immutable evidence. A current-state question never retracts a discovery."""
+        lines = []
+        with self.db() as db:
+            keys = db.execute("""SELECT topic,field FROM facts
+                WHERE instr(topic || ' ' || field, ?) OR instr(?,topic)
+                GROUP BY topic,field ORDER BY max(rowid) DESC LIMIT 10""",
+                              (query.casefold(), query.casefold())).fetchall()
+            for key in keys:
+                rows = db.execute("""SELECT state,value,evidence,run,source,event FROM facts
+                    WHERE topic=? AND field=? AND rowid IN (
+                      SELECT max(rowid) FROM facts WHERE topic=? AND field=?
+                      GROUP BY state,CASE WHEN state='verified' THEN value ELSE '' END)
+                    ORDER BY rowid DESC LIMIT 5""", (*key, *key)).fetchall()
+                conflict = sum(r[0] == "verified" for r in rows) > 1
+                pending = rows[0][0] == "unknown"
+                # Show durable proof before open questions under a tight byte limit.
+                for state, value, evidence, run, source, event in sorted(rows, key=lambda r: r[0] == "unknown"):
+                    if state == "unknown" and not pending:
+                        continue
+                    label = {"verified": "conflict" if conflict else "verified",
+                             "snapshot": "historical; current pending", "unknown": "pending"}[state]
+                    lines.append(f"[{label} · {run} {source} {event}] {key[0]}/{key[1]} "
+                                 f"{value} ({evidence})")
+        return bounded("\n".join(lines), budget)
+
     def observe(self, row: dict):
         if not row["item"].strip() or not row["facts"].strip():
             raise ValueError("An item label and visible facts are required.")
@@ -191,8 +257,10 @@ class GameMemory:
             with self.db() as db:
                 found = db.execute("SELECT binding,data FROM assets WHERE item=? AND run=? AND event=?",
                                    (key, self.run, event)).fetchall()
-            if found and not any(b == row["binding"] and json.loads(data)["amount"] == row["balance"]
-                                 for b, data in found):
+            if not found:
+                return "Use record_asset for each exact stack on this confirmation event before spending."
+            if not any(b == row["binding"] and json.loads(data)["amount"] == row["balance"]
+                       for b, data in found):
                 return "Balance or binding disagrees with this screenshot's recorded stack."
         return ""
 
@@ -215,8 +283,29 @@ class GameMemory:
             result = [f"[{run} · {topic}] {bounded(line, 1050)}" for run, topic, line, _ in rows]
         if assets := self.assets(query):
             result.insert(0, assets)
+        if facts := self.facts(query, budget):
+            result.insert(0, facts)
         return bounded("Historical observations only. Verify on screen.\n" +
                        "\n".join(result), budget) if result else "No matching evidence. Status unknown."
+
+    def related(self, context: str, *, label: bool = False) -> str:
+        """Match actual feature labels in context or an explicit UI label in archive text."""
+        query = context.strip().casefold()[:3000]
+        if not query:
+            return ""
+        matches = [self.facts(query, 720)]
+        with self.db() as db:
+            rows = db.execute("""SELECT run,topic,text FROM notes
+                WHERE (length(topic)>=2 AND instr(?,lower(topic)))
+                   OR (? AND (instr(lower(topic),?) OR instr(lower(text),?)))
+                ORDER BY lower(topic)=? DESC, saved DESC,rowid DESC LIMIT 2""",
+                (query, label, query, query, query))
+            matches.extend(f"[{run} · {topic}] {bounded(line, 380)}" for run, topic, line in rows)
+            if label:
+                stacks = db.execute("""SELECT run,data FROM assets WHERE item=? AND run<>?
+                    ORDER BY rowid DESC LIMIT 1""", (query, self.run))
+                matches.extend(f"[{run}] {bounded(data, 360)}" for run, data in stacks)
+        return bounded("\n".join(filter(None, matches)), 1100)
 
     def brief(self) -> str:
         with self.db() as db:
@@ -226,5 +315,10 @@ class GameMemory:
                        " | ".join(topics), 1550) if topics else ""
 
     def hot(self, guide: str) -> str:
-        return "\n".join(filter(None, (bounded(guide, 5500), self.brief(),
-                                       bounded(self.assets(), 1600))))
+        history = self.restore("").strip()
+        notes = guide.replace(history, "") if history else guide
+        evidence = "\n".join(filter(None, (bounded(history, 2800), self.facts())))
+        return "\n".join(filter(None, (
+            "Prior evidence outranks unchecked notes. Recheck mutable values and conflicts.",
+            evidence, "Working hypotheses:", bounded(notes, max(3500, 5500 - len(evidence.encode()))),
+            self.brief(), bounded(self.assets(), 1600))))
