@@ -288,6 +288,56 @@ class PlaybookTests(unittest.TestCase):
         with patch("time.time", return_value=time.time() + 1801):
             self.assertIn("DUE", agenda.summary())
 
+    def test_reprice_preflight_keeps_working_order_when_target_cannot_be_listed(self):
+        player = self.make_runtime(turns=5)
+        def call(tool, **fields):
+            result = player.execute(tool, fields, str(time.monotonic_ns()))
+            player.acknowledge()
+            return result
+        row = dict(lot="active", item="cloth", quantity=2, amount=25, currency="coin")
+        self.assertTrue(call("sync_listings", rows=[dict(row, status="listed")], event=0,
+                             complete=True, total=1).success)
+        self.assertTrue(call("wait").success)
+        player.begin_turn(player.prepare_input(Phase.STEP))
+        plan = dict(lot="active", target_total=18, minimum_total=20, currency="coin",
+                    quantity=2, basis="Seller minimum total 20 and confirmed fees", event=1)
+        def attempt(**changes):
+            return call("tap", x=2, y=2, intent="reprice", reprice={**plan, **changes})
+        self.assertFalse(attempt(target_total=21).success)
+        self.assertTrue(call("record_trade", **row, event=1, stage="priced", unit_price="10",
+                             source="market_last_sale", evidence="Latest price per unit").success)
+        self.assertIn("minimum", attempt().text)
+        self.assertFalse(call("tap", x=2, y=2, intent="ui").success)
+        self.assertFalse(attempt(target_total=21, quantity=1).success)
+        self.assertFalse(attempt(target_total=21, event=0).success)
+        self.assertEqual(player.session.decisions, 1)
+        result = attempt(target_total=21)
+        self.assertTrue(result.success, result.text)
+        player.begin_turn(player.prepare_input(Phase.STEP))
+        self.assertFalse(call("tap", x=4, y=4, intent="spend").success)
+        self.assertFalse(attempt(target_total=21, event=2).success)
+        self.assertTrue(call("record_trade", **dict(row, amount=18), stage="cancelled", event=2,
+                             evidence="Cancelled original order").success)
+        self.assertIn("cancelled 25 coin", player.context.game_memory.agenda.summary())
+
+    def test_complete_snapshot_recovers_only_unique_exact_lot_keys(self):
+        player = self.make_runtime(turns=4)
+        row = dict(item="cloth", lot="old", quantity=2, amount=25, currency="coin", status="listed")
+        def sync(event, rows):
+            result = player.execute("sync_listings", dict(event=event, complete=True, rows=rows,
+                total=len(rows)), str(time.monotonic_ns()))
+            player.acknowledge()
+            return result
+        self.assertTrue(sync(0, [row]).success)
+        player.execute("wait", {}, "advance")
+        player.acknowledge()
+        player.begin_turn(player.prepare_input(Phase.STEP))
+        result = sync(1, [dict(row, lot="invented")])
+        self.assertFalse(result.success)
+        self.assertIn("old", result.text)
+        self.assertTrue(sync(1, [row]).success)
+        self.assertNotIn("unseen", player.context.game_memory.agenda.summary())
+
     def test_trade_needs_ordered_evidence_and_a_matching_settlement_delta(self):
         self.enterContext(patch.dict("os.environ", {"VISTA_MEMORY_DIR": str(self.root / "memory")}))
         player = self.make_runtime(turns=6)

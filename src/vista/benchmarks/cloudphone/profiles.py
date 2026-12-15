@@ -18,6 +18,7 @@ from vista.core.profiles import (
     SessionPolicy,
 )
 from vista.core.prompts import vista_method
+from vista.core.trades import REPRICE_SCHEMA
 
 from .environment import (
     DEFAULT_MAX_DECISIONS,
@@ -70,8 +71,10 @@ def action_specs(*, allow_reload: bool = True) -> tuple[ToolSpec, ...]:
     intent = {
         "topic": {"type": "string", "minLength": 1, "maxLength": 80,
                   "description": "Exact feature or item label on entry or change, for automatic recall."},
-        "intent": {"type": "string", "enum": ["ui", "spend"],
-                   "description": "ui for no cost, spend for any resource consumption or upgrade."},
+        "intent": {"type": "string", "enum": ["ui", "spend", "reprice"],
+                   "description": "ui for free navigation, reprice for cancelling/editing a listing, "
+                                  "spend for any resource consumption or upgrade."},
+        "reprice": REPRICE_SCHEMA,
         "spend": SPEND_SCHEMA,
     }
     required = ["x", "y"] + (["intent"] if os.getenv("VISTA_MEMORY_DIR") else [])
@@ -388,7 +391,11 @@ def system_prompt(
             "Use record_trade stage=priced source=market_last_sale with the same lot key. "
             "Personal history only shows your own sales. Neither it, asks nor averages establish "
             "market value. If evidence is unavailable use schedule_task retry, never guess. "
-            "Apply PLAYBOOK rules before any change. Resync the seller panel after changes. "
+            "Apply PLAYBOOK rules before any change. Before cancelling or editing an order use "
+            "intent=reprice with reprice plan. If confirmation consumes resources use intent=spend "
+            "with both plans. Never cancel to discover the minimum. If minimum total, fees or "
+            "relisting eligibility are unknown or target invalid, keep the existing listing. "
+            "Resync the seller panel after changes. "
             "Check settlement and wallet delta separately.",
             "Include topic on tap/long_press when opening or switching features. "
             "On first entry, material changes or contradictions use record_fact with the exact "

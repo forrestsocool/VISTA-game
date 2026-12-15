@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 from vista.core.audit_todos import AuditTodoLedger, format_active_todos
 from vista.core.dispatcher import GameToolDispatcher
 from vista.core.agenda import TASK_TOOL
-from vista.core.trades import LISTINGS_TOOL, TRADE_TOOL, record_trade, sync_listings
+from vista.core.trades import LISTINGS_TOOL, TRADE_TOOL, record_trade, reprice_error, sync_listings
 from vista.core.game_memory import ASSET_TOOL, FACT_TOOL, GameMemory
 from vista.core.playbook import PLAYBOOK_NAME, Playbook, persistent_playbook_path
 from vista.core.session import (
@@ -93,6 +93,7 @@ class TaskContext(SessionController):
         self.game_memory: GameMemory | None = None
         self._recent_recall: list[str] = []
         self._blocked_spend_targets: set[tuple[int, int, int]] = set()
+        self._blocked_reprices: set[tuple[int, int, int]] = set()
         self._lock = threading.RLock()
         self._retry_boundary_step = None
         self.retry_boundary_marker = None
@@ -199,6 +200,18 @@ class TaskContext(SessionController):
         self._blocked_spend_targets = {
             target for target in self._blocked_spend_targets if target[0] == event
         }
+        self._blocked_reprices = {point for point in self._blocked_reprices if point[0] == event}
+        if (arguments.get("intent") == "reprice" or "reprice" in arguments
+                or any(abs(x - tx) <= 12 and abs(y - ty) <= 12 for _, tx, ty in self._blocked_reprices)):
+            try:
+                reason = reprice_error(self.game_memory, arguments.get("reprice"), event)
+            except OSError:
+                reason = "Cannot check order history. Keep the listing."
+            if arguments.get("intent") not in ("reprice", "spend"):
+                reason = "Keep the order. Use a verified reprice plan, never relabel as ui."
+            if reason:
+                self._blocked_reprices.add((event, x, y))
+                return reason
         if arguments.get("intent") != "spend":
             if "spend" in arguments or any(abs(x - tx) <= 12 and abs(y - ty) <= 12
                                             for _, tx, ty in self._blocked_spend_targets):
