@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from http import HTTPStatus
 from pathlib import Path
@@ -113,6 +114,153 @@ class PlaybookTests(unittest.TestCase):
             runtime.session, runtime, Backend(), control_dir=self.root / "active/control"
         )
         return received
+
+    def test_periodic_task_survives_restart_and_only_reappears_when_due(self):
+        self.enterContext(patch.dict("os.environ", {"VISTA_MEMORY_DIR": str(self.root / "memory")}))
+        runtime = self.make_runtime("first")
+        plan = dict(action="plan", task="delivery", objective="Check delivery window",
+                    priority=2, interval_min=1440)
+        result = runtime.execute("schedule_task", plan, "plan")
+        self.assertTrue(result.success, result.text)
+        runtime.acknowledge()
+        restarted = self.make_runtime(turns=3)
+        prompts = self.run_turns(restarted)
+        self.assertEqual(sum("Check delivery window" in p for p in prompts), 1)
+        player = self.make_runtime("third")
+        check = dict(action="checked", task="delivery", event=0,
+                     evidence="Parcel receipt visible", gain="2 parcels")
+        self.assertFalse(player.execute("schedule_task", dict(check, event=42), "bad").success)
+        player.acknowledge()
+        reply = player.execute("schedule_task", check, "checked")
+        self.assertTrue(reply.success, reply.text)
+        player.acknowledge()
+        self.assertTrue(player.execute("schedule_task", plan, "replan").success)
+        memory = player.context.game_memory
+        self.assertIn("2 parcels", memory.agenda.summary())
+        self.assertEqual(memory.agenda.reminder(), "")
+        with patch("time.time", return_value=time.time() + 86401):
+            self.assertIn("Check delivery window", memory.agenda.reminder())
+
+    def test_blocked_task_waits_for_evidence_even_across_deadlines(self):
+        self.enterContext(patch.dict("os.environ", {"VISTA_MEMORY_DIR": str(self.root / "memory")}))
+        runtime = self.make_runtime()
+        agenda = runtime.context.game_memory.agenda
+        agenda.update(dict(action="plan", task="gate", objective="Open dock", interval_min=60))
+        receipt = dict(action="blocked", task="gate", event=0, evidence="Level too low",
+                       watch=[{"key": "hero/level", "at_least": 40}, {"key": "asset:pass", "was": "0"}])
+        result = runtime.execute("schedule_task", receipt, "block")
+        self.assertTrue(result.success, result.text)
+        with patch("time.time", return_value=time.time() + 90000):
+            second = self.make_runtime("later")
+            memory = second.context.game_memory
+            self.assertIn("BLOCKED", memory.agenda.summary())
+            row = dict(topic="Hero", field="level", value="39", event=0, evidence="Level counter", state="snapshot")
+            memory.record_fact(row)
+            memory.record_fact(dict(row, state="unknown", value=""))
+            memory.observe(dict(item="Pass", binding="bound", amount=0, event=0, facts="Empty"))
+            self.assertFalse(memory.agenda.reminder())
+            memory.record_fact(dict(row, value="40"))
+            self.assertIn("Open dock", memory.agenda.reminder())
+            self.assertNotIn("BLOCKED", memory.agenda.summary())
+
+    def test_trade_needs_ordered_evidence_and_a_matching_settlement_delta(self):
+        self.enterContext(patch.dict("os.environ", {"VISTA_MEMORY_DIR": str(self.root / "memory")}))
+        player = self.make_runtime(turns=6)
+        lot = dict(lot="pier-47", item="linen", quantity=2, event=0, evidence="Linen stack visible")
+        def call(tool, **kw):
+            result = player.execute(tool, kw, str(time.monotonic_ns()))
+            player.acknowledge()
+            return result
+        def trade(stage, **kw):
+            return call("record_trade", **{**lot, "stage": stage, **kw})
+        self.assertFalse(trade("sold").success)
+        self.assertTrue(trade("acquired").success)
+        self.assertTrue(trade("tradable", evidence="Eligible for sale").success)
+        self.assertFalse(trade("listed").success)
+        price = dict(currency="coin", amount=30, evidence="Recent sale confirmed")
+        self.assertTrue(trade("priced", **price).success)
+        self.assertFalse(trade("listed", **price).success)
+        def advance():
+            self.assertTrue(call("wait").success)
+            player.begin_turn(player.prepare_input(Phase.STEP))
+            lot["event"] += 1
+        advance()
+        self.assertTrue(trade("listed", **price).success)
+        self.assertFalse(trade("sold", **price).success)
+        advance()
+        self.assertFalse(trade("income_verified", **price).success)
+        self.assertTrue(trade("sold", **price).success)
+        stack = dict(item="coin", kind="currency", binding="ordinary", facts="Wallet visible")
+        self.assertTrue(call("record_asset", event=2, amount=20, **stack).success)
+        advance()
+        payout = dict(currency="coin", amount=27, event=3, evidence="Payout receipt 27 net")
+        self.assertFalse(trade("settled", **dict(payout, amount=50)).success)
+        self.assertTrue(trade("settled", **payout).success)
+        self.assertFalse(trade("income_verified", before_event=2, **payout).success)
+        self.assertTrue(call("record_asset", event=3, amount=47, **stack).success)
+        verified = trade("income_verified", before_event=2, **payout)
+        self.assertTrue(verified.success, verified.text)
+        restarted = self.make_runtime("later")
+        self.assertIn("income_verified", restarted.context.game_memory.agenda.summary())
+
+    def test_visible_reset_and_early_unlock_can_both_trigger_recheck(self):
+        runtime = self.make_runtime()
+        memory = runtime.context.game_memory
+        agenda = memory.agenda
+        agenda.update(dict(action="plan", task="window", objective="Review remaining uses", interval_min=1440))
+        agenda.update(dict(action="plan", task="access", objective="Check license", interval_min=10080))
+        agenda.update(dict(action="checked", task="window", event=0,
+                           evidence="Resets in 42 minutes", next_in_min=42))
+        agenda.update(dict(action="checked", task="access", event=0,
+                           evidence="Rank badge currently 3", watch=[dict(key="hero/rank", was="3")]))
+        self.assertFalse(agenda.reminder())
+        memory.record_fact(dict(topic="Hero", field="rank", state="snapshot", value="4",
+                                event=1, evidence="Rank badge 4"))
+        self.assertIn("Check license", agenda.reminder())
+        with patch("time.time", return_value=time.time() + 43 * 60):
+            self.assertIn("Review remaining uses", agenda.reminder())
+
+    def test_auditor_and_player_share_schedule_and_late_plans_cannot_unblock(self):
+        self.enterContext(patch.dict("os.environ", {"VISTA_MEMORY_DIR": str(self.root / "memory")}))
+        self.persistent.write_text("Check harbor daily.")
+        runtime = self.make_runtime()
+        agenda = runtime.context.game_memory.agenda
+        plan = dict(task="harbor", objective="Check harbor", interval_min=1440, priority=1)
+        review = {"schedules": [plan, {}], "directives": [
+            {"objective": "Visit dock", "task": "harbor"}, {"objective": "Finish route"}]}
+        with (
+            patch.object(auditor, "load_provider_env", return_value=("https://example.invalid", "test")),
+            patch.object(auditor, "capture_audit_images", return_value=[("full_screen", b"test")]),
+            patch.object(auditor, "call_dsh_headless", return_value=(json.dumps(review), {})) as dsh,
+        ):
+            auditor.run_audit_once(self.root / "active", goal_text=GOAL, dry_run=True)
+            self.assertEqual(agenda.summary(), "")
+            auditor.run_audit_once(self.root / "active", goal_text=GOAL)
+            self.assertIn("Check harbor", agenda.summary())
+            agenda.update(dict(action="blocked", task="harbor", event=0, evidence="No license",
+                               watch=[dict(key="dock/permit", was="none")]))
+            review["directives"][0]["objective"] = "Retry dock"
+            dsh.return_value = (json.dumps(review), {})
+            applied = auditor.run_audit_once(self.root / "active", goal_text=GOAL)
+            self.assertIn("BLOCKED", dsh.call_args.args[4])
+            self.assertNotIn("Retry dock", applied["instruction"])
+            self.assertNotIn("Visit dock", applied["instruction"])
+            self.assertIn("BLOCKED", agenda.summary())
+
+    def test_checked_receipt_closes_only_linked_observation(self):
+        runtime = self.make_runtime()
+        ledger = runtime.context.audit_todos
+        agenda = runtime.context.game_memory.agenda
+        for key in ("dock", "route"):
+            agenda.update(dict(action="plan", task=key, objective="Check " + key, interval_min=60))
+        ledger.publish("review", ["Inspect dock", "Acquire pass"], kinds=["observation", "outcome"],
+                       tasks=["dock", "route"], snapshot=[])
+        for key in ("dock", "route"):
+            result = runtime.execute("schedule_task", dict(action="checked", task=key,
+                event=0, evidence="Harbor access confirmed"), key)
+            self.assertTrue(result.success, result.text)
+            runtime.acknowledge()
+        self.assertEqual([row["status"] for row in ledger.read()], ["verified", "open"])
 
     def test_startup_seeds_both_copies_and_delivers_initial_prompt(self) -> None:
         self.persistent.write_text(SEED + "\n", encoding="utf-8")

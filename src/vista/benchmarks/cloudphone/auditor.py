@@ -473,7 +473,15 @@ Return only one valid JSON object with exactly these fields:
   corrections in "stale_or_wrong_guide_claims" instead). Only return a full
   replacement GUIDE.md string (strictly <= {MAX_GUIDE_CHARS} chars) if GUIDE.md
   is severely corrupted and needs complete rewriting. Keep reasoning concise.
-- "directives": 1-3 objects in priority order. Each contains "objective" (one
+- "schedules": up to four NEW recurring checks from PLAYBOOK or observed mechanics,
+  or []. Each has task (stable key without spaces, scoped by character), objective,
+  priority (1 highest to 9) and interval_min (1440 daily, 10080 weekly). Reuse keys.
+  Review DUE work, blockers, newly unlocked features and outstanding lots. A new
+  level warrants an eligibility check, never automatic permission. Never propose
+  BLOCKED or not-yet-due work. Watch for changed conditions on other screens.
+  Separate listing, actual sale, settlement and verified wallet gain.
+- "directives": 1-3 objects in priority order. Include "task" for a scheduled
+  objective using its exact key. Each contains "objective" (one
   concrete outcome with any ID and gain tags first), "next" (one visible step),
   "verify" (observable completion), "kind" ("outcome" or "observation"),
   "decision" ("aligned", "conflict" or "uncertain"), "spends" (boolean),
@@ -516,7 +524,7 @@ def _normalize_result(value: dict[str, Any]) -> dict[str, Any]:
             item = item.get("objective")
             if not isinstance(item, str) or not item.strip():
                 item = check.get("observe")
-                check = {"kind": "observation", "decision": check.get("decision")}
+                check = {"kind": "observation", "decision": check.get("decision"), "task": check.get("task")}
             if isinstance(item, str) and item.strip():
                 for key, label in (("next", "Next"), ("verify", "Verify")):
                     detail = check.get(key)
@@ -533,6 +541,7 @@ def _normalize_result(value: dict[str, Any]) -> dict[str, Any]:
         "updated_guide": (guide.strip() or None) if guide is not None else None,
         "directives": [f"{index}. {action}" for index, action in enumerate(actions, 1)],
         "policy_checks": checks,
+        "schedules": value["schedules"][:4] if isinstance(value.get("schedules"), list) else [],
     }
 
 
@@ -878,13 +887,18 @@ def _next_audit_ns() -> int:
         return _last_audit_ns
 
 
-def _proposals(normalized: dict[str, Any], book: str) -> list[tuple[str, str]]:
+def _proposals(normalized: dict[str, Any], book: str,
+               unavailable: set[str] | None = None) -> list[tuple[str, str, str]]:
     """Select goals, never execution permissions. No classification from prose."""
     accepted = []
     checks = normalized.get("policy_checks") or []
     for index, action in enumerate(normalized["directives"]):
         check = checks[index] if index < len(checks) else {}
         decision = check.get("decision")
+        key = check.get("task")
+        task = key.strip().casefold() if isinstance(key, str) else ""
+        if unavailable and task in unavailable:
+            continue
         if decision == "conflict":
             continue
         kind = check.get("kind")
@@ -907,12 +921,12 @@ def _proposals(normalized: dict[str, Any], book: str) -> list[tuple[str, str]]:
                     continue
                 action = f"{index + 1}. " + " ".join(alternative.split())
                 kind = "observation"
-        accepted.append((action, kind))
+        accepted.append((action, kind, task))
     return accepted
 
 
 def checked_directives(normalized: dict[str, Any], book: str) -> list[str]:
-    return [text for text, _ in _proposals(normalized, book)]
+    return [text for text, _, _ in _proposals(normalized, book)]
 
 
 def apply_audit_result(
@@ -926,7 +940,18 @@ def apply_audit_result(
     """Archive the result, publish any valid guide correction, and enqueue the review."""
     normalized = _normalize_result(result)
     book = Playbook.for_run(run_dir, playbook_path).read() or ""
-    proposals = _proposals(normalized, book)
+    ledger = AuditTodoLedger(run_dir / "run/artifacts")
+    plans = []
+    unavailable = None
+    if not dry_run and (memory := GameMemory.configured(run_dir.name)):
+        for plan in normalized["schedules"]:
+            if isinstance(plan, dict):
+                try:
+                    plans.append(memory.agenda.update({**plan, "action": "plan"}))
+                except ValueError as exc:
+                    plans.append(str(exc))
+        unavailable = memory.agenda.reconcile(ledger)
+    proposals = _proposals(normalized, book, unavailable)
     if len(proposals) != len(normalized["directives"]) or any(
             check.get("decision") in ("conflict", "uncertain") or check.get("spends") is True
             for check in normalized["policy_checks"]):
@@ -934,7 +959,6 @@ def apply_audit_result(
         normalized["stale_or_wrong_guide_claims"] = []
         normalized["updated_guide"] = None
     snapshot = result.get("audit_todo_receipts")
-    ledger = AuditTodoLedger(run_dir / "run/artifacts")
     late = []
     if snapshot is not None:
         sampled = {item["id"]: item["updated_at"] for item in snapshot}
@@ -985,12 +1009,13 @@ def apply_audit_result(
         lines.append(f"GUIDE.md corrections (update GUIDE.md accordingly): {claims_summary}")
     todos = []
     if audit_id is None:
-        lines.extend(text for text, _ in proposals)
+        lines.extend(text for text, _, _ in proposals)
     else:
-        directives = [text.split(". ", 1)[1] for text, _ in proposals]
+        directives = [text.split(". ", 1)[1] for text, _, _ in proposals]
         if directives:
             todos = ledger.publish(audit_id, directives, snapshot=snapshot,
-                                   kinds=[kind for _, kind in proposals])
+                                   kinds=[kind for _, kind, _ in proposals],
+                                   tasks=[key for _, _, key in proposals])
         for todo in todos:
             gate = f' (wait for {todo["after"]})' if todo.get("after") else ""
             lines.append(f'{todo["priority"]}. [{todo["id"]}] {proposal_text(todo)}{gate}')
@@ -1037,6 +1062,7 @@ def apply_audit_result(
         "published_directives": [t["text"] for t in published],
         "published_todo_ids": [t["id"] for t in published],
         "verified_receipts": receipts,
+        "schedule_results": plans,
     }
     if audit_path:
         atomic_write_text(audit_path, json.dumps({**result, **publication}, ensure_ascii=False,

@@ -10,6 +10,8 @@ import zlib
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from .agenda import Agenda
+
 ASSET_TOOL = {
     "name": "record_asset",
     "description": (
@@ -148,6 +150,7 @@ class GameMemory:
                     UNIQUE(topic,field,run,source,event,state,value));
                 CREATE INDEX IF NOT EXISTS by_fact ON facts(topic,field,state,saved DESC);
             """)
+        self.agenda = Agenda(self)
 
     @classmethod
     def configured(cls, run: str):
@@ -205,9 +208,12 @@ class GameMemory:
         if bool(value) == (row["state"] == "unknown"):
             raise ValueError("Provide visible evidence and a value only for observations.")
         with self.db() as db:
-            db.execute("INSERT OR IGNORE INTO facts VALUES(?,?,?,?,?,?,?,?,?)",
+            inserted = db.execute("INSERT OR IGNORE INTO facts VALUES(?,?,?,?,?,?,?,?,?)",
                        (topic.casefold(), field.casefold(), row["state"], value, evidence,
                         self.run, source, row["event"], time.time()))
+            if inserted.rowcount and row["state"] != "unknown" and source == "event":
+                return self.agenda.signal(db, f"{topic}/{field}", value)
+            return ""
 
     def facts(self, query: str = "", budget: int = 1800) -> str:
         """Project immutable evidence. A current-state question never retracts a discovery."""
@@ -242,6 +248,7 @@ class GameMemory:
             db.execute("INSERT OR REPLACE INTO assets VALUES(?,?,?,?,?)",
                        (row["item"].casefold().strip(), row["binding"], self.run,
                         row["event"], json.dumps(row, ensure_ascii=False)))
+            return self.agenda.signal(db, "asset:" + row["item"].strip(), str(row["amount"]))
 
     def check_spend(self, plan: dict, event: int, book: str) -> str:
         if plan["event"] != event:
@@ -321,4 +328,4 @@ class GameMemory:
         return "\n".join(filter(None, (
             "Prior evidence outranks unchecked notes. Recheck mutable values and conflicts.",
             evidence, "Working hypotheses:", bounded(notes, max(3500, 5500 - len(evidence.encode()))),
-            self.brief(), bounded(self.assets(), 1600))))
+            self.brief(), bounded(self.assets(), 1600), bounded(self.agenda.summary(compact=True), 2900))))

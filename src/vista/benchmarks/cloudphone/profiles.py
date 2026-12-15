@@ -37,6 +37,8 @@ VISTA_TOOLS = (
     "read_guide",
     "record_asset",
     "record_fact",
+    "schedule_task",
+    "record_trade",
     "read_playbook",
     "write_guide",
     "read_working",
@@ -373,6 +375,13 @@ def system_prompt(
                 "cloud-phone client."
             ),
             PLAYBOOK_POLICY,
+            "Use schedule_task to plan recurring PLAYBOOK goals and report checked or blocked "
+            "with live evidence. DUE means check at a safe break. Never retry BLOCKED work. "
+            "When level, eligibility or resources become visible or change, use record_fact "
+            "with the exact watched topic/field and raw value or record_asset for asset:item. "
+            "A changed condition permits rechecking only. Report audit outcomes separately. "
+            "Use record_trade per lot and stage. Check existing listings, price evidence, "
+            "settlement and wallet delta separately. Never guess pricing or trade permission.",
             "Include topic on tap/long_press when opening or switching features. "
             "On first entry, material changes or contradictions use record_fact with the exact "
             "feature label. Separate durable discoveries from counts, eligibility and settlements. "

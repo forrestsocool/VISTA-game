@@ -63,6 +63,7 @@ class AuditTodo(TypedDict):
     measurements: NotRequired[list[dict[str, object]]]
     proposed_by: NotRequired[str]
     kind: NotRequired[str]
+    task: NotRequired[str]
 
 
 def measurements(evidence: str) -> list[dict[str, object]]:
@@ -116,13 +117,14 @@ def focus_todo(items: Sequence[AuditTodo]) -> AuditTodo | None:
 
 
 def proposal_text(item: AuditTodo) -> str:
+    prefix = f'[schedule {item["task"]}] ' if item.get("task") else ""
     if item.get("checkpoint"):
         return item["text"]
     if item.get("kind") == "observation":
-        return f'{item["text"]} (Read only)'
+        return f'{prefix}{item["text"]} (Read only)'
     if item.get("kind") == "outcome":
-        return f'{item["text"]} (Goal only, no spending authority)'
-    return f'{item["text"]} (Free steps only from this unverified proposal)'
+        return f'{prefix}{item["text"]} (Goal only, no spending authority)'
+    return f'{prefix}{item["text"]} (Free steps only from this unverified proposal)'
 
 
 def format_active_todos(items: Sequence[AuditTodo], *, reminder: bool = False) -> str:
@@ -251,6 +253,7 @@ class AuditTodoLedger:
 
     def publish(self, audit_id: str, directives: Sequence[str], *,
                 kinds: Sequence[str] | None = None,
+                tasks: Sequence[str] | None = None,
                 snapshot: Sequence[AuditTodo] | None = None) -> list[AuditTodo]:
         if not 1 <= len(directives) <= 5:
             raise ValueError("An audit must have 1–5 directives.")
@@ -269,6 +272,7 @@ class AuditTodoLedger:
                     "audit_id": audit_id,
                     "proposed_by": audit_id,
                     "kind": kinds[priority - 1] if kinds else "unspecified",
+                    **({"task": tasks[priority - 1]} if tasks and tasks[priority - 1] else {}),
                     "priority": priority,
                     "text": text,
                     "status": "open",
@@ -291,6 +295,9 @@ class AuditTodoLedger:
                     if not match:
                         continue
                     dependency, ref, text = match.groups()
+                    if new.get("task") and any(t.get("task") == new["task"] and t["id"] != ref
+                                               for t in [*unfinished.values(), *queue]):
+                        continue
                     if re.match(r"^\[(?:after )?A\d+-\d+\]", text):
                         continue
                     if dependency:
@@ -311,6 +318,8 @@ class AuditTodoLedger:
                         if ref not in seen or ref not in unfinished:
                             continue
                         current = unfinished[ref]
+                        if new.get("task") and current.get("task", new["task"]) != new["task"]:
+                            continue
                         if (new["kind"] != "unspecified" and current.get("kind", "unspecified") != "unspecified"
                                 and current["kind"] != new["kind"]):
                             continue
@@ -325,6 +334,8 @@ class AuditTodoLedger:
                             tag = f'[gain:{current["gain"]}] ' if current.get("gain") else ""
                             current["text"] = tag + text
                             current["proposed_by"] = audit_id
+                            if new.get("task"):
+                                current["task"] = new["task"]
                             if current.get("kind", "unspecified") == "unspecified":
                                 current["kind"] = new["kind"]
                         queue.append(unfinished.pop(ref))
@@ -332,7 +343,7 @@ class AuditTodoLedger:
                     new["text"] = (f"[gain:{gain[1]}] " if gain else "") + text
                     if any(t["text"] == new["text"] for t in [*unfinished.values(), *queue]):
                         continue
-                    if new["kind"] == "observation" and any(
+                    if new["kind"] == "observation" and not new.get("task") and any(
                         t["status"] == "verified" and t["text"] == new["text"] for t in items
                     ):
                         continue

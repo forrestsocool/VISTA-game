@@ -118,6 +118,7 @@ def play_loop(
     focus_goal = ""
     remind_interval = _todo_remind_interval()
     last_todo_check = 0
+    next_schedule_check = 0
     wait_streak = 0
     remind_after_wait = False
     step_started = time.monotonic()
@@ -255,6 +256,14 @@ def play_loop(
                     control_redirects.append(format_active_todos([focus] if turns else items, reminder=bool(turns)))
                 last_todo_check = turns
                 remind_after_wait = False
+            if (not control_redirects and not focus_goal and turns >= next_schedule_check
+                    and (memory := getattr(runtime.context, "game_memory", None))):
+                next_schedule_check = turns + 12
+                try:
+                    if due := memory.agenda.reminder():
+                        control_redirects.append(due)
+                except OSError:
+                    pass  # A busy archive must not terminate the current action loop.
             if control_redirects and getattr(runtime.context, "game_memory", None):
                 if history := runtime.context.recall("\n".join(control_redirects)):
                     control_redirects.append(history)

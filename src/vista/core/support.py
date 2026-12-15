@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING, Any
 
 from vista.core.audit_todos import AuditTodoLedger, format_active_todos
 from vista.core.dispatcher import GameToolDispatcher
+from vista.core.agenda import TASK_TOOL
+from vista.core.trades import TRADE_TOOL, record_trade
 from vista.core.game_memory import ASSET_TOOL, FACT_TOOL, GameMemory
 from vista.core.playbook import PLAYBOOK_NAME, Playbook, persistent_playbook_path
 from vista.core.session import (
@@ -719,18 +721,33 @@ class TaskContext(SessionController):
             raise ValueError("The context port does not execute environment actions")
 
     def _memory_reply(self, name: str, arguments: Any) -> ToolReply:
+        if name in ("schedule_task", "record_trade"):
+            if not self.game_memory:
+                return ToolReply("No game memory.", success=False)
+            if arguments.get("action") not in ("plan", "list") and (
+                    not self._current_ref or arguments.get("event") != self._current_ref[0]):
+                return ToolReply("Use the current screenshot event.", success=False)
+            try:
+                if name == "record_trade":
+                    return ToolReply(record_trade(self.game_memory, arguments))
+                response = self.game_memory.agenda.update(arguments)
+                if arguments["action"] in ("checked", "blocked") and self.audit_todos:
+                    self.game_memory.agenda.reconcile(self.audit_todos)
+                return ToolReply(response)
+            except (OSError, ValueError) as exc:
+                return ToolReply(str(exc), success=False)
         if name in ("record_asset", "record_fact"):
             if (not self.game_memory or not self._current_ref
                     or arguments["event"] != self._current_ref[0]):
                 return ToolReply("Use only the current screenshot event.", success=False)
             try:
                 if name == "record_fact":
-                    self.game_memory.record_fact(arguments)
-                    return ToolReply(self.game_memory.facts(arguments["topic"], 1024))
-                self.game_memory.observe(arguments)
+                    wake = self.game_memory.record_fact(arguments)
+                    return ToolReply(self.game_memory.facts(arguments["topic"], 1024) + wake)
+                wake = self.game_memory.observe(arguments)
             except (OSError, ValueError) as exc:
                 return ToolReply(str(exc), success=False)
-            return ToolReply("Asset observation recorded." + self.recall(arguments["item"], label=True))
+            return ToolReply("Asset observation recorded." + wake + self.recall(arguments["item"], label=True))
         refs = []
         if (
             name == "update_audit_todo"
@@ -897,7 +914,7 @@ class TaskContext(SessionController):
         definitions = build_tools(
             self.display_size, include_compact_checkpoint=self.backend == "codex"
         )
-        for original in (*definitions, UPDATE_AUDIT_TODO_TOOL, ASSET_TOOL, FACT_TOOL):
+        for original in (*definitions, UPDATE_AUDIT_TODO_TOOL, ASSET_TOOL, FACT_TOOL, TASK_TOOL, TRADE_TOOL):
             definition = copy.deepcopy(original)
             name = definition["name"]
             if name == "play":
@@ -985,7 +1002,8 @@ class TaskContext(SessionController):
             effect = (
                 Effect.MEMORY
                 if name.startswith("write_")
-                or name in {"save_compact_checkpoint", "update_audit_todo", "record_asset", "record_fact"}
+                or name in {"save_compact_checkpoint", "update_audit_todo", "record_asset",
+                            "record_fact", "schedule_task", "record_trade"}
                 else Effect.NONE
             )
             bindings.append(
