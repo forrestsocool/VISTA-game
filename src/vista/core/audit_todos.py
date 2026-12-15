@@ -234,21 +234,29 @@ class AuditTodoLedger:
                     raise
                 time.sleep(0.025)
 
-    def ensure_checkpoint(self, text: str, objective: str) -> None:
+    def ensure_checkpoint(self, text: str, objective: str, *, task: str = "", due: float = 0) -> None:
         """Queue a sensor-triggered recheck without replacing a strategic review."""
         with self._locked() as (staging, owner):
             items = self.read()
-            if any(objective in item["text"] and (item["status"] in ACTIVE_STATUSES
+            if task:
+                if len(active_todos(items)) >= 6 or any(
+                    item.get("task") == task and (item["status"] in ACTIVE_STATUSES
+                        or item["updated_at"] >= due) for item in items
+                ):
+                    return
+            elif any(objective in item["text"] and (item["status"] in ACTIVE_STATUSES
                    or item["status"] == "verified") for item in items):
                 return
             now = time.time()
             latest = items[-1]["audit_id"] if items else "checkpoint"
             checkpoint = AuditTodo(
-                id=f"A0-{1 + sum(bool(t.get('checkpoint')) for t in items)}",
+                id=f"A0-{1 + max((int(t['id'][3:]) for t in items if t['id'].startswith('A0-')), default=0)}",
                 audit_id=latest, priority=0, text=text,
                 status="open", defer_count=0, max_defers=_DEFAULT_MAX_DEFERS,
                 evidence="", created_at=now, updated_at=now, checkpoint=True,
             )
+            if task:
+                checkpoint.update(task=task, kind="observation")
             self._write(items + [checkpoint], staging, owner)
 
     def publish(self, audit_id: str, directives: Sequence[str], *,

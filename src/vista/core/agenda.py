@@ -28,7 +28,8 @@ TASK_TOOL = {
                     "was": {"type": "string", "minLength": 1, "maxLength": 140},
                     "at_least": {"type": "integer", "minimum": 0},
                 }}},
-            "task": {"type": "string", "minLength": 1, "maxLength": 64},
+            "task": {"type": "string", "minLength": 1, "maxLength": 64,
+                     "description": "Copy the exact task key in brackets. Use action=list if unsure."},
             "objective": {"type": "string", "minLength": 3, "maxLength": 200},
             "priority": {"type": "integer", "minimum": 1, "maximum": 9},
             "interval_min": {"type": "integer", "minimum": 15, "maximum": 525600},
@@ -62,32 +63,39 @@ class Agenda:
         if request.get("action") == "list":
             return self.summary() or "No scheduled checks or trades."
         task = request.get("task")
-        if not isinstance(task, str) or not re.fullmatch(r"[\w.-]{1,64}", task):
-            raise ValueError("Use a stable task key without spaces.")
-        task = task.casefold()
+        task = task.strip().casefold() if isinstance(task, str) else ""
+        title = request.get("objective")
+        title = " ".join(title.split()) if isinstance(title, str) else ""
         now = time.time()
         with self.memory.db() as db:
             db.execute("BEGIN IMMEDIATE")
             db.row_factory = sqlite3.Row
             row = db.execute("SELECT * FROM schedule WHERE task=?", (task,)).fetchone()
+            # Only the full unique objective can recover a renamed key.
+            if not row and title:
+                row = db.execute("SELECT * FROM schedule WHERE objective=?", (title,)).fetchone()
+                if row:
+                    task = row["task"]
             if request.get("action") == "plan":
                 if row:
                     return f"Already scheduled {task}. Existing timing retained."
-                title = request.get("objective")
+                if not re.fullmatch(r"[\w.-]{1,64}", task):
+                    raise ValueError("Use a stable task key without spaces.")
                 priority, minutes = request.get("priority", 5), request.get("interval_min")
-                if (not isinstance(title, str) or not 3 <= len(title.strip()) <= 200
+                if (not 3 <= len(title) <= 200
                         or type(priority) is not int or not 1 <= priority <= 9
                         or type(minutes) is not int or not 15 <= minutes <= 525600):
                     raise ValueError("Provide objective, priority 1-9 and interval_min 15-525600.")
                 if db.execute("SELECT count(*) FROM schedule").fetchone()[0] >= 32:
                     raise ValueError("Schedule full. Reuse existing tasks.")
-                db.execute("""INSERT OR IGNORE INTO schedule
+                db.execute("""INSERT INTO schedule
                     (task,objective,priority,minutes,due) VALUES(?,?,?,?,?)""",
-                    (task, " ".join(title.split()), priority, minutes, now))
-                return self.summary_row(db.execute("SELECT * FROM schedule WHERE objective=?",
-                                                   (" ".join(title.split()),)).fetchone(), now)
+                    (task, title, priority, minutes, now))
+                return self.summary_row(db.execute("SELECT * FROM schedule WHERE task=?",
+                                                   (task,)).fetchone(), now)
             if not row:
-                raise ValueError("Plan this task first.")
+                keys = ", ".join(r[0] for r in db.execute("SELECT task FROM schedule LIMIT 12"))
+                raise ValueError(f"Copy an existing task key ({keys}) or plan a new check first.")
             event, evidence = request.get("event"), request.get("evidence", "").strip()
             if type(event) is not int or len(evidence) < 6:
                 raise ValueError("Give an event and observable completion evidence.")
@@ -160,7 +168,7 @@ class Agenda:
                 tasks = tasks.encode()[:1800].decode(errors="ignore")
             return "\n".join(filter(None, (tasks, trades)))
 
-    def reconcile(self, ledger):
+    def reconcile(self, ledger, *, promote=False):
         """Match by exact key. A schedule receipt can close only a same-run observation."""
         with self.memory.db() as db:
             db.row_factory = sqlite3.Row
@@ -179,6 +187,16 @@ class Agenda:
                   and row["run"] == self.memory.run and row["checked"] >= item["created_at"]):
                 ledger.update(dict(todo_id=item["id"], status="verified",
                                    evidence=f'event {row["event"]} · {row["evidence"]}'))
+        if promote:
+            urgent = [r for r in rows.values() if r["task"] in due and r["priority"] == 1]
+            if urgent:
+                top = min(urgent, key=lambda r: r["due"])
+                key = top["task"]
+                ledger.ensure_checkpoint(
+                    f'[schedule {key}] {top["objective"]} At next safe break, verify eligibility. '
+                    f'Report schedule_task task="{key}" checked or blocked with evidence. '
+                    'No spending authority. A check alone proves no gain.',
+                    top["objective"], task=key, due=top["due"])
         return set(rows) - due
 
     def reminder(self):

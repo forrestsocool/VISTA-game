@@ -232,6 +232,8 @@ def play_loop(
                     session.finished = True
                     runtime.stop("user_stop")
                     break
+            if not turns and ledger is not None and (memory := getattr(runtime.context, "game_memory", None)):
+                memory.agenda.reconcile(ledger, promote=True)
             if not control_redirects and (
                 audit_controls
                 or not turns

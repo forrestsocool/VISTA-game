@@ -262,6 +262,25 @@ class PlaybookTests(unittest.TestCase):
             runtime.acknowledge()
         self.assertEqual([row["status"] for row in ledger.read()], ["verified", "open"])
 
+    def test_due_top_priority_keeps_a_slot_if_review_omits_it(self):
+        self.enterContext(patch.dict("os.environ", {"VISTA_MEMORY_DIR": str(self.root / "memory")}))
+        runtime = self.make_runtime()
+        agenda = runtime.context.game_memory.agenda
+        agenda.update(dict(action="plan", task="license", objective="Inspect remaining licenses",
+                           priority=1, interval_min=60))
+        ledger = runtime.context.audit_todos
+        for _ in range(2):
+            auditor.apply_audit_result(self.root / "active", {"directives": ["Other work"],
+                                        "audit_todo_receipts": ledger.read()})
+        self.assertEqual([t.get("task") for t in ledger.read()].count("license"), 1)
+        self.assertEqual(ledger.read()[0]["task"], "license")
+        reply = runtime.execute("schedule_task", dict(action="blocked", task="License (locked)",
+            objective="Inspect remaining licenses", event=0, evidence="No permit active",
+            watch=[dict(key="hero/permit", was="none")]), "locked")
+        self.assertTrue(reply.success, reply.text)
+        self.assertIn("[license BLOCKED]", agenda.summary())
+        self.assertEqual(ledger.read()[0]["status"], "blocked")
+
     def test_startup_seeds_both_copies_and_delivers_initial_prompt(self) -> None:
         self.persistent.write_text(SEED + "\n", encoding="utf-8")
         runtime = self.make_runtime()

@@ -950,7 +950,7 @@ def apply_audit_result(
                     plans.append(memory.agenda.update({**plan, "action": "plan"}))
                 except ValueError as exc:
                     plans.append(str(exc))
-        unavailable = memory.agenda.reconcile(ledger)
+        unavailable = memory.agenda.reconcile(ledger, promote=True)
     proposals = _proposals(normalized, book, unavailable)
     if len(proposals) != len(normalized["directives"]) or any(
             check.get("decision") in ("conflict", "uncertain") or check.get("spends") is True
