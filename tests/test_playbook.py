@@ -163,6 +163,131 @@ class PlaybookTests(unittest.TestCase):
             self.assertIn("Open dock", memory.agenda.reminder())
             self.assertNotIn("BLOCKED", memory.agenda.summary())
 
+    def test_market_review_requires_listing_sync_and_cannot_close_via_todo(self):
+        player = self.make_runtime()
+        agenda = player.context.game_memory.agenda
+        agenda.update(dict(action="plan", task="prices", objective="Compare current sale prices",
+                           interval_min=1440, priority=1, proof="reprice"))
+        agenda.reconcile(player.context.audit_todos, promote=True)
+        receipt = dict(action="checked", task="prices", event=0,
+                       evidence="Personal transaction history empty. Keep all listings.")
+        result = player.execute("schedule_task", receipt, "close")
+        self.assertFalse(result.success)
+        self.assertIn("sync_listings", result.text)
+        player.acknowledge()
+        result = player.execute("update_audit_todo", dict(todo_id="A0-1", status="verified",
+            evidence="event 0: personal history empty"), "bypass")
+        self.assertFalse(result.success)
+        self.assertIn("DUE", agenda.summary())
+        self.assertEqual(player.context.audit_todos.read()[0]["status"], "open")
+
+    def test_listing_snapshots_reconcile_changed_stacks_without_inventing_sales(self):
+        player = self.make_runtime(turns=8)
+        agenda = player.context.game_memory.agenda
+        agenda.update(dict(action="plan", task="offers", objective="Check offers", interval_min=180,
+                           proof="listings"))
+        stack = dict(lot="old", item="linen", quantity=19, amount=19, currency="coin", status="listed")
+        other = dict(stack, item="silk", lot="stable", quantity=1)
+        def sync(event, rows, total, market="default"):
+            result = player.execute("sync_listings", dict(event=event, rows=rows, total=total,
+                market=market, complete=len(rows) == total), str(time.monotonic_ns()))
+            player.acknowledge()
+            return result
+        def advance():
+            player.execute("wait", {}, str(time.monotonic_ns()))
+            player.acknowledge()
+            player.begin_turn(player.prepare_input(Phase.STEP))
+        self.assertFalse(sync(2, [stack], 1).success)
+        result = sync(0, [stack, other], 2)
+        self.assertTrue(result.success, result.text)
+        self.assertTrue(sync(0, [stack, other], 2).success)
+        self.assertFalse(sync(0, [], 0).success)
+        advance()
+        self.assertTrue(sync(1, [other], 2).success)
+        self.assertNotIn("unseen", agenda.summary())
+        check = dict(action="checked", task="offers", evidence="visible seller grid")
+        with self.assertRaises(ValueError):
+            agenda.update(dict(check, event=1))
+        advance()
+        pending = dict(stack, lot="new", quantity=20, amount=20, status="pending")
+        self.assertFalse(sync(2, [pending, dict(stack, item="silk")], 2).success)
+        self.assertNotIn("pending", agenda.summary())
+        self.assertTrue(sync(2, [other, pending], 2).success)
+        agenda.update(dict(check, event=2))
+        self.assertIn("x20 last seen pending", agenda.summary())
+        self.assertIn("x19 last seen unseen", agenda.summary())
+        self.assertNotIn("sold", agenda.summary())
+        self.assertTrue(sync(2, [], 0, market="different").success)
+        self.assertIn("x1 last seen listed", agenda.summary())
+
+    def test_repricing_needs_every_active_lots_market_unit_price(self):
+        self.enterContext(patch.dict("os.environ", {"VISTA_MEMORY_DIR": str(self.root / "memory")}))
+        player = self.make_runtime(turns=8)
+        agenda = player.context.game_memory.agenda
+        agenda.update(dict(action="plan", task="review", objective="Review offers",
+                           interval_min=1440, proof="reprice"))
+        def call(tool, **fields):
+            result = player.execute(tool, fields, str(time.monotonic_ns()))
+            player.acknowledge()
+            return result
+        def advance():
+            self.assertTrue(call("wait").success)
+            player.begin_turn(player.prepare_input(Phase.STEP))
+        row = dict(lot="one", item="linen +1", quantity=10, amount=25, currency="coin")
+        second = dict(row, lot="two", item="linen +2")
+        rows = [dict(x, status="listed") for x in (row, second)]
+        rows.append(dict(row, lot="waiting", status="pending"))
+        self.assertTrue(call("sync_listings", rows=rows, total=3, event=0, complete=True).success)
+        receipt = dict(action="checked", task="review", evidence="Read history, no sales")
+        self.assertFalse(call("schedule_task", event=0, **receipt).success)
+        advance()
+        quote = dict(stage="priced", source="market_last_sale", event=1, unit_price="2.50",
+                     evidence="Completed sale per unit 2.50", **row)
+        for bad in (dict(source="personal_history"), dict(source="asking"), dict(item="linen"),
+                    dict(currency="token"), dict(quantity=1), dict(unit_price="0")):
+            self.assertFalse(call("record_trade", **{**quote, **bad}).success)
+        result = call("record_trade", **quote)
+        self.assertTrue(result.success, result.text)
+        incomplete = call("schedule_task", event=1, **receipt)
+        self.assertFalse(incomplete.success)
+        self.assertIn("two", incomplete.text)
+        advance()
+        self.assertTrue(call("record_trade", **{**quote, **second, "event": 2}).success)
+        advance()
+        rows[0]["amount"] = 24
+        self.assertTrue(call("sync_listings", rows=rows, total=3, event=3, complete=True).success)
+        done = call("schedule_task", event=3, **dict(receipt, evidence="Both compared"))
+        self.assertTrue(done.success, done.text)
+        with patch("time.time", return_value=time.time() + 1801):
+            self.assertFalse(call("schedule_task", event=3, **receipt).success)
+        self.assertIn("2.50", agenda.summary())
+        self.assertEqual(agenda.summary().count("last seen listed"), 2)
+        restarted = self.make_runtime("later")
+        with self.assertRaises(ValueError):
+            restarted.context.game_memory.agenda.update(dict(receipt, event=0))
+
+    def test_upgrade_legacy_price_task_and_retry_without_false_completion(self):
+        player = self.make_runtime(turns=3)
+        agenda = player.context.game_memory.agenda
+        plan = dict(action="plan", task="compare", objective="Review market prices",
+                    priority=1, interval_min=1440)
+        agenda.update(plan)
+        agenda.update(dict(action="checked", task="compare", event=0, evidence="No personal trades"))
+        agenda.update(dict(plan, proof="reprice"))
+        self.assertIn("proof=reprice", agenda.summary())
+        self.assertIn("DUE", agenda.summary())
+        agenda.reconcile(player.context.audit_todos, promote=True)
+        player.execute("wait", {}, "wait")
+        player.acknowledge()
+        player.begin_turn(player.prepare_input(Phase.STEP))
+        result = player.execute("schedule_task", dict(action="retry", task="compare", event=1,
+            evidence="Market detail is offline"), "retry")
+        self.assertTrue(result.success, result.text)
+        self.assertIn("INCOMPLETE", agenda.summary())
+        self.assertEqual(player.context.audit_todos.read()[0]["status"], "blocked")
+        with patch("time.time", return_value=time.time() + 1801):
+            self.assertIn("DUE", agenda.summary())
+
     def test_trade_needs_ordered_evidence_and_a_matching_settlement_delta(self):
         self.enterContext(patch.dict("os.environ", {"VISTA_MEMORY_DIR": str(self.root / "memory")}))
         player = self.make_runtime(turns=6)
@@ -178,7 +303,8 @@ class PlaybookTests(unittest.TestCase):
         self.assertTrue(trade("tradable", evidence="Eligible for sale").success)
         self.assertFalse(trade("listed").success)
         price = dict(currency="coin", amount=30, evidence="Recent sale confirmed")
-        self.assertTrue(trade("priced", **price).success)
+        self.assertFalse(trade("priced", **price).success)
+        self.assertTrue(trade("priced", source="market_last_sale", unit_price="15", **price).success)
         self.assertFalse(trade("listed", **price).success)
         def advance():
             self.assertTrue(call("wait").success)

@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 from vista.core.audit_todos import AuditTodoLedger, format_active_todos
 from vista.core.dispatcher import GameToolDispatcher
 from vista.core.agenda import TASK_TOOL
-from vista.core.trades import TRADE_TOOL, record_trade
+from vista.core.trades import LISTINGS_TOOL, TRADE_TOOL, record_trade, sync_listings
 from vista.core.game_memory import ASSET_TOOL, FACT_TOOL, GameMemory
 from vista.core.playbook import PLAYBOOK_NAME, Playbook, persistent_playbook_path
 from vista.core.session import (
@@ -721,18 +721,20 @@ class TaskContext(SessionController):
             raise ValueError("The context port does not execute environment actions")
 
     def _memory_reply(self, name: str, arguments: Any) -> ToolReply:
-        if name in ("schedule_task", "record_trade"):
+        if name in ("schedule_task", "record_trade", "sync_listings"):
             if not self.game_memory:
                 return ToolReply("No game memory.", success=False)
             if arguments.get("action") not in ("plan", "list") and (
                     not self._current_ref or arguments.get("event") != self._current_ref[0]):
                 return ToolReply("Use the current screenshot event.", success=False)
             try:
+                if name == "sync_listings":
+                    return ToolReply(sync_listings(self.game_memory, arguments))
                 if name == "record_trade":
                     return ToolReply(record_trade(self.game_memory, arguments))
                 response = self.game_memory.agenda.update(arguments)
-                if arguments["action"] in ("checked", "blocked") and self.audit_todos:
-                    self.game_memory.agenda.reconcile(self.audit_todos)
+                if arguments["action"] in ("checked", "blocked", "retry") and self.audit_todos:
+                    self.game_memory.agenda.reconcile(self.audit_todos, promote=True)
                 return ToolReply(response)
             except (OSError, ValueError) as exc:
                 return ToolReply(str(exc), success=False)
@@ -749,6 +751,14 @@ class TaskContext(SessionController):
                 return ToolReply(str(exc), success=False)
             return ToolReply("Asset observation recorded." + wake + self.recall(arguments["item"], label=True))
         refs = []
+        if (name == "update_audit_todo" and arguments.get("status") == "verified"
+                and self.game_memory and self.audit_todos):
+            item = next((t for t in self.audit_todos.read()
+                         if t["id"] == arguments.get("todo_id")), None)
+            if (item and (task := item.get("task"))
+                    and self.game_memory.agenda.needs_market_receipt(task, item["created_at"])):
+                return ToolReply(canonical({"ok": False, "error":
+                    f"Complete schedule_task {task} with structured market evidence first."}), success=False)
         if (
             name == "update_audit_todo"
             and arguments.get("status") == "verified"
@@ -914,7 +924,8 @@ class TaskContext(SessionController):
         definitions = build_tools(
             self.display_size, include_compact_checkpoint=self.backend == "codex"
         )
-        for original in (*definitions, UPDATE_AUDIT_TODO_TOOL, ASSET_TOOL, FACT_TOOL, TASK_TOOL, TRADE_TOOL):
+        for original in (*definitions, UPDATE_AUDIT_TODO_TOOL, ASSET_TOOL, FACT_TOOL, TASK_TOOL,
+                         TRADE_TOOL, LISTINGS_TOOL):
             definition = copy.deepcopy(original)
             name = definition["name"]
             if name == "play":
@@ -1003,7 +1014,7 @@ class TaskContext(SessionController):
                 Effect.MEMORY
                 if name.startswith("write_")
                 or name in {"save_compact_checkpoint", "update_audit_todo", "record_asset",
-                            "record_fact", "schedule_task", "record_trade"}
+                            "record_fact", "schedule_task", "record_trade", "sync_listings"}
                 else Effect.NONE
             )
             bindings.append(

@@ -476,6 +476,10 @@ Return only one valid JSON object with exactly these fields:
 - "schedules": up to four NEW recurring checks from PLAYBOOK or observed mechanics,
   or []. Each has task (stable key without spaces, scoped by character), objective,
   priority (1 highest to 9) and interval_min (1440 daily, 10080 weekly). Reuse keys.
+  For trade tasks include proof=listings or proof=reprice and market (default: default).
+  Require sync_listings on the seller screen. Personal history is only for own sales.
+  For repricing require each variant's last completed market sale per unit from public
+  item details. No price evidence means incomplete, use schedule_task retry.
   Review DUE work, blockers, newly unlocked features and outstanding lots. A new
   level warrants an eligibility check, never automatic permission. Never propose
   BLOCKED or not-yet-due work. Watch for changed conditions on other screens.

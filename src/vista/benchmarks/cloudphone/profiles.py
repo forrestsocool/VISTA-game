@@ -39,6 +39,7 @@ VISTA_TOOLS = (
     "record_fact",
     "schedule_task",
     "record_trade",
+    "sync_listings",
     "read_playbook",
     "write_guide",
     "read_working",
@@ -380,8 +381,15 @@ def system_prompt(
             "When level, eligibility or resources become visible or change, use record_fact "
             "with the exact watched topic/field and raw value or record_asset for asset:item. "
             "A changed condition permits rechecking only. Report audit outcomes separately. "
-            "Use record_trade per lot and stage. Check existing listings, price evidence, "
-            "settlement and wallet delta separately. Never guess pricing or trade permission.",
+            "Plan seller and repricing tasks with proof=listings or proof=reprice respectively. "
+            "On the seller panel call sync_listings immediately, including pending registrations. "
+            "For each active order open the matching public market item detail or price chart. "
+            "Read the latest completed sale per unit for the exact variant via inspect. "
+            "Use record_trade stage=priced source=market_last_sale with the same lot key. "
+            "Personal history only shows your own sales. Neither it, asks nor averages establish "
+            "market value. If evidence is unavailable use schedule_task retry, never guess. "
+            "Apply PLAYBOOK rules before any change. Resync the seller panel after changes. "
+            "Check settlement and wallet delta separately.",
             "Include topic on tap/long_press when opening or switching features. "
             "On first entry, material changes or contradictions use record_fact with the exact "
             "feature label. Separate durable discoveries from counts, eligibility and settlements. "

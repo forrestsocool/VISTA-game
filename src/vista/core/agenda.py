@@ -5,7 +5,9 @@ import re
 import sqlite3
 import time
 
-from .trades import SCHEMA, trade_summary
+from .trades import SCHEMA, check_market_receipt, trade_summary
+
+_TASKS = "SELECT s.*,m.market,m.proof,m.retry FROM schedule s LEFT JOIN market_checks m USING(task)"
 
 TASK_TOOL = {
     "name": "schedule_task",
@@ -13,6 +15,7 @@ TASK_TOOL = {
         "Plan a recurring eligibility check once per stable task key (scope by character). "
         "1 is highest priority. Use interval_min 1440 daily, 10080 weekly. "
         "Report checked with current screenshot evidence and optional observed gain. "
+        "For unavailable market evidence report retry (incomplete, revisit in 30 min). "
         "If a reset countdown is visible give next_in_min. For blocked (or earlier checks on "
         "eligibility changes) watch one or more exact record_fact topic/field or "
         "asset:item keys. Supply 'was' for change or 'at_least' for a numeric threshold."
@@ -20,7 +23,7 @@ TASK_TOOL = {
     "inputSchema": {
         "type": "object", "additionalProperties": False, "required": ["action"],
         "properties": {
-            "action": {"type": "string", "enum": ["plan", "checked", "blocked", "list"]},
+            "action": {"type": "string", "enum": ["plan", "checked", "blocked", "list", "retry"]},
             "watch": {"type": "array", "minItems": 1, "maxItems": 5, "items": {
                 "type": "object", "additionalProperties": False, "required": ["key"],
                 "properties": {
@@ -31,6 +34,10 @@ TASK_TOOL = {
             "task": {"type": "string", "minLength": 1, "maxLength": 64,
                      "description": "Copy the exact task key in brackets. Use action=list if unsure."},
             "objective": {"type": "string", "minLength": 3, "maxLength": 200},
+            "proof": {"type": "string", "enum": ["listings", "reprice"],
+                      "description": "Required for own listing reviews or market-price reviews respectively."},
+            "market": {"type": "string", "minLength": 1, "maxLength": 64,
+                       "description": "Stable character and market scope. Defaults to default."},
             "priority": {"type": "integer", "minimum": 1, "maximum": 9},
             "interval_min": {"type": "integer", "minimum": 15, "maximum": 525600},
             "next_in_min": {"type": "integer", "minimum": 1, "maximum": 525600},
@@ -70,13 +77,26 @@ class Agenda:
         with self.memory.db() as db:
             db.execute("BEGIN IMMEDIATE")
             db.row_factory = sqlite3.Row
-            row = db.execute("SELECT * FROM schedule WHERE task=?", (task,)).fetchone()
+            row = db.execute(_TASKS + " WHERE s.task=?", (task,)).fetchone()
             # Only the full unique objective can recover a renamed key.
             if not row and title:
-                row = db.execute("SELECT * FROM schedule WHERE objective=?", (title,)).fetchone()
+                row = db.execute(_TASKS + " WHERE objective=?", (title,)).fetchone()
                 if row:
                     task = row["task"]
             if request.get("action") == "plan":
+                proof = request.get("proof")
+                if proof is not None:
+                    market = request.get("market", "default")
+                    if (proof not in ("listings", "reprice") or not isinstance(market, str)
+                            or not 1 <= len(market.strip()) <= 64):
+                        raise ValueError("Use proof=listings or reprice and a stable market.")
+                    bound = db.execute("INSERT OR IGNORE INTO market_checks(task,market,proof) VALUES(?,?,?)",
+                                       (task, market.strip(), proof))
+                    if row and bound.rowcount and not row["blocker"]:
+                        # Legacy prose receipts remain archived but do not prove this check.
+                        db.execute("""UPDATE schedule SET due=?,checked=NULL,evidence=NULL,gain=NULL,
+                                   run=NULL,event=NULL,reminded=0 WHERE task=?""", (now, task))
+                        return f"Reopened {task} for {proof} evidence."
                 if row:
                     return f"Already scheduled {task}. Existing timing retained."
                 if not re.fullmatch(r"[\w.-]{1,64}", task):
@@ -91,7 +111,7 @@ class Agenda:
                 db.execute("""INSERT INTO schedule
                     (task,objective,priority,minutes,due) VALUES(?,?,?,?,?)""",
                     (task, title, priority, minutes, now))
-                return self.summary_row(db.execute("SELECT * FROM schedule WHERE task=?",
+                return self.summary_row(db.execute(_TASKS + " WHERE s.task=?",
                                                    (task,)).fetchone(), now)
             if not row:
                 keys = ", ".join(r[0] for r in db.execute("SELECT task FROM schedule LIMIT 12"))
@@ -99,6 +119,10 @@ class Agenda:
             event, evidence = request.get("event"), request.get("evidence", "").strip()
             if type(event) is not int or len(evidence) < 6:
                 raise ValueError("Give an event and observable completion evidence.")
+            if request["action"] == "checked":
+                refs = check_market_receipt(db, task, self.memory.run, event, now)
+                if refs:
+                    evidence = f"{evidence} · {', '.join(refs)}"
             watch = request.get("watch", [])
             if (request["action"] == "blocked" and not watch) or any(
                     not ("/" in w["key"] or w["key"].startswith("asset:"))
@@ -109,6 +133,13 @@ class Agenda:
                                request.get("gain"), evidence)).rowcount:
                 return "Already recorded this receipt."
             conditions = json.dumps(watch, ensure_ascii=False)
+            if request["action"] == "retry" and row["proof"] and not row["blocker"]:
+                db.execute("UPDATE market_checks SET retry=? WHERE task=?", (evidence, task))
+                db.execute("UPDATE schedule SET due=?, reminded=0 WHERE task=?",
+                           (now + min(30, row["minutes"]) * 60, task))
+                return f"{task} incomplete. Retry scheduled."
+            if row["proof"]:
+                db.execute("UPDATE market_checks SET retry='' WHERE task=?", (task,))
             if request["action"] == "blocked":
                 db.execute("""UPDATE schedule SET checked=?,due=NULL,run=?,event=?,blocker=?,
                            evidence=?,watch=?,wake='',reminded=0 WHERE task=?""",
@@ -121,6 +152,12 @@ class Agenda:
             else:
                 raise ValueError("Record changed eligibility evidence before completing blocked work.")
         return f"Recorded {task} as {request['action']}."
+
+    def needs_market_receipt(self, task, since):
+        with self.memory.db() as db:
+            return bool(db.execute(_TASKS + """ WHERE s.task=? AND proof IS NOT NULL AND
+                (checked IS NULL OR checked<? OR blocker<>'' OR retry<>'' OR due<=?)""",
+                (task, since, time.time())).fetchone())
 
     @staticmethod
     def signal(db, key: str, value: str):
@@ -143,11 +180,14 @@ class Agenda:
 
     @staticmethod
     def summary_row(row, now):
+        proof = f' proof={row["proof"]} market={row["market"]}' if row["proof"] else ""
         if row["blocker"]:
-            return (f'[{row["task"]} BLOCKED] {row["objective"]} · {row["blocker"]} '
+            return (f'[{row["task"]} BLOCKED{proof}] {row["objective"]} · {row["blocker"]} '
                     f'watch={row["watch"]}')
         due = "DUE" if row["due"] <= now else f'in {int((row["due"]-now)/60)}m'
-        result = f'[{row["task"]} P{row["priority"]} {due}] {row["objective"]}'
+        result = f'[{row["task"]} P{row["priority"]} {due}{proof}] {row["objective"]}'
+        if row["retry"]:
+            result += f' · INCOMPLETE {row["retry"]}'
         if row["wake"]:
             result += f' · recheck after {row["wake"]}'
         if row["watch"] != "[]":
@@ -160,7 +200,7 @@ class Agenda:
     def summary(self, *, compact=False):
         with self.memory.db() as db:
             db.row_factory = sqlite3.Row
-            rows = db.execute("SELECT * FROM schedule ORDER BY coalesce(due>?,0),priority,due",
+            rows = db.execute(_TASKS + " ORDER BY coalesce(due>?,0),priority,due",
                               (time.time(),))
             tasks = "\n".join(self.summary_row(row, time.time()) for row in rows)
             trades = trade_summary(db)
@@ -172,7 +212,7 @@ class Agenda:
         """Match by exact key. A schedule receipt can close only a same-run observation."""
         with self.memory.db() as db:
             db.row_factory = sqlite3.Row
-            rows = {r["task"]: r for r in db.execute("SELECT * FROM schedule")}
+            rows = {r["task"]: r for r in db.execute(_TASKS)}
         now = time.time()
         due = {k for k, r in rows.items() if r["due"] is not None and r["due"] <= now}
         for item in ledger.read() if rows else ():
@@ -180,7 +220,10 @@ class Agenda:
             if key not in rows or key in due or item["status"] not in ("open", "in_progress", "deferred"):
                 continue
             row = rows[key]
-            if row["blocker"]:
+            if row["retry"]:
+                ledger.update(dict(todo_id=item["id"], status="blocked",
+                                   evidence=f'Incomplete market review · {row["retry"]}'))
+            elif row["blocker"]:
                 ledger.update(dict(todo_id=item["id"], status="blocked",
                                    evidence=f'{row["run"]} · {row["blocker"]}'))
             elif (item.get("kind") == "observation" and not item.get("gain") and row["checked"]
@@ -193,7 +236,7 @@ class Agenda:
                 top = min(urgent, key=lambda r: r["due"])
                 key = top["task"]
                 ledger.ensure_checkpoint(
-                    f'[schedule {key}] {top["objective"]} At next safe break, verify eligibility. '
+                    f'[schedule {key}] {self.summary_row(top, now)} At next safe break, verify eligibility. '
                     f'Report schedule_task task="{key}" checked or blocked with evidence. '
                     'No spending authority. A check alone proves no gain.',
                     top["objective"], task=key, due=top["due"])
@@ -204,7 +247,7 @@ class Agenda:
         with self.memory.db() as db:
             db.row_factory = sqlite3.Row
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("""SELECT * FROM schedule WHERE due<=? AND reminded<?
+            row = db.execute(_TASKS + """ WHERE due<=? AND reminded<?
                              ORDER BY reminded,priority,due LIMIT 1""", (now, now - 900)).fetchone()
             if not row:
                 return ""
