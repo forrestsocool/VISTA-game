@@ -48,6 +48,7 @@ jobs:
           tests/test_playbook.py
           tests/test_system2_auditor.py
           tests/test_cloudphone_liveness.py
+          tests/test_cloudphone_takeover.py
           tests/test_live_view_auth.py
 
   deploy:

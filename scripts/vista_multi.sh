@@ -206,6 +206,7 @@ start_instance() {
         --run-dir "$run_dir" \
         --cdp-url http://127.0.0.1:9222 \
         --page-url-match "padId=$pad_id" \
+        --pad-name "$name" \
         --capture-mode live \
         --capture-target element \
         --capture-selector video \

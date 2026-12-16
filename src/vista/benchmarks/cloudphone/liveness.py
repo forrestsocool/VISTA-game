@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 STALE_SECONDS = 300
+AUTO_PAUSE = "paused:auto:"
 
 
 def handoff(directory: Path) -> str:
@@ -20,13 +21,24 @@ def handoff(directory: Path) -> str:
         return ""
 
 
-def set_paused(directory: Path, paused: bool) -> bool:
+def set_paused(directory: Path, paused: bool, *, automatic: bool = False,
+               expected: str | None = None) -> bool:
     from vista.core.session import atomic_write_text
 
     directory.mkdir(parents=True, exist_ok=True)
     with publication_lock(directory):
-        if handoff(directory).startswith("paused") != paused:
-            atomic_write_text(directory / "handoff", ("paused" if paused else "running")
+        current = handoff(directory)
+        if expected is not None and current != expected:
+            return current.startswith("paused")
+        if automatic:
+            if paused and current.startswith("paused"):
+                return True
+            if not paused and (expected is None or not current.startswith(AUTO_PAUSE)):
+                return current.startswith("paused")
+        # An explicit pause also converts an automatic pause to a manual one.
+        if current.startswith("paused") != paused or (paused and current.startswith(AUTO_PAUSE)):
+            prefix = (AUTO_PAUSE if automatic else "paused") if paused else "running"
+            atomic_write_text(directory / "handoff", prefix
                               + str(time.time_ns()), mode=0o600)
     return paused
 

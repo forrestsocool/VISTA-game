@@ -22,7 +22,7 @@ from vista.core.profiles import Phase
 from vista.core.runtime import BudgetExhausted, TaskRuntime
 
 from .auditor import compose_effective_goal, parse_focus_goal_text
-from .liveness import handoff, set_paused
+from .liveness import AUTO_PAUSE, handoff, set_paused
 from .environment import (
     DEFAULT_FRAME_INTERVAL_MS,
     DEFAULT_MAX_DECISIONS,
@@ -527,8 +527,9 @@ def run_task(
         control_dir = root.parent / "control"
         control_dir.mkdir(parents=True, exist_ok=True)
         previous = os.getenv("VISTA_PREVIOUS_RUN")
-        if previous and handoff(Path(previous) / "control").startswith("paused"):
-            set_paused(control_dir, True)
+        prior = handoff(Path(previous) / "control") if previous else ""
+        if prior.startswith("paused"):
+            set_paused(control_dir, True, automatic=prior.startswith(AUTO_PAUSE), expected="")
         session.control_dir = control_dir
         play_loop(session, runtime, backend_session, control_dir=control_dir)
         result = session.result()

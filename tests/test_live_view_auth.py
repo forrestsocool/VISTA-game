@@ -89,9 +89,15 @@ class LiveViewAuthTests(unittest.TestCase):
         class Feed:
             _stop = threading.Event()
             frame = None
+            error = None
+            stream_id = "original"
+
+            def touch_viewer(self):
+                pass
 
             def status(self):
-                return {"fps": 15, "has_frame": self.frame is not None}
+                return {"fps": 15, "has_frame": self.frame is not None,
+                        "stream_id": self.stream_id, "error": self.error}
 
             def wait_next(self, last_seq, timeout):
                 self._stop.wait(0.07)
@@ -124,6 +130,31 @@ class LiveViewAuthTests(unittest.TestCase):
                     return img.currentSrc !== previous &&
                         img.currentSrc.includes('/stream.mjpg?') && img.naturalWidth === 160;
                 }""", arg=previous)
+            previous = page.locator("#stream").evaluate("img => img.currentSrc")
+            feed.stream_id = "replacement"
+            page.wait_for_function("""previous => {
+                const img = document.querySelector('#stream');
+                return img.currentSrc !== previous && img.naturalWidth === 160;
+            }""", arg=previous)
+            feed.error = "Player window unavailable"
+            feed.frame = None
+            page.wait_for_selector("#stage", state="hidden")
+            self.assertIn("直播中断", page.locator("#liveBadge").inner_text())
+            feed.frame = buf.getvalue()
+            feed.error = None
+            page.wait_for_selector("#stream", state="visible")
+            page.wait_for_function("document.querySelector('#stream').naturalWidth === 160")
+            # A user can take over an automatic hold before the next probe.
+            control = root / "control"
+            live_view.set_paused(control, True, automatic=True)
+            token = live_view.handoff(control)
+            page.wait_for_selector('#pauseBtn:has-text("转手动暂停")')
+            page.click("#pauseBtn")
+            page.wait_for_selector('#pauseBtn[data-action="resume"]')
+            self.assertTrue(live_view.set_paused(control, False, automatic=True, expected=token))
+            page.click("#pauseBtn")
+            page.wait_for_selector('#pauseBtn[data-action="pause"]')
+            self.assertTrue(live_view.handoff(control).startswith("running"))
             browser.close()
 
     def test_all_console_routes_require_credentials(self) -> None:

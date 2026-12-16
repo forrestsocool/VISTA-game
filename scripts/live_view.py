@@ -23,7 +23,8 @@ from urllib.parse import urlparse
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from vista.benchmarks.cloudphone.liveness import handoff, set_paused
+from vista.benchmarks.cloudphone.liveness import AUTO_PAUSE, handoff, set_paused
+from vista.benchmarks.cloudphone.takeover import TakeoverMonitor
 from vista.benchmarks.cloudphone.auditor import (  # noqa: E402
     compose_effective_goal,
     parse_focus_goal_text,
@@ -136,6 +137,7 @@ class LiveCapture:
         self._frame: bytes | None = None
         self._updated = 0.0
         self._seq = 0
+        self._stream_id = ""
         self._frame_times: deque[float] = deque(maxlen=30)
         self._cached_info: dict[str, Any] | None = None
         self._cached_info_at = 0.0
@@ -149,6 +151,17 @@ class LiveCapture:
         with self._lock:
             self._last_viewer_at = time.time()
 
+    def confirm_stream(self) -> bool:
+        """Wake idle capture and wait for two frames from the current player."""
+        with self._cond:
+            self._last_viewer_at = time.time()
+            before = self._seq
+            self._cond.wait_for(
+                lambda: self._stop.is_set() or self._seq >= before + 2,
+                timeout=max(8.0, 3 * self.interval),
+            )
+            return not self._stop.is_set() and self._frame is not None and self._seq >= before + 2
+
     def latest(self) -> tuple[bytes | None, float, str | None]:
         with self._lock:
             self._last_viewer_at = time.time()
@@ -157,7 +170,7 @@ class LiveCapture:
     def wait_next(self, last_seq: int, timeout: float = 1.0) -> tuple[bytes | None, int, float, str | None]:
         with self._cond:
             self._last_viewer_at = time.time()
-            if self._seq == last_seq and not self._stop.is_set():
+            if (self._frame is None or self._seq == last_seq) and not self._stop.is_set():
                 self._cond.wait(timeout=timeout)
             self._last_viewer_at = time.time()
             return self._frame, self._seq, self._updated, self._error
@@ -173,6 +186,7 @@ class LiveCapture:
                 "fps": self.fps,
                 "actual_fps": actual_fps,
                 "updated": self._updated,
+                "stream_id": self._stream_id,
                 "has_frame": self._frame is not None,
                 "error": self._error,
             }
@@ -223,7 +237,8 @@ class LiveCapture:
                     let target = null;
                     if (sel) {
                         const el = document.querySelector(sel);
-                        if (el) {
+                        if (el && (!(el instanceof HTMLVideoElement) ||
+                                   (el.readyState >= 2 && el.videoWidth > 0))) {
                             const r = el.getBoundingClientRect();
                             if (r.width > 20 && r.height > 20) {
                                 target = {x: r.x, y: r.y, width: r.width, height: r.height};
@@ -234,6 +249,8 @@ class LiveCapture:
                 }""",
                 selector,
             )
+            if selector == "video" and self.page_url_match and not info.get("target"):
+                raise RuntimeError("Player video unavailable")
             self._cached_info = info
             self._cached_info_at = now
         frame, _ = capture_surface(
@@ -263,7 +280,7 @@ class LiveCapture:
                     while not self._stop.is_set():
                         with self._lock:
                             idle = (
-                                self._frame is not None
+                                self._updated > 0
                                 and time.time() - self._last_viewer_at
                                 > VIEWER_IDLE_TIMEOUT_SECONDS
                             )
@@ -272,12 +289,12 @@ class LiveCapture:
                             continue
                         page = self._pick_page(browser)
                         if page is None or page.is_closed():
-                            attached_page = None
-                            cdp = None
-                            self._stop.wait(0.5)
-                            continue
+                            # context.pages is cached. Sleeping here never pumps
+                            # Playwright events for a replacement player window.
+                            raise RuntimeError("Player window unavailable")
                         started = time.monotonic()
-                        if page is not attached_page:
+                        new_player = page is not attached_page
+                        if new_player:
                             if cdp is not None:
                                 try:
                                     if attached_page is not None and not attached_page.is_closed():
@@ -291,6 +308,8 @@ class LiveCapture:
                         frame = self._capture_page(page, cdp)
                         now_mono = time.monotonic()
                         with self._cond:
+                            if new_player:
+                                self._stream_id = str(time.time_ns())
                             self._frame = frame
                             self._updated = time.time()
                             self._seq += 1
@@ -301,8 +320,11 @@ class LiveCapture:
                         wait_time = max(0.005, self.interval - elapsed)
                         self._stop.wait(wait_time)
             except Exception as exc:
-                with self._lock:
+                with self._cond:
+                    self._frame = None
+                    self._frame_times.clear()
                     self._error = f"{type(exc).__name__}: {exc}"
+                    self._cond.notify_all()
                 self._stop.wait(1.5)
 
 
@@ -1248,9 +1270,12 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path != "/healthz" and not self._require_auth():
             return
         if parsed.path == "/api/handoff":
-            self._send_json({"paused": handoff(self.state.control_dir).startswith("paused")})
+            token = handoff(self.state.control_dir)
+            self._send_json({"paused": token.startswith("paused"), "automatic": token.startswith(AUTO_PAUSE)})
             return
         if parsed.path == "/api/state":
+            if self.live is not None:
+                self.live.touch_viewer()
             live_info = {
                 "mode": self.capture_mode,
                 **(self.live.status() if self.live is not None else {}),
@@ -1553,7 +1578,7 @@ INDEX_HTML = r'''<!doctype html>
     .actionMeta { font-size:11px; color:var(--muted); white-space:nowrap; }
     @keyframes pulseBadge { 0%,100% { opacity:1; } 50% { opacity:.55; } }
     #screenWrap { position:relative; flex:1; min-height:0; display:flex; align-items:center; justify-content:center; padding:10px; background:#06090d; overflow:hidden; }
-    #stage { position:relative; display:inline-flex; max-width:100%; max-height:100%; align-items:center; justify-content:center; }
+    #stage:not([hidden]) { position:relative; display:inline-flex; max-width:100%; max-height:100%; align-items:center; justify-content:center; }
     #stream { display:block; max-width:100%; max-height:calc(100vh - 210px); width:auto; height:auto; border-radius:6px; background:#000; box-shadow:0 8px 28px rgba(0,0,0,.55); }
     #overlay { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; overflow:visible; }
     #actionHud { position:absolute; left:50%; bottom:16px; transform:translateX(-50%); padding:6px 14px; border-radius:999px; background:rgba(10,15,21,.88); border:1.5px solid var(--action); color:#fff; font-weight:600; font-size:12.5px; box-shadow:0 6px 20px rgba(0,0,0,.6); pointer-events:none; backdrop-filter:blur(6px); white-space:nowrap; max-width:92%; overflow:hidden; text-overflow:ellipsis; }
@@ -1933,6 +1958,7 @@ let latestState = null;
 let screenSize = { width: 1280, height: 720 };
 let liveLoopTimer = null;
 let liveMode = 'artifacts';
+let liveStreamId = '';
 let liveFps = 1.0;
 
 function esc(value) {
@@ -2127,8 +2153,11 @@ async function updateHandoff(action) {
     if (version !== handoffVersion) return;
     if (typeof data.paused !== 'boolean') throw Error('无法确认状态');
     const previousAction = pauseBtn.dataset.action;
-    pauseBtn.dataset.action = data.paused ? 'resume' : 'pause';
-    pauseBtn.textContent = data.paused ? '▶ 已暂停 · 恢复自动操作' : '⏸ 暂停接管';
+    pauseBtn.dataset.action = data.paused && !data.automatic ? 'resume' : 'pause';
+    pauseBtn.textContent = data.automatic ? '自动暂停 · 每5分钟检查 · 转手动暂停'
+      : data.paused ? '▶ 手动暂停 · 恢复自动操作' : '⏸ 暂停接管';
+    pauseBtn.title = data.automatic ? '其他客户端接管或视频中断。点击转为手动暂停，停止自动恢复。'
+      : data.paused ? '点击恢复自动操作' : '暂停自动操作和审计，保留直播';
     pauseBtn.disabled = false;
     // A closed multipart response can leave the last frame without an error event.
     if (previousAction && previousAction !== pauseBtn.dataset.action && liveMode === 'live') {
@@ -2611,11 +2640,13 @@ function refreshLiveFrame() {
   const empty = $('screenEmpty');
   const probe = new Image();
   probe.onload = () => {
+    if (liveMode !== 'live' || liveFps > 2) return;
     img.src = probe.src;
     stage.hidden = false;
     empty.hidden = true;
   };
   probe.onerror = () => {
+    if (liveMode !== 'live' || liveFps > 2) return;
     if (lastArtifactImage) {
       img.src = '/latest.png?t=' + encodeURIComponent(lastArtifactImage);
       stage.hidden = false;
@@ -2716,15 +2747,22 @@ async function tick() {
 
     const liveInfo = state.live || {};
     const streaming = liveInfo.mode === 'live' || liveInfo.mode === 'mjpeg';
-    const mode = streaming && liveInfo.has_frame ? 'live' : 'artifacts';
+    const mode = !streaming ? 'artifacts' : liveInfo.has_frame ? 'live'
+      : liveInfo.error ? 'offline' : 'artifacts';
     // Only one source may own #stream. Starting MJPEG before the first frame
     // lets the fallback screenshot replace its URL while mjpegActive stays true.
+    // The player can be replaced between polls, leaving a closed MJPEG
+    // connection even though the mode and reported FPS never changed.
+    if (mode === 'live' && liveInfo.stream_id !== liveStreamId) {
+      liveStreamId = liveInfo.stream_id;
+      stopMjpegStream();
+    }
     ensureLiveLoop(mode, streaming ? liveInfo.fps || 15 : 1);
     const badge = $('liveBadge');
     if (streaming) {
       const fpsLabel = liveInfo.actual_fps ? `${liveInfo.actual_fps}/${liveInfo.fps || 15} FPS` : `${liveInfo.fps || 15} FPS`;
-      badge.textContent = liveInfo.has_frame ? `LIVE ${fpsLabel}` : 'LIVE 连接中';
-      badge.className = 'pill live';
+      badge.textContent = liveInfo.has_frame ? `LIVE ${fpsLabel}` : mode === 'offline' ? '直播中断' : 'LIVE 连接中';
+      badge.className = liveInfo.has_frame ? 'pill live' : 'pill';
     } else {
       badge.textContent = '截图流';
       badge.className = 'pill';
@@ -2733,7 +2771,13 @@ async function tick() {
     const img = $('stream');
     const stage = $('stage');
     const empty = $('screenEmpty');
-    if (state.latest_image_mtime && state.latest_image_mtime !== lastArtifactImage) {
+    if (mode === 'offline') {
+      img.onload = img.onerror = null;
+      img.removeAttribute('src');
+      stage.hidden = true;
+      empty.textContent = '未收到云手机画面，正在等待视频恢复。请检查是否有其他客户端接管。';
+      empty.hidden = false;
+    } else if (state.latest_image_mtime && state.latest_image_mtime !== lastArtifactImage) {
       lastArtifactImage = state.latest_image_mtime;
       if (mode !== 'live') {
         img.src = '/latest.png?t=' + encodeURIComponent(lastArtifactImage);
@@ -2775,6 +2819,7 @@ def main() -> int:
     parser.add_argument("--capture-selector", default="video")
     parser.add_argument("--capture-target", choices=("element", "page"), default="element")
     parser.add_argument("--page-url-match", default=os.getenv("VISTA_PAGE_URL_MATCH", ""))
+    parser.add_argument("--pad-name", default=os.getenv("VISTA_REDFINGER_PAD_NAME", ""))
     parser.add_argument(
         "--capture-mode",
         choices=("live", "artifacts", "mjpeg"),
@@ -2815,6 +2860,11 @@ def main() -> int:
     Handler.capture_mode = args.capture_mode
     Handler.auth_user = args.auth_user.encode("utf-8")
     Handler.auth_password = args.auth_password.encode("utf-8")
+    monitor = None
+    pad_id = args.page_url_match.removeprefix("padId=")
+    if live and args.pad_name.lower() == "m3" and args.page_url_match.startswith("padId=") and pad_id.isdigit():
+        monitor = TakeoverMonitor(control_dir, pad_id, confirm_stream=live.confirm_stream)
+        threading.Thread(target=monitor.run, args=(args.cdp_url,), daemon=True).start()
     print(
         f"VISTA Live Console running on http://{args.host}:{args.port} "
         f"(mode={args.capture_mode}, fps={args.fps}) for {args.run_dir}",
@@ -2825,6 +2875,8 @@ def main() -> int:
     except KeyboardInterrupt:
         return 0
     finally:
+        if monitor:
+            monitor.stopped.set()
         if live is not None:
             live.stop()
         server.server_close()
