@@ -12,6 +12,19 @@ from scripts import live_view
 
 
 class LiveViewAuthTests(unittest.TestCase):
+    def test_timeline_preserves_event_time_and_marks_old_segments(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "segment_001.stdout.jsonl"
+            rows = [{"method": "item/started", "params": {"item": {
+                "type": "dynamicToolCall", "tool": "tap", "id": str(i)}}} for i in range(2)]
+            rows[0]["logged_at"] = 1700000000
+            path.write_text("\n".join(map(json.dumps, rows)))
+            first, second = live_view.RunState._parse_segment(path)
+            self.assertEqual(first["logged_at"], 1700000000)
+            self.assertEqual(second["segment_time"], path.stat().st_mtime)
+
     username = "看板"
     password = "test:秘密"
 

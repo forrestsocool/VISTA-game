@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from vista.benchmarks.cloudphone.liveness import handoff, set_paused
 from vista.benchmarks.cloudphone.auditor import (  # noqa: E402
     compose_effective_goal,
     parse_focus_goal_text,
@@ -426,6 +427,10 @@ class RunState:
 
     @staticmethod
     def _parse_segment(segment: Path) -> list[dict[str, Any]]:
+        try:
+            segment_time = segment.stat().st_mtime
+        except OSError:
+            return []
         items: dict[str, dict[str, Any]] = {}
         order: list[str] = []
         for message in _iter_jsonl(segment):
@@ -446,6 +451,7 @@ class RunState:
                     items[key] = {
                         "id": key,
                         "kind": kind,
+                        "logged_at": message.get("logged_at"),
                         "text": "",
                         "tool": item.get("tool"),
                         "arguments": item.get("arguments"),
@@ -517,7 +523,7 @@ class RunState:
                         }
                     )
         return [
-            items[key]
+            {**items[key], "segment_time": segment_time}
             for key in order
             if items[key].get("text") or items[key].get("tool")
         ]
@@ -1241,6 +1247,9 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path != "/healthz" and not self._require_auth():
             return
+        if parsed.path == "/api/handoff":
+            self._send_json({"paused": handoff(self.state.control_dir).startswith("paused")})
+            return
         if parsed.path == "/api/state":
             live_info = {
                 "mode": self.capture_mode,
@@ -1370,6 +1379,10 @@ class Handler(BaseHTTPRequestHandler):
             )
             return True
 
+        if action in ("pause", "resume"):
+            paused = set_paused(self.state.control_dir, action == "pause")
+            self._send_json({"ok": True, "paused": paused})
+            return True
         if action == "stop":
             record = self.state.controls.append("stop", "用户通过控制台请求停止实例")
             self._send_json({"ok": True, "message": "停止请求已排队，当前回合完成后安全退出。", "record": record})
@@ -1673,6 +1686,7 @@ INDEX_HTML = r'''<!doctype html>
 <body>
 <header>
   <h1><span class="dot"></span>VISTA 控制台</h1>
+  <button id="pauseBtn" type="button" disabled title="暂停自动操作和审计，保留直播">读取状态中</button>
   <span id="status" class="pill">waiting</span>
   <span id="liveBadge" class="pill">artifacts</span>
   <span id="verdictPill" class="pill">演进评估中</span>
@@ -1874,6 +1888,7 @@ INDEX_HTML = r'''<!doctype html>
 
     <!-- Tab 3: Live Thought & Action Stream -->
     <div id="pane-stream" class="tabPane">
+      <div class="secTitle" style="position:sticky;top:0;background:#0d141d;z-index:1"><span>北京时间</span><time id="streamClock"></time></div>
       <div id="timeline"><div class="empty">等待模型事件…</div></div>
       <div class="secTitle"><span>近期控制台交互记录</span></div>
       <div id="commands"><div class="empty">暂无人工交互记录</div></div>
@@ -1891,7 +1906,6 @@ INDEX_HTML = r'''<!doctype html>
           <button class="modePill" data-mode="focus" type="button">🎯 阶段侧重目标</button>
           <button id="jumpPlaybookBtn" class="modePill" type="button">📖 管理参考攻略</button>
         </div>
-        <button id="stopBtn" class="danger" type="button" title="安全停止当前运行实例">⏹ 停止实例</button>
       </div>
       <textarea id="composerInput" placeholder="输入一次性微调提示（例如：包裹满了先清理一下绑定杂物）… Enter 发送，Shift+Enter 换行"></textarea>
       <div class="composerFoot">
@@ -1914,8 +1928,6 @@ let guideRawMode = false;
 let pbEditing = false;
 let pbDirty = false;
 let controlMode = 'nudge';
-let stopConfirmTimer = null;
-let stopConfirming = false;
 let latestActions = [];
 let latestState = null;
 let screenSize = { width: 1280, height: 720 };
@@ -2101,27 +2113,35 @@ async function clearFocus() {
 $('clearFocusBtn').addEventListener('click', clearFocus);
 $('clearFocusBtn2').addEventListener('click', clearFocus);
 
-$('stopBtn').addEventListener('click', async () => {
-  if (!stopConfirming) {
-    stopConfirming = true;
-    $('stopBtn').textContent = '⚠ 再点一次确认停止';
-    $('stopBtn').classList.add('confirming');
-    clearTimeout(stopConfirmTimer);
-    stopConfirmTimer = setTimeout(() => {
-      stopConfirming = false;
-      $('stopBtn').textContent = '⏹ 停止实例';
-      $('stopBtn').classList.remove('confirming');
-    }, 4000);
-    return;
+const pauseBtn = $('pauseBtn');
+let handoffVersion = 0;
+async function updateHandoff(action) {
+  const version = ++handoffVersion;
+  if (action) {
+    pauseBtn.disabled = true;
+    pauseBtn.textContent = action === 'pause' ? '暂停中…' : '恢复中…';
   }
-  stopConfirming = false;
-  $('stopBtn').textContent = '⏹ 停止实例';
-  $('stopBtn').classList.remove('confirming');
   try {
-    const res = await postAction({ action: 'stop' });
-    showToast(res.message, !res.ok);
-  } catch (e) { showToast('停止请求失败：' + e, true); }
-});
+    const data = action ? await postAction({action})
+      : await (await fetch('/api/handoff', {cache:'no-store'})).json();
+    if (version !== handoffVersion) return;
+    if (typeof data.paused !== 'boolean') throw Error('无法确认状态');
+    pauseBtn.dataset.action = data.paused ? 'resume' : 'pause';
+    pauseBtn.textContent = data.paused ? '▶ 已暂停 · 恢复自动操作' : '⏸ 暂停接管';
+    pauseBtn.disabled = false;
+    if (action) showToast(data.paused ? '已暂停，可以人工接管' : '已恢复自动操作');
+  } catch (e) {
+    if (version !== handoffVersion) return;
+    pauseBtn.disabled = true;
+    pauseBtn.textContent = '状态未知';
+    if (action) showToast('未确认操作结果，请等待状态刷新', true);
+  }
+}
+pauseBtn.onclick = () => updateHandoff(pauseBtn.dataset.action);
+updateHandoff();
+setInterval(() => {
+  if (!pauseBtn.disabled || pauseBtn.textContent === '状态未知') updateHandoff();
+}, 3000);
 
 async function sendControl() {
   const input = $('composerInput');
@@ -2528,6 +2548,15 @@ function renderDocuments(state) {
   if (fg) $('activeFocusText').textContent = `🎯 当前暂态阶段侧重：${fg}`;
 }
 
+const streamTime = new Intl.DateTimeFormat('zh-CN', {
+  timeZone:'Asia/Shanghai', month:'2-digit', day:'2-digit',
+  hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23'
+});
+function updateStreamClock() {
+  $('streamClock').textContent = streamTime.format(Date.now());
+}
+updateStreamClock();
+setInterval(updateStreamClock, 1000);
 function renderTimeline(items) {
   $('streamBadge').textContent = String(items.length);
   const signature = JSON.stringify(items);
@@ -2536,14 +2565,16 @@ function renderTimeline(items) {
   const el = $('timeline');
   if (!items.length) { el.innerHTML = '<div class="empty">等待模型事件…</div>'; return; }
   el.innerHTML = items.map((item) => {
+    const ts = item.logged_at || item.segment_time;
+    const stamp = ts ? `<time title="${item.logged_at ? '事件记录时间' : '历史日志段修改时间，非精确动作时间'}">${item.logged_at ? '' : '约 '}${streamTime.format(ts * 1000)}</time> ` : '';
     if (item.kind === 'dynamicToolCall') {
       const args = item.arguments == null ? '' : ' ' + JSON.stringify(item.arguments);
       const status = item.status ? ` · ${item.status}` : '';
       const success = item.success === false ? ' · failed' : '';
-      return `<article class="item dynamicToolCall"><div class="meta"><span>工具调用</span><span>${esc(item.tool || 'tool')}${esc(status)}${esc(success)}</span></div><div class="tool">${esc(item.tool || 'tool')}${esc(args)}</div></article>`;
+      return `<article class="item dynamicToolCall"><div class="meta"><span>${stamp}工具调用</span><span>${esc(item.tool || 'tool')}${esc(status)}${esc(success)}</span></div><div class="tool">${esc(item.tool || 'tool')}${esc(args)}</div></article>`;
     }
     const label = item.kind === 'reasoning' ? '思考摘要' : '行动解说';
-    return `<article class="item ${esc(item.kind)}"><div class="meta"><span>${label}</span></div><div class="text">${esc(item.text)}</div></article>`;
+    return `<article class="item ${esc(item.kind)}"><div class="meta"><span>${stamp}${label}</span></div><div class="text">${esc(item.text)}</div></article>`;
   }).join('');
   if (autoScroll) streamPane.scrollTop = streamPane.scrollHeight;
 }

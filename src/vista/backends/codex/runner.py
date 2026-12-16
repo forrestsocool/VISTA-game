@@ -509,6 +509,8 @@ class _AppServerConnection:
         for line in stream:
             try:
                 logged = _sanitize_wire_message(json.loads(line))
+                if isinstance(logged, dict) and logged.get("method") == "item/started":
+                    logged = {**logged, "logged_at": time.time()}
                 formatted = json.dumps(logged, separators=(",", ":")) + "\n"
             except json.JSONDecodeError:
                 formatted = line

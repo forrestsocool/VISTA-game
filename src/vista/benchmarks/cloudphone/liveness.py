@@ -13,6 +13,24 @@ from pathlib import Path
 STALE_SECONDS = 300
 
 
+def handoff(directory: Path) -> str:
+    try:
+        return (directory / "handoff").read_text().strip()
+    except FileNotFoundError:
+        return ""
+
+
+def set_paused(directory: Path, paused: bool) -> bool:
+    from vista.core.session import atomic_write_text
+
+    directory.mkdir(parents=True, exist_ok=True)
+    with publication_lock(directory):
+        if handoff(directory).startswith("paused") != paused:
+            atomic_write_text(directory / "handoff", ("paused" if paused else "running")
+                              + str(time.time_ns()), mode=0o600)
+    return paused
+
+
 @dataclass(frozen=True)
 class Player:
     status: str
@@ -72,6 +90,8 @@ def player(run: Path, state: Path | None = None, root: Path | None = None) -> Pl
                 return Player("down")
         except (OSError, IndexError, ValueError):
             return Player("down")
+    if handoff(run / "control").startswith("paused"):
+        return Player("paused")
     if not backend_ok or not action or not isinstance(action.get("decision"), int):
         return Player("starting")
     if not isinstance(action.get("ts"), (int, float)) or time.time() - action["ts"] > STALE_SECONDS:
@@ -126,7 +146,7 @@ def wait_for_player(root: Path, name: str, seconds: int = 180) -> bool:
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         current = instance(root, name)
-        if current.status == "ready":
+        if current.status in ("ready", "paused"):
             print(f"[startup] {name} confirmed at decision {current.decision}")
             return True
         if current.status not in ("starting", "missing"):
@@ -165,7 +185,7 @@ def main() -> int:
             states["auditor"] = "quota"
         if not args.watch:
             print(json.dumps(states))
-            return int(not states or any(s != "ready" for s in states.values()))
+            return int(not states or any(s not in ("ready", "paused") for s in states.values()))
         watch_status(states, previous)
         previous = states
         time.sleep(5)

@@ -39,6 +39,7 @@ from vista.core.audit_todos import (
 from vista.core.game_memory import GameMemory, budget_error, cited
 from vista.core.playbook import PLAYBOOK_NAME, Playbook
 from vista.core.session import atomic_write_text
+from vista.benchmarks.cloudphone.liveness import handoff
 from vista.core.tools import MAX_GUIDE_CHARS
 
 DEFAULT_AUDITOR_MODEL = "deepseek-v4.1-flash-sg"
@@ -699,12 +700,18 @@ class ReviewGuard:
     quota: Path
     workspace: Path | None = None
     decision: int = 0
+    generation: str | None = None
 
     @property
     def cursor(self) -> Path:
         return self.run / "run/artifacts/auditor/last_decision"
 
     def check(self) -> None:
+        token = handoff(self.run / "control")
+        if self.generation is None:
+            self.generation = token
+        if token.startswith("paused") or token != self.generation:
+            raise ReviewSkipped("manual handoff")
         if self.stop.is_set() or self.quota.exists():
             raise ReviewSkipped("shutdown or auditor quota exhausted")
         current = player(self.run, self.state, self.workspace)
@@ -1254,7 +1261,9 @@ def run_audit_once(
         "usage": usage,
         "raw_response": text,
     }
-    with publication_lock(guard.state if guard else None):
+    with publication_lock(guard.state if guard else None), publication_lock(
+        run_dir / "control" if guard and (run_dir / "control").is_dir() else None
+    ):
         if guard:
             guard.check()
         if Playbook.for_run(run_dir, playbook_path).read() != playbook:

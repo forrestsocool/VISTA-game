@@ -22,6 +22,7 @@ from vista.core.profiles import Phase
 from vista.core.runtime import BudgetExhausted, TaskRuntime
 
 from .auditor import compose_effective_goal, parse_focus_goal_text
+from .liveness import handoff, set_paused
 from .environment import (
     DEFAULT_FRAME_INTERVAL_MS,
     DEFAULT_MAX_DECISIONS,
@@ -302,6 +303,10 @@ def play_loop(
                 public_text=redirect,
                 blocks=blocks,
             )
+            if control_dir is not None and control_dir.is_dir():
+                while handoff(control_dir).startswith("paused"):
+                    time.sleep(0.25)
+                    step_started = time.monotonic()
             result = backend.run(task_input)
             if session.decisions > before:
                 for entry in session.private[before + 1 : session.decisions + 1]:
@@ -521,6 +526,10 @@ def run_task(
         backend_session = backend_factory(runtime, root / "transport")
         control_dir = root.parent / "control"
         control_dir.mkdir(parents=True, exist_ok=True)
+        previous = os.getenv("VISTA_PREVIOUS_RUN")
+        if previous and handoff(Path(previous) / "control").startswith("paused"):
+            set_paused(control_dir, True)
+        session.control_dir = control_dir
         play_loop(session, runtime, backend_session, control_dir=control_dir)
         result = session.result()
         error = runtime.failure

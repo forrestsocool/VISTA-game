@@ -31,6 +31,8 @@ from .environment import (
     redact_url,
 )
 from .profiles import action_specs
+from .liveness import handoff, publication_lock
+from pathlib import Path
 from .layouts import HudLayout
 from .progress import ProgressMonitor, TapHistory
 
@@ -310,19 +312,36 @@ class CloudPhoneSession:
         return ""
 
     def _act(self, name: str, arguments: Any) -> ToolReply:
+        if self.control_dir is None:
+            return self._execute(name, arguments)
+        with publication_lock(self.control_dir):
+            token = handoff(self.control_dir)
+            if token.startswith("paused"):
+                return ToolReply("Manual control active. End this turn without acting.", success=False)
+            return self._execute(name, arguments, token)
+
+    control_dir: Path | None = None
+    _handoff_token = ""
+
+    def _execute(self, name: str, arguments: Any, token: str = "") -> ToolReply:
         self.action_warning = ""
         if self.finished:
             return ToolReply("The cloud-phone run has ended.", success=False)
         if not isinstance(arguments, dict):
             return ToolReply("Invalid action arguments.", success=False)
         try:
-            reason = self._guard(name, arguments)
+            resumed = token != self._handoff_token
+            reason = "manual control ended" if resumed else self._guard(name, arguments)
             actual = arguments
             if reason:
                 fresh = self.runtime.act("wait", {"ms": 250})
                 # Only honor an explicitly requested Back on a persistent editor.
                 # A stale frame must never turn dismissal into a game exit.
-                if (name == "key" and self._bar_steps >= 2 and not self._bar_back_used
+                if resumed:
+                    self._handoff_token = token
+                    self._taps.reset()
+                    self._bar_steps = 0
+                if (not resumed and name == "key" and self._bar_steps >= 2 and not self._bar_back_used
                         and not fresh.ended and not fresh.state.get("skipped")
                         and self.layout.read(fresh.frames[-1].png).get("input_bar")):
                     self._bar_back_used = True
