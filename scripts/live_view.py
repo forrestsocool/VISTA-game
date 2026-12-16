@@ -2126,9 +2126,15 @@ async function updateHandoff(action) {
       : await (await fetch('/api/handoff', {cache:'no-store'})).json();
     if (version !== handoffVersion) return;
     if (typeof data.paused !== 'boolean') throw Error('无法确认状态');
+    const previousAction = pauseBtn.dataset.action;
     pauseBtn.dataset.action = data.paused ? 'resume' : 'pause';
     pauseBtn.textContent = data.paused ? '▶ 已暂停 · 恢复自动操作' : '⏸ 暂停接管';
     pauseBtn.disabled = false;
+    // A closed multipart response can leave the last frame without an error event.
+    if (previousAction && previousAction !== pauseBtn.dataset.action && liveMode === 'live') {
+      if (liveFps > 2) startMjpegStream();
+      else refreshLiveFrame();
+    }
     if (action) showToast(data.paused ? '已暂停，可以人工接管' : '已恢复自动操作');
   } catch (e) {
     if (version !== handoffVersion) return;
@@ -2632,6 +2638,7 @@ function stopMjpegStream() {
 
 function startMjpegStream() {
   if (document.hidden || liveMode !== 'live') return;
+  stopMjpegStream();
   const img = $('stream');
   const stage = $('stage');
   const empty = $('screenEmpty');
@@ -2708,17 +2715,19 @@ async function tick() {
     }
 
     const liveInfo = state.live || {};
-    const mode = liveInfo.mode === 'live' && liveInfo.has_frame ? 'live' : 'artifacts';
+    const streaming = liveInfo.mode === 'live' || liveInfo.mode === 'mjpeg';
+    const mode = streaming && liveInfo.has_frame ? 'live' : 'artifacts';
+    // Only one source may own #stream. Starting MJPEG before the first frame
+    // lets the fallback screenshot replace its URL while mjpegActive stays true.
+    ensureLiveLoop(mode, streaming ? liveInfo.fps || 15 : 1);
     const badge = $('liveBadge');
-    if (liveInfo.mode === 'live') {
+    if (streaming) {
       const fpsLabel = liveInfo.actual_fps ? `${liveInfo.actual_fps}/${liveInfo.fps || 15} FPS` : `${liveInfo.fps || 15} FPS`;
       badge.textContent = liveInfo.has_frame ? `LIVE ${fpsLabel}` : 'LIVE 连接中';
       badge.className = 'pill live';
-      ensureLiveLoop('live', liveInfo.fps || 15.0);
     } else {
       badge.textContent = '截图流';
       badge.className = 'pill';
-      ensureLiveLoop('artifacts', 1.0);
     }
 
     const img = $('stream');

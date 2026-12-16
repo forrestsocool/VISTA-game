@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
+import os
+import tempfile
 import threading
+import time
 import unittest
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 from unittest.mock import Mock
 
 from scripts import live_view
@@ -13,8 +18,6 @@ from scripts import live_view
 
 class LiveViewAuthTests(unittest.TestCase):
     def test_timeline_preserves_event_time_and_marks_old_segments(self):
-        import tempfile
-        from pathlib import Path
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "segment_001.stdout.jsonl"
             rows = [{"method": "item/started", "params": {"item": {
@@ -77,6 +80,51 @@ class LiveViewAuthTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/")[0], 200)
         self.assertEqual(self.request("GET", "/api/state")[0], 200)
         self.assertEqual(self.request("POST", "/api/command", body="{}")[0], 400)
+
+    @unittest.skipUnless(os.getenv("VISTA_TEST_CHROME"), "requires a local Chromium executable")
+    def test_delayed_live_frames_replace_snapshot_and_reconnect_on_handoff(self):
+        from PIL import Image
+        from playwright.sync_api import sync_playwright
+
+        class Feed:
+            _stop = threading.Event()
+            frame = None
+
+            def status(self):
+                return {"fps": 15, "has_frame": self.frame is not None}
+
+            def wait_next(self, last_seq, timeout):
+                self._stop.wait(0.07)
+                return self.frame, last_seq + 1, time.time(), None
+
+        feed = Feed()
+        self.addCleanup(feed._stop.set)
+        self.handler.live = feed
+        self.handler.capture_mode = "live"
+        with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
+            root = Path(tmp)
+            self.handler.state = live_view.RunState(root, root / "control")
+            visuals = root / "artifacts/context/visuals"
+            visuals.mkdir(parents=True)
+            Image.new("RGB", (80, 40)).save(visuals / "old.png")
+            browser = pw.chromium.launch(executable_path=os.environ["VISTA_TEST_CHROME"])
+            page = browser.new_page()
+            page.set_default_timeout(5000)
+            page.goto(f"http://127.0.0.1:{self.server.server_port}", wait_until="domcontentloaded")
+            page.wait_for_function("document.querySelector('#stream').naturalWidth === 80")
+            buf = io.BytesIO()
+            Image.new("RGB", (160, 90), "green").save(buf, "JPEG")
+            feed.frame = buf.getvalue()
+            page.wait_for_function("document.querySelector('#stream').naturalWidth === 160")
+            for action in ("pause", "resume"):
+                previous = page.locator("#stream").evaluate("img => img.currentSrc")
+                page.click(f'#pauseBtn[data-action="{action}"]')
+                page.wait_for_function("""previous => {
+                    const img = document.querySelector('#stream');
+                    return img.currentSrc !== previous &&
+                        img.currentSrc.includes('/stream.mjpg?') && img.naturalWidth === 160;
+                }""", arg=previous)
+            browser.close()
 
     def test_all_console_routes_require_credentials(self) -> None:
         self.enable_auth()
