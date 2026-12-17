@@ -62,10 +62,11 @@ def recovery_prompts(runtime: TaskRuntime) -> RecoveryPrompts:
 
     def with_human_and_audit_context(prompt: str) -> str:
         todos = runtime.context.active_audit_todos()
+        directives = runtime.context.active_user_directives()
         playbook = runtime.context.playbook
         content = playbook.read() if playbook is not None else ""
         human_context = playbook_prompt(content) if content else ""
-        return "\n\n".join(filter(None, (human_context, prompt, todos)))
+        return "\n\n".join(filter(None, (human_context, directives, prompt, todos)))
 
     if runtime.experiment.profile.policy.compaction == CompactionMode.NATIVE:
 

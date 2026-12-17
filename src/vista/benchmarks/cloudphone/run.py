@@ -20,6 +20,7 @@ from vista.core.json import canonical
 from vista.core.playbook import parse_playbook_command, playbook_prompt
 from vista.core.profiles import Phase
 from vista.core.runtime import BudgetExhausted, TaskRuntime
+from vista.core.user_directives import UserDirectiveLedger, format_user_directives
 
 from .auditor import compose_effective_goal, parse_focus_goal_text
 from .liveness import AUTO_PAUSE, handoff, set_paused
@@ -49,11 +50,11 @@ def _todo_remind_interval() -> int:
     return value if value > 0 else _DEFAULT_TODO_REMIND_INTERVAL
 
 
-def _pending_controls(control_dir: Path, seen: set[str]) -> list[dict[str, Any]]:
+def _unseen_controls(control_dir: Path, seen: set[str]) -> list[tuple[str, dict[str, Any]]]:
     path = control_dir / "inbox.jsonl"
     if not path.is_file():
         return []
-    pending: list[dict[str, Any]] = []
+    pending: list[tuple[str, dict[str, Any]]] = []
     try:
         with path.open("r", encoding="utf-8") as stream:
             for index, line in enumerate(stream):
@@ -69,11 +70,18 @@ def _pending_controls(control_dir: Path, seen: set[str]) -> list[dict[str, Any]]
                 key = str(record.get("id") or f"{path}:{index}")
                 if key in seen:
                     continue
-                seen.add(key)
-                pending.append(record)
+                pending.append((key, record))
     except OSError:
         return []
     return pending
+
+
+def _pending_controls(control_dir: Path, seen: set[str]) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for key, record in _unseen_controls(control_dir, seen):
+        seen.add(key)
+        records.append(record)
+    return records
 
 
 def _handoff(game_id: str) -> str:
@@ -115,6 +123,16 @@ def play_loop(
     audit_controls: dict[str, tuple[str, float | None]] = {}
     ledger = runtime.context.audit_todos
     playbook = runtime.context.playbook
+    directive_ledger: UserDirectiveLedger | None = None
+    if control_dir is not None:
+        directive_ledger = runtime.context.user_directives or UserDirectiveLedger(control_dir)
+        runtime.context.user_directives = directive_ledger
+        previous_run = os.getenv("VISTA_PREVIOUS_RUN", "").strip()
+        if previous_run:
+            try:
+                directive_ledger.carry_over_from(Path(previous_run) / "control")
+            except (OSError, TimeoutError):
+                pass
     base_goal = session.goal
     focus_goal = ""
     remind_interval = _todo_remind_interval()
@@ -122,20 +140,37 @@ def play_loop(
     next_schedule_check = 0
     wait_streak = 0
     remind_after_wait = False
+    retry_user_directive = False
     step_started = time.monotonic()
     try:
         while not session.finished and not runtime.terminal:
             control_redirects: list[str] = []
+            recall_sources: list[str] = []
             playbook_redirect = ""
+            fresh_user_directive = False
             if control_dir is not None:
                 stop_requested = False
-                for control in _pending_controls(control_dir, seen_controls):
-                    runtime.artifacts.record("user_control", control)
+                for key, control in _unseen_controls(control_dir, seen_controls):
                     kind = str(control.get("kind") or "").strip().lower()
                     text = str(control.get("text", "")).strip()
+                    source = str(control.get("source") or "").strip().lower()
                     if kind == "strategic_audit":
+                        seen_controls.add(key)
+                        runtime.artifacts.record("user_control", control)
                         if text:
                             audit_controls[str(control.get("id", ""))] = (text, control.get("closed_at"))
+                        continue
+                    if kind == "directive_cancel":
+                        if directive_ledger is not None:
+                            try:
+                                directive_ledger.cancel(
+                                    control.get("directive_id"),
+                                    reason=text or "Cancelled by user",
+                                )
+                            except (OSError, TimeoutError):
+                                continue
+                        seen_controls.add(key)
+                        runtime.artifacts.record("user_control", control)
                         continue
                     if kind == "playbook":
                         try:
@@ -151,11 +186,15 @@ def play_loop(
                                 raise ValueError("Invalid Playbook control.")
                             content = playbook.update(*command)
                         except (OSError, ValueError) as exc:
+                            seen_controls.add(key)
+                            runtime.artifacts.record("user_control", control)
                             runtime.artifacts.record(
                                 "playbook_update_failed",
                                 {"control_id": control.get("id"), "error": str(exc), "ts": round(time.time(), 3)},
                             )
                             continue
+                        seen_controls.add(key)
+                        runtime.artifacts.record("user_control", control)
                         runtime.artifacts.record(
                             "playbook_updated",
                             {
@@ -175,29 +214,37 @@ def play_loop(
                         )
                         continue
                     if kind == "focus_clear":
+                        seen_controls.add(key)
+                        runtime.artifacts.record("user_control", control)
                         focus_goal = ""
                         session.goal = base_goal
                         control_redirects.append(
-                            "用户已清除暂态阶段侧重，恢复按默认顶层总纲推进（核心安全红线始终不变）。"
+                            "Human cleared the temporary focus goal; resume the top-level goal."
                         )
                         continue
                     if kind == "focus_goal":
+                        seen_controls.add(key)
+                        runtime.artifacts.record("user_control", control)
                         new_focus = str(control.get("focus") or text).strip()
                         if new_focus:
                             focus_goal = new_focus
                             session.goal = compose_effective_goal(base_goal, focus_goal)
                             control_redirects.append(
-                                "用户设置了暂态阶段侧重（仅作近期优先参考，绝不覆盖顶层安全总纲与资产保护红线；"
-                                f"若与实机画面条件不符可灵活降级）：{focus_goal}"
+                                f"Human set active focus goal: {focus_goal}"
                             )
                         continue
                     if kind == "stop":
+                        seen_controls.add(key)
+                        runtime.artifacts.record("user_control", control)
                         stop_requested = True
                         break
                     if not text:
+                        seen_controls.add(key)
                         continue
                     lower = text.lower()
                     if lower == "/goal" or lower.startswith("/goal "):
+                        seen_controls.add(key)
+                        runtime.artifacts.record("user_control", control)
                         parsed_focus = parse_focus_goal_text(text)
                         if parsed_focus is not None:
                             is_clear, new_focus = parsed_focus
@@ -205,41 +252,55 @@ def play_loop(
                                 focus_goal = ""
                                 session.goal = base_goal
                                 control_redirects.append(
-                                    "用户已清除暂态阶段侧重，恢复按默认顶层总纲推进（核心安全红线始终不变）。"
+                                    "Human cleared the temporary focus goal; resume the top-level goal."
                                 )
                             elif new_focus:
                                 focus_goal = new_focus
                                 session.goal = compose_effective_goal(base_goal, focus_goal)
                                 control_redirects.append(
-                                    "用户设置了暂态阶段侧重（仅作近期优先参考，绝不覆盖顶层安全总纲与资产保护红线；"
-                                    f"若与实机画面条件不符可灵活降级）：{focus_goal}"
+                                    f"Human set active focus goal: {focus_goal}"
                                 )
                     elif lower == "/stop":
+                        seen_controls.add(key)
+                        runtime.artifacts.record("user_control", control)
                         stop_requested = True
                         break
-                    elif lower.startswith("/instruct "):
-                        message = text[10:].strip()
-                        if message:
-                            control_redirects.append(
-                                "用户临时提示（一次性暂态参考，绝不覆盖顶层安全总纲；"
-                                f"若与当前实机画面不符请以实机为准）：{message}"
-                            )
                     else:
-                        control_redirects.append(
-                            "用户临时提示（一次性暂态参考，绝不覆盖顶层安全总纲；"
-                            f"若与当前实机画面不符请以实机为准）：{text}"
-                        )
+                        message = text[10:].strip() if lower.startswith("/instruct ") else text
+                        if message and source != "system2_auditor" and directive_ledger is not None:
+                            try:
+                                directive_ledger.add(
+                                    message,
+                                    directive_id=str(control.get("id") or "").strip() or None,
+                                    created_at=control.get("created_at"),
+                                )
+                                fresh_user_directive = True
+                            except (OSError, TimeoutError):
+                                continue
+                        elif message:
+                            control_redirects.append(message)
+                            recall_sources.append(message)
+                        seen_controls.add(key)
+                        runtime.artifacts.record("user_control", control)
                 if stop_requested:
                     session.finished = True
                     runtime.stop("user_stop")
                     break
+            active_directive_items = directive_ledger.active() if directive_ledger is not None else []
+            active_directive_ids = [item["id"] for item in active_directive_items]
+            inject_directive_exclusive = bool(
+                active_directive_items
+                and (fresh_user_directive or retry_user_directive or not turns)
+            )
+            if inject_directive_exclusive:
+                control_redirects.insert(0, format_user_directives(active_directive_items))
             if not turns and ledger is not None and (memory := getattr(runtime.context, "game_memory", None)):
                 memory.agenda.reconcile(ledger, promote=True)
+            periodic_due = bool(remind_after_wait or turns - last_todo_check >= remind_interval)
             if not control_redirects and (
                 audit_controls
                 or not turns
-                or remind_after_wait
-                or turns - last_todo_check >= remind_interval
+                or periodic_due
             ):
                 items = ledger.read() if ledger is not None else []
                 if audit_controls:
@@ -252,24 +313,38 @@ def play_loop(
                         if not items or closed_at == max(t["updated_at"] for t in items):
                             text = note
                     if text:
-                        control_redirects.append(text.removeprefix("/instruct "))
+                        cleaned_audit = text.removeprefix("/instruct ")
+                        control_redirects.append(cleaned_audit)
+                        recall_sources.append(cleaned_audit)
                     audit_controls.clear()
                 if not control_redirects and (focus := focus_todo(items)):
                     # Recovery includes the full queue. Keep ordinary reminders narrow.
-                    control_redirects.append(format_active_todos([focus] if turns else items, reminder=bool(turns)))
+                    todo_text = format_active_todos([focus] if turns else items, reminder=bool(turns))
+                    control_redirects.append(todo_text)
+                    recall_sources.append(todo_text)
+                if active_directive_items and periodic_due:
+                    control_redirects.insert(0, format_user_directives(active_directive_items))
                 last_todo_check = turns
                 remind_after_wait = False
-            if (not control_redirects and not focus_goal and turns >= next_schedule_check
+            if (not control_redirects and not focus_goal and not active_directive_items
+                    and turns >= next_schedule_check
                     and (memory := getattr(runtime.context, "game_memory", None))):
                 next_schedule_check = turns + 12
                 try:
                     if due := memory.agenda.reminder():
                         control_redirects.append(due)
+                        recall_sources.append(due)
                 except OSError:
                     pass  # A busy archive must not terminate the current action loop.
-            if control_redirects and getattr(runtime.context, "game_memory", None):
-                if history := runtime.context.recall("\n".join(control_redirects)):
+            # Only recall historical notes for autonomous audit/schedule reminders,
+            # never for fresh human directives (avoids stale negative warnings overriding human intent).
+            if recall_sources and getattr(runtime.context, "game_memory", None):
+                if history := runtime.context.recall("\n".join(recall_sources)):
                     control_redirects.append(history)
+            injected_directives_this_turn = bool(
+                active_directive_items
+                and (inject_directive_exclusive or (periodic_due and not audit_controls))
+            )
             if not turns and not playbook_redirect and playbook is not None:
                 if content := playbook.read():
                     playbook_redirect = playbook_prompt(content)
@@ -290,6 +365,8 @@ def play_loop(
                 if phase == Phase.STEP and delivered == session.current
                 else session.current
             )
+            if redirect and not observation.observations and session.current.observations:
+                observation = session.current
             blocks: tuple[str | ObservationBundle, ...] = ()
             if redirect and observation.observations:
                 blocks = (SCREEN_PROMPT, observation)
@@ -308,6 +385,17 @@ def play_loop(
                     time.sleep(0.25)
                     step_started = time.monotonic()
             result = backend.run(task_input)
+            if injected_directives_this_turn:
+                if directive_ledger is not None and result.returncode == 0 and session.decisions > before:
+                    try:
+                        directive_ledger.mark_injected(active_directive_ids)
+                    except (OSError, TimeoutError):
+                        pass
+                    retry_user_directive = False
+                else:
+                    retry_user_directive = True
+            else:
+                retry_user_directive = False
             if session.decisions > before:
                 for entry in session.private[before + 1 : session.decisions + 1]:
                     action_name = entry["action"]["name"]

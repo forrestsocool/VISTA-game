@@ -46,6 +46,7 @@ VISTA_TOOLS = (
     "read_working",
     "write_working",
     "update_audit_todo",
+    "update_user_directive",
     "save_compact_checkpoint",
 )
 
@@ -401,16 +402,25 @@ def system_prompt(
             "On first entry, material changes or contradictions use record_fact with the exact "
             "feature label. Separate durable discoveries from counts, eligibility and settlements. "
             "Unknown today cannot erase prior proof. Resolve conflicts on screen.",
-            "Record one clearly readable currency with record_asset on first sight each session. "
+            "Record visible core progression scalars (level, stage, combat power/rating, "
+            "primary currency, and idle bound containers) with record_fact/record_asset "
+            "at first sight and after material changes. "
+            "When ACTIVE_USER_DIRECTIVES are present, prioritize them over routine "
+            "autonomous farming/audits while respecting hard safety redlines; once verified "
+            "on screen or blocked by a real obstacle, report via update_user_directive. "
             "Use a single tap for spending, including upgrades and using up any item, even bound. "
             "Never use a sequence, key or "
             "gesture to confirm costs. Audit proposals never authorize consumption. Use "
             "record_asset for each exact stack on the current confirmation event. "
             "Set intent=ui for free interactions. For intent=spend name the feature in topic and "
-            "include spend with current event, exact applicable rule, visible prerequisite "
-            "and reserve basis, destruction risk, and every resource's spendable balance, "
-            "total cost and reserved amount. Never guess zero reserve. If uncertain inspect "
-            "or mark blocked. Afterward verify actual balances and attributes with record_asset.",
+            "include spend with current event, applicable rule (from PLAYBOOK or active user "
+            "directive, plus directive_id when fulfilling one; pure bound zero-risk items do not "
+            "require a verbatim PLAYBOOK quote), visible prerequisite and reserve basis, "
+            "destruction risk, and every resource's spendable balance, total cost and reserved "
+            "amount. Never guess zero reserve on shared currencies. For unknown bound zero-risk "
+            "containers or core crafting/upgrade menus, prefer a single bounded safe probe "
+            "(e.g. open 1 bound box or perform 1 safe upgrade) and verify actual capability "
+            "gains afterward instead of looping read-only forever.",
             (
                 "Re-locate targets on the current panel. GUIDE and review coordinates "
                 "can be stale. After a scroll check the row label beside the button. "

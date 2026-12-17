@@ -34,6 +34,7 @@ from vista.core.playbook import (  # noqa: E402
     Playbook,
     parse_playbook_command,
 )
+from vista.core.user_directives import UserDirectiveLedger  # noqa: E402
 
 ACTION_TOOLS = frozenset(
     {"tap", "long_press", "long_press_drag", "tap_sequence", "swipe", "key", "text", "wait", "reload"}
@@ -837,7 +838,8 @@ class RunState:
                 if parsed is not None:
                     is_clear, val = parsed
                     focus_goal = "" if is_clear else val
-        effective = compose_effective_goal(base_goal, focus_goal)
+        active_directives = UserDirectiveLedger(self.control_dir).active()
+        effective = compose_effective_goal(base_goal, focus_goal, active_directives)
         return {
             "base_goal": base_goal,
             "focus_goal": focus_goal,
@@ -1182,6 +1184,7 @@ class RunState:
         else:
             status = "waiting"
         commands = self.controls.list()[-80:]
+        user_directives = UserDirectiveLedger(self.control_dir).read()
         with self._lock:
             effort = self._effort or manifest.get("effort") or result.get("effort")
             effort_reason = self._effort_reason
@@ -1220,6 +1223,7 @@ class RunState:
             "latest_image_mtime": latest.stat().st_mtime_ns if latest else None,
             "timeline": timeline,
             "commands": commands,
+            "user_directives": user_directives,
             "guide": docs["guide"]["content"],
             "working": docs["working"]["content"],
             "playbook": docs["playbook"]["content"],
@@ -1366,13 +1370,38 @@ class Handler(BaseHTTPRequestHandler):
         if action == "nudge":
             text = str(payload.get("text") or "").strip()
             if not text:
-                self._send_json({"ok": False, "message": "请输入临时微调提示内容"}, HTTPStatus.BAD_REQUEST)
+                self._send_json({"ok": False, "message": "请输入指令内容"}, HTTPStatus.BAD_REQUEST)
                 return True
             record = self.state.controls.append("instruction", text)
+            directive = UserDirectiveLedger(self.state.control_dir).add(
+                text,
+                directive_id=str(record.get("id") or "") or None,
+                created_at=record.get("created_at"),
+            )
             self._send_json(
                 {
                     "ok": True,
-                    "message": "临时微调提示已发送（单轮暂态生效，不影响顶层安全总纲）。",
+                    "message": "高优持久指令已下发（System-1 与 System-2 同步生效，完成或取消前持续保留）。",
+                    "record": record,
+                    "directive": directive,
+                }
+            )
+            return True
+
+        if action == "directive_cancel":
+            directive_id = str(payload.get("directive_id") or "").strip() or None
+            reason = str(payload.get("reason") or "用户从控制台取消").strip()
+            cancelled = UserDirectiveLedger(self.state.control_dir).cancel(directive_id, reason=reason)
+            record = self.state.controls.append(
+                "directive_cancel",
+                reason,
+                directive_id=directive_id or "",
+            )
+            self._send_json(
+                {
+                    "ok": True,
+                    "message": f"已取消 {len(cancelled)} 条活跃指令。" if cancelled else "当前没有匹配的活跃指令。",
+                    "cancelled": cancelled,
                     "record": record,
                 }
             )
@@ -2614,11 +2643,41 @@ function renderTimeline(items) {
   if (autoScroll) streamPane.scrollTop = streamPane.scrollHeight;
 }
 
-function renderCommands(commands) {
+function renderCommands(commands, directives = []) {
   const el = $('commands');
-  if (!commands.length) { el.innerHTML = '<div class="empty">暂无人工交互记录</div>'; return; }
+  const activeDirs = (directives || []).filter((d) => d.status === 'active');
+  const recentDirs = (directives || []).slice(-10).reverse();
+  const statusMap = {
+    active: ['进行中', '#f59e0b'],
+    verified: ['已完成', '#22c55e'],
+    blocked: ['受阻', '#ef4444'],
+    cancelled: ['已取消', '#64748b'],
+  };
+  let html = '';
+  if (recentDirs.length) {
+    html += `<div style="margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid #243447;">`
+      + `<div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;margin-bottom:4px;">`
+      + `<b style="color:#f59e0b;">持久用户指令（活跃 ${activeDirs.length}）</b>`
+      + (activeDirs.length ? `<button type="button" onclick="cancelUserDirective('')" style="font-size:11px;padding:2px 6px;">全部取消</button>` : '')
+      + `</div>`
+      + recentDirs.map((d) => {
+        const [stLabel, stColor] = statusMap[d.status] || [d.status || '未知', '#94a3b8'];
+        const ev = d.evidence ? `<div style="font-size:11px;color:#94a3b8;margin-top:2px;">回执：${esc(String(d.evidence).slice(0, 140))}</div>` : '';
+        const cancelBtn = d.status === 'active'
+          ? ` <button type="button" onclick="cancelUserDirective('${esc(d.id)}')" style="font-size:11px;padding:1px 5px;margin-left:4px;">取消</button>`
+          : '';
+        return `<div style="font-size:12px;padding:4px 0;border-bottom:1px dashed #1e293b;">`
+          + `<span style="color:${stColor};font-weight:600;">[${esc(stLabel)}]</span> `
+          + `${esc(String(d.text || '').slice(0, 140))}`
+          + ` <span style="font-size:11px;color:#64748b;">(注入 ${Number(d.injected_count || 0)} 次)</span>`
+          + cancelBtn + ev + `</div>`;
+      }).join('')
+      + `</div>`;
+  }
+  if (!commands.length && !recentDirs.length) { el.innerHTML = '<div class="empty">暂无人工交互记录</div>'; return; }
   const kindMap = {
-    instruction: '临时提示',
+    instruction: '持久指令',
+    directive_cancel: '取消指令',
     focus_goal: '阶段侧重',
     focus_clear: '恢复默认总纲',
     playbook: '参考攻略更新',
@@ -2626,11 +2685,20 @@ function renderCommands(commands) {
     stop: '停止请求',
     goal: '阶段侧重',
   };
-  el.innerHTML = commands.slice(-25).reverse().map((c) => {
+  html += commands.slice(-25).reverse().map((c) => {
     const label = kindMap[c.kind] || c.kind || '提示';
     const preview = String(c.text || '').replace(/\s+/g, ' ').slice(0, 140);
     return `<div style="font-size:12px;color:var(--muted);padding:4px 0;border-bottom:1px solid #182330;"><b style="color:var(--accent);">${esc(label)}</b> · ${esc(preview)}</div>`;
   }).join('');
+  el.innerHTML = html;
+}
+
+async function cancelUserDirective(directiveId) {
+  try {
+    const res = await postAction({ action: 'directive_cancel', directive_id: directiveId || '' });
+    showToast(res.message || (res.ok ? '已取消' : '取消失败'), !res.ok);
+    if (res.ok) await tick();
+  } catch (e) { showToast('取消失败：' + e, true); }
 }
 
 function refreshLiveFrame() {
@@ -2795,7 +2863,7 @@ async function tick() {
     renderAnalytics(state);
     renderDocuments(state);
     renderTimeline(state.timeline || []);
-    renderCommands(state.commands || []);
+    renderCommands(state.commands || [], state.user_directives || []);
   } catch (error) {
     $('updated').textContent = '连接中断';
   }

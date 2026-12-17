@@ -36,8 +36,15 @@ from vista.benchmarks.cloudphone.liveness import player, publication_lock
 from vista.core.audit_todos import (
     RECEIPT_INSTRUCTION, AuditTodo, AuditTodoLedger, active_todos, focus_todo, proposal_text,
 )
-from vista.core.game_memory import GameMemory, budget_error, cited
+from vista.core.game_memory import (
+    GameMemory,
+    all_bound_costs,
+    authorized_by_directive,
+    budget_error,
+    cited,
+)
 from vista.core.playbook import PLAYBOOK_NAME, Playbook
+from vista.core.user_directives import UserDirectiveLedger, format_user_directives
 from vista.core.session import atomic_write_text
 from vista.benchmarks.cloudphone.liveness import handoff
 from vista.core.tools import MAX_GUIDE_CHARS
@@ -415,19 +422,36 @@ request a read-only panel check. Opening a panel does not prove action eligibili
    panels with rewards relevant to the goal. Ask System-1 to verify claims or
    registrations by checking for a cleared badge, rising counter, or other
    visible confirmation.
-4. Bound growth assets. Review both memories for unused summon tickets,
-   skillbook chests, stat books or elixirs, collection items, and upgrade
-   materials. Have System-1 use inspect on tooltips to verify which are bound or
-   untradable. Before any spend, verify higher-priority requirements, all costs,
-   post-spend reserves and actual attribute benefit. Total power alone is insufficient.
-   When any input is unknown, propose an observation instead of consumption.
-   Protect tradable currencies and uncertain assets in accordance with the
-   top-level goal and PLAYBOOK constraints.
-   Verify eligibility and consequences before recommending liquidation.
-5. Stagnation and higher-yield progression. A hotspot is the top-left of a 20px
-   bucket. dup_tap_ratio counts reuse anywhere in the telemetry window. Neither
-   measures misclicks. Compare surrounding frames for actual loops. Distinguish
-   productive timed combat from idle waits. Compare progress per minute.
+4. Bound growth assets, capability progression & bounded safe probes.
+   Review both memories for unused bound containers (chests/boxes/tickets),
+   bound upgrade/crafting materials, and unexplored core capability systems
+   (e.g. crafting, forging, enhancement, gear/character/skill/talent/building
+   upgrades). Have System-1 verify bound/untradable status before spending.
+   Protect tradable currencies and hard safety redlines (no real-money purchases,
+   no unauthorized paid-currency spending, no disposing of equipped/tradable assets,
+   and no destructive/downgrade-risk upgrades). Outside those redlines:
+   - Bottleneck-driven progression: whenever combat/stage progression stalls
+     (repeated deaths, failed bosses/stages, supply drain exceeding income, or
+     flat progress) OR bound growth containers/materials sit idle, prioritize
+     actionable capability-upgrade objectives (opening bound containers,
+     crafting/upgrading gear or core power systems) over endless low-yield AFK.
+   - Bounded safe probe: do NOT stall forever in read-only loops merely because
+     a bound container's contents or an upgrade recipe is not yet known. When an
+     action touches only verified bound/zero-risk resources with no destructive
+     warning, propose one bounded safe probe (e.g. open 1 bound box or inspect
+     a core crafting/upgrade menu and perform 1 safe upgrade) with an explicit
+     stop condition and verify real capability/attribute/power delta afterward.
+   - Verify actual attribute/capability gains alongside total power or rating.
+   - Active human directives in `goal` take top priority over routine farming or
+     audits; plan concrete steps for them and NEVER emit read-only/prohibition
+     directives that contradict an active human directive.
+5. Stagnation, game-agnostic telemetry & higher-yield progression.
+   A hotspot is the top-left of a 20px bucket. dup_tap_ratio counts reuse
+   anywhere in the telemetry window. Neither measures misclicks. Compare
+   surrounding frames for actual loops. Distinguish productive timed combat
+   from idle waits. Track game-agnostic visual scalars via record_fact/record_asset
+   (level, stage, power/rating, primary currency, idle bound containers) even
+   when automatic HUD OCR is empty, and compare progress per minute.
    Match the same open panel and layout when judging coordinates. Give control
    labels and visual anchors, never reusable tap coordinates.
 6. Audit follow-through. Review the previous directives, status, defer counts,
@@ -492,7 +516,9 @@ Return only one valid JSON object with exactly these fields:
   concrete outcome with any ID and gain tags first), "next" (one visible step),
   "verify" (observable completion), "kind" ("outcome" or "observation"),
   "decision" ("aligned", "conflict" or "uncertain"), "spends" (boolean),
-  "rule" (applicable exact PLAYBOOK substring), "evidence" (frame and rationale).
+  "rule" (applicable PLAYBOOK or active human directive substring; optional for
+  pure bound zero-risk items), "directive_id" (optional active human directive
+  ID when fulfilling one), "evidence" (frame and rationale).
   Never replace a goal with a generic balance check. Use a separate observation
   only for a specific unresolved question, never repeat answered checks or
   relabel existing outcomes as observations. No recommendation authorizes spending.
@@ -900,11 +926,16 @@ def _next_audit_ns() -> int:
         return _last_audit_ns
 
 
-def _proposals(normalized: dict[str, Any], book: str,
-               unavailable: set[str] | None = None) -> list[tuple[str, str, str]]:
+def _proposals(
+    normalized: dict[str, Any],
+    book: str,
+    unavailable: set[str] | None = None,
+    active_directives: list[dict[str, Any]] | None = None,
+) -> list[tuple[str, str, str]]:
     """Select goals, never execution permissions. No classification from prose."""
     accepted = []
     checks = normalized.get("policy_checks") or []
+    directives_ctx = active_directives or []
     for index, action in enumerate(normalized["directives"]):
         check = checks[index] if index < len(checks) else {}
         decision = check.get("decision")
@@ -922,10 +953,22 @@ def _proposals(normalized: dict[str, Any], book: str,
         if (check.get("spends") is True or check.get("budget")
                 or (decision == "uncertain" and kind != "observation")):
             rule, evidence = check.get("rule"), check.get("evidence")
-            feasible = (decision == "aligned" and check.get("spends") is True and kind != "observation"
-                        and isinstance(rule, str) and cited(rule, book)
-                        and isinstance(evidence, str) and len(evidence.strip()) >= 8
-                        and not budget_error(check.get("budget")))
+            budget = check.get("budget")
+            rule_str = rule if isinstance(rule, str) else ""
+            rule_authorized = (
+                cited(rule_str, book)
+                or authorized_by_directive(rule_str, check.get("directive_id"), directives_ctx)
+                or all_bound_costs(budget)
+            )
+            feasible = (
+                decision == "aligned"
+                and check.get("spends") is True
+                and kind != "observation"
+                and rule_authorized
+                and isinstance(evidence, str)
+                and len(evidence.strip()) >= 8
+                and not budget_error(budget)
+            )
             if feasible:
                 kind = "outcome"
             else:
@@ -938,8 +981,12 @@ def _proposals(normalized: dict[str, Any], book: str,
     return accepted
 
 
-def checked_directives(normalized: dict[str, Any], book: str) -> list[str]:
-    return [text for text, _, _ in _proposals(normalized, book)]
+def checked_directives(
+    normalized: dict[str, Any],
+    book: str,
+    active_directives: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    return [text for text, _, _ in _proposals(normalized, book, active_directives=active_directives)]
 
 
 def apply_audit_result(
@@ -964,10 +1011,13 @@ def apply_audit_result(
                 except ValueError as exc:
                     plans.append(str(exc))
         unavailable = memory.agenda.reconcile(ledger, promote=True)
-    proposals = _proposals(normalized, book, unavailable)
-    if len(proposals) != len(normalized["directives"]) or any(
-            check.get("decision") in ("conflict", "uncertain") or check.get("spends") is True
-            for check in normalized["policy_checks"]):
+    active_directives = _read_active_user_directives(run_dir / "control")
+    proposals = _proposals(normalized, book, unavailable, active_directives=active_directives)
+    has_conflict_or_uncertain = any(
+        check.get("decision") in ("conflict", "uncertain")
+        for check in normalized["policy_checks"]
+    )
+    if len(proposals) != len(normalized["directives"]) or has_conflict_or_uncertain:
         normalized["diagnosis"] = "Follow only applicable objectives below."
         normalized["stale_or_wrong_guide_claims"] = []
         normalized["updated_guide"] = None
@@ -1103,19 +1153,63 @@ def _read_memory(run_dir: Path, name: str) -> str:
     return ""
 
 
-def compose_effective_goal(base_goal: str, focus_goal: str = "") -> str:
-    """Combine the immutable base safety charter with an optional transient focus."""
+def compose_effective_goal(
+    base_goal: str,
+    focus_goal: str = "",
+    active_user_directives: list[dict[str, Any]] | None = None,
+) -> str:
+    """Combine the base charter, optional focus goal, and active persistent human directives."""
+    parts: list[str] = []
     base = base_goal.strip()
     focus = focus_goal.strip()
-    if not focus:
-        return base
-    if not base:
-        return focus
-    return (
-        f"{base}\n\n"
-        "【当前阶段临时侧重（暂态参考，绝不覆盖或削弱上方顶层安全总纲与资产保护红线；"
-        f"若与实机画面条件不符可灵活降级）】：{focus}"
-    )
+    if base:
+        parts.append(base)
+    if focus:
+        parts.append(f"【当前阶段侧重（优先目标，仍遵守核心安全红线）】：{focus}")
+    if active_user_directives:
+        directive_lines = [
+            "【人类当前高优先级指令（System-1 与 System-2 必须优先围绕其拆解可执行步骤并验证；"
+            "在满足硬安全红线前提下，严禁生成与这些指令方向相悖的只读或禁止 todo）】："
+        ]
+        for idx, item in enumerate(active_user_directives, 1):
+            did = str(item.get("id") or f"dir-{idx}")
+            text = str(item.get("text") or "").strip()
+            if text:
+                directive_lines.append(f"{idx}. [{did}] {text}")
+        if len(directive_lines) > 1:
+            parts.append("\n".join(directive_lines))
+    return "\n\n".join(parts)
+
+
+def _read_active_user_directives(control_dir: Path) -> list[dict[str, Any]]:
+    try:
+        if not control_dir.is_dir():
+            return []
+        ledger = UserDirectiveLedger(control_dir)
+        if ledger.path.is_file():
+            return list(ledger.active())
+    except OSError:
+        return []
+    # Backward-compatible fallback for runs created before user_directives.json existed.
+    fallback: list[dict[str, Any]] = []
+    try:
+        records = _jsonl(control_dir / "inbox.jsonl")
+    except OSError:
+        return []
+    for control in records:
+        kind = str(control.get("kind") or "").strip().lower()
+        source = str(control.get("source") or "").strip().lower()
+        if kind == "directive_cancel":
+            target = str(control.get("directive_id") or "").strip()
+            fallback = [d for d in fallback if target and d.get("id") != target] if target else []
+            continue
+        if kind == "instruction" and source != "system2_auditor":
+            text = str(control.get("text") or "").strip()
+            if text and not text.lower().startswith(("/stop", "/goal", "/playbook")):
+                did = str(control.get("id") or f"inbox-{len(fallback)+1}")
+                fallback = [d for d in fallback if d.get("text") != text]
+                fallback.append({"id": did, "text": text, "status": "active"})
+    return fallback[-5:]
 
 
 def parse_focus_goal_text(text: str) -> tuple[bool, str] | None:
@@ -1160,7 +1254,8 @@ def _read_goal(run_dir: Path) -> str:
             if parsed is not None:
                 is_clear, val = parsed
                 focus_goal = "" if is_clear else val
-    return compose_effective_goal(base_goal, focus_goal)
+    active_directives = _read_active_user_directives(run_dir / "control")
+    return compose_effective_goal(base_goal, focus_goal, active_directives)
 
 
 def run_audit_once(

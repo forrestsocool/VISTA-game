@@ -15,6 +15,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from vista.core.audit_todos import AuditTodoLedger, format_active_todos
+from vista.core.user_directives import (
+    UPDATE_USER_DIRECTIVE_TOOL,
+    UserDirectiveLedger,
+    format_user_directives,
+)
 from vista.core.dispatcher import GameToolDispatcher
 from vista.core.agenda import TASK_TOOL
 from vista.core.trades import LISTINGS_TOOL, TRADE_TOOL, record_trade, reprice_error, sync_listings
@@ -89,6 +94,7 @@ class TaskContext(SessionController):
         self.runtime: TaskRuntime | None = None
         self.directory: Path | None = None
         self.audit_todos: AuditTodoLedger | None = None
+        self.user_directives: UserDirectiveLedger | None = None
         self.playbook: Playbook | None = None
         self.game_memory: GameMemory | None = None
         self._recent_recall: list[str] = []
@@ -221,7 +227,10 @@ class TaskContext(SessionController):
         if arguments.get("spend") and event is not None:
             try:
                 book = self.playbook.read() if self.playbook else ""
-                error = self.game_memory.check_spend(arguments["spend"], event, book or "")
+                directives = self.user_directives.active() if self.user_directives else ()
+                error = self.game_memory.check_spend(
+                    arguments["spend"], event, book or "", active_directives=directives
+                )
                 # Stack history normally arrived with record_asset. If the feature
                 # itself first appears on confirmation, surface it before dispatch.
                 if notes := self.recall(arguments.get("topic", ""), label=True):
@@ -241,6 +250,11 @@ class TaskContext(SessionController):
         if self.audit_todos is None:
             return ""
         return format_active_todos(self.audit_todos.read())
+
+    def active_user_directives(self) -> str:
+        if self.user_directives is None:
+            return ""
+        return format_user_directives(self.user_directives.read())
 
     def configure(self, visible: Path, checkpoint_dir: Path) -> None:
         if self.playbook is not None:
@@ -734,6 +748,34 @@ class TaskContext(SessionController):
             raise ValueError("The context port does not execute environment actions")
 
     def _memory_reply(self, name: str, arguments: Any) -> ToolReply:
+        if name == "update_user_directive":
+            if self.user_directives is None:
+                return ToolReply(
+                    canonical({"ok": False, "error": "User directive ledger is unavailable."}),
+                    success=False,
+                )
+            try:
+                updated = self.user_directives.update(
+                    arguments["directive_id"],
+                    arguments["status"],
+                    evidence=arguments["evidence"],
+                )
+                remaining = len(self.user_directives.active())
+            except (KeyError, ValueError, OSError, TimeoutError) as exc:
+                return ToolReply(
+                    canonical({"ok": False, "error": str(exc)}),
+                    success=False,
+                )
+            return ToolReply(
+                canonical(
+                    {
+                        "ok": True,
+                        "id": updated["id"],
+                        "status": updated["status"],
+                        "remaining_active": remaining,
+                    }
+                )
+            )
         if name in ("schedule_task", "record_trade", "sync_listings"):
             if not self.game_memory:
                 return ToolReply("No game memory.", success=False)
@@ -937,8 +979,8 @@ class TaskContext(SessionController):
         definitions = build_tools(
             self.display_size, include_compact_checkpoint=self.backend == "codex"
         )
-        for original in (*definitions, UPDATE_AUDIT_TODO_TOOL, ASSET_TOOL, FACT_TOOL, TASK_TOOL,
-                         TRADE_TOOL, LISTINGS_TOOL):
+        for original in (*definitions, UPDATE_AUDIT_TODO_TOOL, UPDATE_USER_DIRECTIVE_TOOL,
+                         ASSET_TOOL, FACT_TOOL, TASK_TOOL, TRADE_TOOL, LISTINGS_TOOL):
             definition = copy.deepcopy(original)
             name = definition["name"]
             if name == "play":
@@ -1026,8 +1068,9 @@ class TaskContext(SessionController):
             effect = (
                 Effect.MEMORY
                 if name.startswith("write_")
-                or name in {"save_compact_checkpoint", "update_audit_todo", "record_asset",
-                            "record_fact", "schedule_task", "record_trade", "sync_listings"}
+                or name in {"save_compact_checkpoint", "update_audit_todo", "update_user_directive",
+                            "record_asset", "record_fact", "schedule_task", "record_trade",
+                            "sync_listings"}
                 else Effect.NONE
             )
             bindings.append(

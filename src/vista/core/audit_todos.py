@@ -80,18 +80,38 @@ def measurements(evidence: str) -> list[dict[str, object]]:
     return result
 
 
+def _parse_metric_number(raw: str) -> int | float:
+    return float(raw) if "." in raw else int(raw)
+
+
 def _deltas(evidence: str, frames: list[int]) -> list[dict[str, object]]:
     if len(frames) != 2 or frames[1] <= frames[0]:
         return []
     source = re.search(r"\bsource=(chest|mail|quest|upgrade|farm|other)\b", evidence)
-    return [
-        dict(metric=metric, before=int(a), after=int(b), delta=int(b)-int(a),
-             source=source[1] if source else "unknown", frames=[frames[0], frames[-1]])
-        for metric, a, b in re.findall(
-            rf"\b({_METRIC})=" r"(\d{1,15})->(\d{1,15})(?!\d|[,.]\d)",
-            evidence,
+    results: list[dict[str, object]] = []
+    for metric, a_raw, b_raw in re.findall(
+        rf"\b({_METRIC})="
+        r"(?<!,)(\d{1,15}(?:\.\d{1,6})?)(?!,\d)->(\d{1,15}(?:\.\d{1,6})?)(?!\d|,\d|\.\d)",
+        evidence,
+    ):
+        before = _parse_metric_number(a_raw)
+        after = _parse_metric_number(b_raw)
+        delta: int | float = (
+            round(after - before, 6)
+            if isinstance(before, float) or isinstance(after, float)
+            else after - before
         )
-    ]
+        results.append(
+            dict(
+                metric=metric,
+                before=before,
+                after=after,
+                delta=delta,
+                source=source[1] if source else "unknown",
+                frames=[frames[0], frames[-1]],
+            )
+        )
+    return results
 
 
 def _would_cycle(items: dict[str, AuditTodo], child: str, parent: str) -> bool:

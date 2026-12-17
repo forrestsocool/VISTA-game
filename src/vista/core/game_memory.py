@@ -68,7 +68,9 @@ SPEND_SCHEMA = {
     "properties": {
         "event": {"type": "integer", "minimum": 0},
         "rule": {"type": "string", "maxLength": 180,
-                 "description": "Exact applicable PLAYBOOK excerpt, empty only when there is no playbook."},
+                 "description": "Exact applicable PLAYBOOK or active user directive excerpt; may be empty for pure bound zero-risk items or when no playbook exists."},
+        "directive_id": {"type": "string", "maxLength": 128,
+                         "description": "Optional active user directive ID authorizing this safe spend."},
         "basis": {"type": "string", "minLength": 8, "maxLength": 240,
                   "description": "Screen evidence for prerequisite, intended benefit and reserve calculation."},
         "risk": {"type": "string", "enum": ["safe", "destruction", "unknown"]},
@@ -89,6 +91,33 @@ SPEND_SCHEMA = {
 def cited(rule: str, book: str) -> bool:
     return not book.strip() or (len(rule.strip()) >= min(4, len(book.strip()))
                                 and rule.strip() in book)
+
+
+def authorized_by_directive(
+    rule: str,
+    directive_id: str | None,
+    active_directives: list[dict] | tuple[dict, ...] = (),
+) -> bool:
+    if not active_directives:
+        return False
+    did = str(directive_id or "").strip()
+    if did and any(str(d.get("id") or "").strip() == did for d in active_directives):
+        return True
+    cleaned_rule = str(rule or "").strip()
+    if len(cleaned_rule) >= 4:
+        for d in active_directives:
+            text = str(d.get("text") or "").strip()
+            if text and cleaned_rule in text:
+                return True
+    return False
+
+
+def all_bound_costs(rows: object) -> bool:
+    return (
+        isinstance(rows, list)
+        and bool(rows)
+        and all(isinstance(row, dict) and row.get("binding") == "bound" for row in rows)
+    )
 
 
 def budget_error(rows: object) -> str:
@@ -250,15 +279,27 @@ class GameMemory:
                         row["event"], json.dumps(row, ensure_ascii=False)))
             return self.agenda.signal(db, "asset:" + row["item"].strip(), str(row["amount"]))
 
-    def check_spend(self, plan: dict, event: int, book: str) -> str:
+    def check_spend(
+        self,
+        plan: dict,
+        event: int,
+        book: str,
+        *,
+        active_directives: list[dict] | tuple[dict, ...] = (),
+    ) -> str:
         if plan["event"] != event:
             return "Stale event. Verify the current confirmation screen."
         if plan["risk"] != "safe" or len(plan["basis"].strip()) < 8:
             return "Unsafe or unverified outcome. Inspect prerequisites and risk."
-        if not cited(plan["rule"], book):
-            return "Call read_playbook and copy a short exact applicable quote. Do not retry as ui."
         if error := budget_error(plan["costs"]):
             return error
+        rule_ok = (
+            cited(plan["rule"], book)
+            or authorized_by_directive(plan["rule"], plan.get("directive_id"), active_directives)
+            or all_bound_costs(plan["costs"])
+        )
+        if not rule_ok:
+            return "Call read_playbook and copy a short exact applicable quote (or pass active directive_id). Do not retry as ui."
         for row in plan["costs"]:
             key = row["item"].casefold().strip()
             with self.db() as db:
