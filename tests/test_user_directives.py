@@ -372,6 +372,99 @@ class GenericOptimizationTests(unittest.TestCase):
         self.assertEqual(measurements("event 1 -> event 5 gold=1,000->2,000 source=quest"), [])
         self.assertEqual(measurements("event 1 -> event 5 gold=100->2,000 source=quest"), [])
 
+    def test_bound_material_plus_small_ordinary_fee_passes_without_playbook_quote(self) -> None:
+        runtime = self.make_runtime(turns=3)
+        ev0 = runtime.context._current_ref[0]
+        # Record bound upgrade stone + ordinary currency on current event
+        self.assertTrue(
+            runtime.execute(
+                "record_asset",
+                {"event": ev0, "item": "upgrade_stone", "amount": 50, "kind": "item", "binding": "bound", "facts": "50 bound stones"},
+                "ra-s",
+            ).success
+        )
+        runtime.acknowledge("ra-s")
+        self.assertTrue(
+            runtime.execute(
+                "record_asset",
+                {"event": ev0, "item": "gold", "amount": 100000, "kind": "currency", "binding": "ordinary", "facts": "100k gold"},
+                "ra-g",
+            ).success
+        )
+        runtime.acknowledge("ra-g")
+
+        # 1. Bound stone + small (2%) ordinary gold fee -> allowed without verbatim PLAYBOOK quote (e.g. upgrading unequipped item safely)
+        combo_ok = {
+            "event": ev0,
+            "rule": "",
+            "basis": "Safely upgrade unequipped item (+0->+1, 100% safe, stays tradable) using idle bound stone + 2k fee",
+            "risk": "safe",
+            "costs": [
+                {"item": "upgrade_stone", "binding": "bound", "balance": 50, "cost": 1, "reserve": 0},
+                {"item": "gold", "binding": "ordinary", "balance": 100000, "cost": 2000, "reserve": 50000},
+            ],
+        }
+        res = runtime.execute("tap", {"x": 6, "y": 6, "intent": "spend", "spend": combo_ok}, "sp-combo-ok")
+        self.assertTrue(res.success, res.text)
+        runtime.acknowledge("sp-combo-ok")
+        runtime.begin_turn(runtime.prepare_input(Phase.STEP, observation=runtime.session.current))
+
+        # 2. Bound stone + LARGE (>10%) ordinary gold fee WITHOUT playbook quote -> STILL blocked!
+        ev1 = runtime.context._current_ref[0]
+        self.assertTrue(
+            runtime.execute(
+                "record_asset",
+                {"event": ev1, "item": "upgrade_stone", "amount": 49, "kind": "item", "binding": "bound", "facts": "49 bound stones"},
+                "ra-s2",
+            ).success
+        )
+        runtime.acknowledge("ra-s2")
+        self.assertTrue(
+            runtime.execute(
+                "record_asset",
+                {"event": ev1, "item": "gold", "amount": 98000, "kind": "currency", "binding": "ordinary", "facts": "98k gold"},
+                "ra-g2",
+            ).success
+        )
+        runtime.acknowledge("ra-g2")
+        combo_too_big = {
+            "event": ev1,
+            "rule": "",
+            "basis": "Attempt large 20% gold spend paired with 1 bound stone",
+            "risk": "safe",
+            "costs": [
+                {"item": "upgrade_stone", "binding": "bound", "balance": 49, "cost": 1, "reserve": 0},
+                {"item": "gold", "binding": "ordinary", "balance": 98000, "cost": 20000, "reserve": 50000},
+            ],
+        }
+        self.assertFalse(
+            runtime.execute("tap", {"x": 10, "y": 10, "intent": "spend", "spend": combo_too_big}, "sp-combo-big").success
+        )
+
+        # 3. Auditor _proposals accepts bound+small-ordinary unequipped value-add upgrade without verbatim PLAYBOOK quote
+        payload = {
+            "diagnosis": "Equipped items are at safe cap; upgrading unequipped item for higher trade/collection yield.",
+            "directives": ["Safely upgrade unequipped item to safe cap using idle bound stone and small fee."],
+            "policy_checks": [
+                {
+                    "kind": "outcome",
+                    "decision": "aligned",
+                    "spends": True,
+                    "rule": "",
+                    "evidence": "event 12 shows 50 idle bound stones and 100k gold; preview 100% safe and stays tradable",
+                    "budget": [
+                        {"item": "upgrade_stone", "binding": "bound", "balance": 50, "cost": 1, "reserve": 0},
+                        {"item": "gold", "binding": "ordinary", "balance": 100000, "cost": 2000, "reserve": 50000},
+                    ],
+                }
+            ],
+        }
+        accepted = auditor.checked_directives(payload, "Protect tradable items and paid currency.")
+        self.assertEqual(len(accepted), 1)
+        prompt = auditor.build_audit_prompt("", "", {})
+        self.assertIn("unequipped/inventory items", prompt)
+        self.assertIn("Trade value-add", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -120,6 +120,30 @@ def all_bound_costs(rows: object) -> bool:
     )
 
 
+def safe_bound_backed_costs(rows: object) -> bool:
+    """Allow pure bound costs, or bound-material growth paired with a small ordinary fee (<=10% balance)."""
+    if not isinstance(rows, list) or not rows:
+        return False
+    if all_bound_costs(rows):
+        return True
+    has_bound = False
+    for row in rows:
+        if not isinstance(row, dict):
+            return False
+        binding = row.get("binding")
+        if binding == "bound":
+            has_bound = True
+            continue
+        if binding != "ordinary":
+            return False
+        balance, cost = row.get("balance"), row.get("cost")
+        if type(balance) is not int or type(cost) is not int or balance <= 0:
+            return False
+        if cost * 10 > balance:
+            return False
+    return has_bound
+
+
 def budget_error(rows: object) -> str:
     if not isinstance(rows, list) or not 1 <= len(rows) <= 8:
         return "Provide all resource costs and reserves."
@@ -296,7 +320,7 @@ class GameMemory:
         rule_ok = (
             cited(plan["rule"], book)
             or authorized_by_directive(plan["rule"], plan.get("directive_id"), active_directives)
-            or all_bound_costs(plan["costs"])
+            or safe_bound_backed_costs(plan["costs"])
         )
         if not rule_ok:
             return "Call read_playbook and copy a short exact applicable quote (or pass active directive_id). Do not retry as ui."

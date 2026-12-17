@@ -38,10 +38,10 @@ from vista.core.audit_todos import (
 )
 from vista.core.game_memory import (
     GameMemory,
-    all_bound_costs,
     authorized_by_directive,
     budget_error,
     cited,
+    safe_bound_backed_costs,
 )
 from vista.core.playbook import PLAYBOOK_NAME, Playbook
 from vista.core.user_directives import UserDirectiveLedger, format_user_directives
@@ -442,6 +442,19 @@ request a read-only panel check. Opening a panel does not prove action eligibili
      a core crafting/upgrade menu and perform 1 safe upgrade) with an explicit
      stop condition and verify real capability/attribute/power delta afterward.
    - Verify actual attribute/capability gains alongside total power or rating.
+   - Value-add upgrades for unequipped / inventory items: NEVER assume only
+     currently equipped items deserve safe upgrades. When equipped slots are
+     already at their safe limit while bound upgrade materials or boxes sit
+     idle, actively evaluate unequipped/inventory items across three generic
+     high-yield uses:
+       (a) Upgrade-before-equip: higher-tier or better-stat unequipped items
+           whose base (+0) stats look weaker only until safely upgraded;
+       (b) Collection / archive / turn-in progression: unequipped items required
+           at a target upgrade level to unlock permanent stats or rewards;
+       (c) Trade value-add: tradable unequipped items whose market value rises
+           meaningfully above upgrade cost after safe upgrading—ONLY when the
+           preview confirms zero destruction risk AND the upgrade does NOT
+           convert the tradable item into bound/untradable.
    - Active human directives in `goal` take top priority over routine farming or
      audits; plan concrete steps for them and NEVER emit read-only/prohibition
      directives that contradict an active human directive.
@@ -958,7 +971,7 @@ def _proposals(
             rule_authorized = (
                 cited(rule_str, book)
                 or authorized_by_directive(rule_str, check.get("directive_id"), directives_ctx)
-                or all_bound_costs(budget)
+                or safe_bound_backed_costs(budget)
             )
             feasible = (
                 decision == "aligned"
