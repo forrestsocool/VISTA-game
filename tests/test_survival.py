@@ -18,6 +18,26 @@ def frame(hp, color="lime", y=10):
 
 
 class GaugeTests(unittest.TestCase):
+    def test_faint_fill_beyond_obscured_endpoint_needs_review(self):
+        g = Gauge.learn(frame(100), (20, 10, 200, 12), 100)
+        panel = frame(25)
+        ImageDraw.Draw(panel).rectangle((142, 10, 144, 21), fill="lime")
+        self.assertIsNone(g.measure(panel))
+
+    def test_three_way_conflicts(self):
+        g = Gauge.learn(frame(100), (20, 10, 200, 12), 100)
+        reading = read_hp(frame(20), [g], digits=21, reported=80)
+        self.assertEqual(reading.source, "conflict")
+        self.assertIsNone(reading.pct)
+        self.assertEqual(read_hp(frame(20), [g], 21, reported=19).pct, 21)
+
+    def test_warm_track_is_not_red_fill(self):
+        red = (250, 91, 91)
+        g = Gauge.learn(frame(100, red), (20, 10, 200, 12), 100)
+        low = frame(7, red)
+        ImageDraw.Draw(low).rectangle((34, 10, 219, 21), fill=(233, 186, 123))
+        self.assertAlmostEqual(g.measure(low), 7, delta=2)
+
     @unittest.skipUnless(os.getenv("VISTA_TEST_CHROME"), "requires local Chromium")
     def test_monitor_uses_playing_video_without_mutating_normal_captures(self):
         from playwright.sync_api import sync_playwright
@@ -25,7 +45,9 @@ class GaugeTests(unittest.TestCase):
         from vista.benchmarks.cloudphone.environment import capture_native_video
 
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(executable_path=os.environ["VISTA_TEST_CHROME"])
+            browser = pw.chromium.launch(
+                executable_path=os.environ["VISTA_TEST_CHROME"]
+            )
             page = browser.new_page()
             page.set_content('<video autoplay muted width="320" height="180"></video>')
             page.evaluate("""() => {
@@ -35,7 +57,9 @@ class GaugeTests(unittest.TestCase):
                 document.querySelector("video").srcObject = canvas.captureStream(20);
                 setInterval(() => ctx.fillRect(0,0,640,360), 50);
             }""")
-            page.wait_for_function("document.querySelector('video').currentTime > .1", timeout=5000)
+            page.wait_for_function(
+                "document.querySelector('video').currentTime > .1", timeout=5000
+            )
             locator = page.locator("video")
             sample = capture_native_video(locator, monitor=True)
             self.assertEqual((sample.width, sample.height), (640, 360))

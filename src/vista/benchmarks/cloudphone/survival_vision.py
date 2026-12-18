@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 import re
 import shutil
 import subprocess
@@ -16,6 +17,9 @@ from PIL import Image, ImageOps
 class Reading:
     pct: float | None = None
     source: str = "unknown"
+    bars: tuple[float, ...] = ()
+    digits: float | None = None
+    reported: float | None = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +107,8 @@ class Gauge:
         if not runs.size or runs[0] > 12:
             return None
         tip = int(runs[-1]) + 5
+        if tip < 90 and columns[max(90, tip + 5) :].sum() >= 3:
+            return None
         if columns[:tip].mean() < 0.45:
             return None
         # If the reference itself has no visible fill near the cut-off, the
@@ -122,10 +128,15 @@ class Gauge:
         # Compare the colour component separately from brightness for gradients.
         hue = crop - crop.mean(axis=2, keepdims=True)
         ref = np.array(self.color) - np.mean(self.color)
+        # A gold empty track can be close in RGB distance to a red bar.
+        # Check chromatic direction independently of intensity.
+        alignment = (hue @ ref) / np.maximum(
+            1, np.linalg.norm(hue, axis=2) * np.linalg.norm(ref)
+        )
         match = (np.linalg.norm(hue - ref, axis=2) < 0.67 * np.linalg.norm(ref)) & (
             np.ptp(crop, axis=2) >= 0.45 * np.ptp(self.color)
         )
-        return match.mean(axis=0) >= 0.30
+        return (match & (alignment >= 0.92)).mean(axis=0) >= 0.30
 
 
 def parse_fraction(text, maximum):
@@ -149,8 +160,19 @@ def ocr_hp(image, region):
     ):
         return None
     crop = image.crop((x, y, x + w, y + h)).convert("L")
+    enlarged = ImageOps.autocontrast(crop.resize((4 * w, 4 * h)))
+    raw = _read_digits(enlarged, maximum)
+    if raw is not None:
+        return raw
+    clean = ImageOps.expand(
+        enlarged.point(lambda v: 255 if v < 117 else 0), border=8, fill=255
+    )
+    return _read_digits(clean, maximum)
+
+
+def _read_digits(image, maximum):
     stream = io.BytesIO()
-    ImageOps.autocontrast(crop.resize((4 * w, 4 * h))).save(stream, format="PNG")
+    image.save(stream, format="PNG")
     try:
         result = subprocess.run(
             [
@@ -163,6 +185,7 @@ def ocr_hp(image, region):
                 "tessedit_char_whitelist=0123456789,/",
             ],
             input=stream.getvalue(),
+            env={**os.environ, "OMP_THREAD_LIMIT": "1"},
             capture_output=True,
             timeout=0.5,
         )
@@ -171,15 +194,17 @@ def ocr_hp(image, region):
     return parse_fraction(result.stdout.decode("ascii", "ignore"), maximum)
 
 
-def read_hp(image, gauges, digits=None):
-    estimates = [pct for g in gauges if (pct := g.measure(image)) is not None]
-    if digits is not None:
-        estimates.append(digits)
+def read_hp(image, gauges, digits=None, reported=None):
+    bars = tuple(pct for g in gauges if (pct := g.measure(image)) is not None)
+    estimates = [pct for pct in (*bars, digits, reported) if pct is not None]
     if not estimates:
         return Reading()
     if max(estimates) - min(estimates) > 9:
-        return Reading(None, "conflict")
+        return Reading(None, "conflict", bars, digits, reported)
     return Reading(
         digits if digits is not None else min(estimates),
-        "digits" if digits is not None else "gauge",
+        "digits" if digits is not None else "gauge" if bars else "screen",
+        bars,
+        digits,
+        reported,
     )

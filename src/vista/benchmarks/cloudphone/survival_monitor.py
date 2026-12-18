@@ -222,8 +222,7 @@ class Monitor:
                     )
                 now = time.monotonic()
                 self.risk.report(args, now)
-                self.last = self.risk.observe(Reading(args.get("hp"), "screen"), now)
-                self.seen = now
+                self.observe(png, origin="report", reported=args.get("hp"))
                 if self.activity != args.get("activity"):
                     self.steps = 0
                 self.activity = args.get("activity")
@@ -266,22 +265,40 @@ class Monitor:
         except OSError:
             log.warning("Survival observations unavailable", exc_info=True)
 
-    def observe(self, png, *, origin="step"):
+    def observe(self, png, *, origin="step", reported=None):
+        started = time.monotonic()
         with self.lock:
-            try:
-                image = Image.open(io.BytesIO(png))
-                digits = None
-                if self.digits and time.monotonic() - self.last_ocr > 1:
-                    self.last_ocr = time.monotonic()
-                    digits = ocr_hp(image, self.digits)
-                reading = read_hp(image, self.gauges, digits)
-            except (ValueError, OSError, TypeError):
-                reading = Reading()
+            gauges = self.gauges
+            interval = 1.5 if self.last.urgent else 5
+            region = None
+            if self.digits and (
+                origin in ("report", "recheck")
+                or origin == "video"
+                and started - self.last_ocr > interval
+            ):
+                self.last_ocr = started
+                region = self.digits
+        # Let normal steps publish fresh frames while a background OCR runs.
+        try:
+            image = Image.open(io.BytesIO(png))
+            digits = ocr_hp(image, region) if region else None
+            reading = read_hp(image, gauges, digits, reported)
+        except (ValueError, OSError, TypeError):
+            reading = Reading()
+        with self.lock:
+            if origin == "video" and self.seen > started:
+                return Decision()
             self.seen = time.monotonic()
             self.last = self.risk.observe(reading, self.seen)
             if reading.pct is not None and reading.pct >= 70 and not self.last.urgent:
                 self.handled = False
-            self.write(origin=origin, **asdict(reading), **asdict(self.last))
+            self.write(
+                origin=origin,
+                ocr_attempt=bool(region),
+                processing_ms=round((self.seen - started) * 1000),
+                **asdict(reading),
+                **asdict(self.last),
+            )
             return self.last
 
     def wait(self, browser, arguments):

@@ -515,7 +515,8 @@ def make_profile(
         vista_tools += ("report_survival",)
         system += (
             "\nCall report_survival on zone/activity changes, deaths, recovery, supply and power changes. "
-            "Calibrate the full HP track with report_survival(bar=..., hp=...) on each new layout. "
+            "Calibrate the full HP track with report_survival(bar=..., hp=..., digits=...) on each new "
+            "layout and update digits when maximum HP changes. Omit digits if no HP fraction is visible. "
             "Verify healthy HP, recovery enabled and supply before risky fights. Record a free escape "
             "route in GUIDE. Disengage on danger; use long menus only in safety. Stop fruitless "
             "market searches after 15 steps and schedule a retry. Avoid failed zones pending "
