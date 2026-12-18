@@ -11,6 +11,7 @@ from typing import Any
 from PIL import Image, ImageChops
 
 from vista.core.audit_todos import measurements
+from vista.core.hud_anchor import HudAnchorMonitor
 from vista.core.contracts import (
     Effect,
     EvidenceKind,
@@ -92,6 +93,10 @@ class CloudPhoneSession:
         self.layout = layout
         self.progress = ProgressMonitor(layout.progress_metrics)
         self.hud = layout.read(self._last_frame_png)
+        self.hud_anchors: HudAnchorMonitor | None = None
+        self._vitals_state: dict[str, Any] = {}
+        self._last_anchor_hp: dict[str, Any] | None = None
+        self._occluded_combat_steps = 0
         self._bar_steps = 0
         self._bar_back_used = False
         self.action_warning = self.progress.observe(0, time.monotonic(), self.hud)
@@ -323,12 +328,100 @@ class CloudPhoneSession:
     control_dir: Path | None = None
     _handoff_token = ""
 
+    def attach_hud_anchors(self, monitor: HudAnchorMonitor) -> None:
+        self.hud_anchors = monitor
+        if self._last_frame_png and monitor.has_anchor("hp_bar"):
+            self._last_anchor_hp = monitor.measure(self._last_frame_png, kind="hp_bar")
+
+    def update_vitals_state(self, state: dict[str, Any]) -> None:
+        self._vitals_state = dict(state)
+        if state.get("in_safe_zone"):
+            self._occluded_combat_steps = 0
+
+    def _dynamic_wait_limit_ms(self) -> int | None:
+        limit = self.layout.wait_limit_ms
+        if self.hud.get("low_hp"):
+            limit = 3000
+        if self._last_anchor_hp and not self._last_anchor_hp.get("occluded"):
+            if self._last_anchor_hp.get("bleeding"):
+                limit = min(limit, 3000) if limit is not None else 3000
+        if self._vitals_state and self._vitals_state.get("in_safe_zone") is False:
+            status = self._vitals_state.get("status")
+            hp_pct = self._vitals_state.get("hp_pct")
+            supply = self._vitals_state.get("supply")
+            danger = (
+                status == "bleeding"
+                or (hp_pct is not None and hp_pct < 70)
+                or (supply is not None and supply <= 20)
+            )
+            cap = 3000 if danger else 10000
+            limit = min(limit, cap) if limit is not None else cap
+        if self.progress.stalled:
+            limit = min(limit, 5000) if limit is not None else 5000
+        return limit
+
+    def _run_wait(self, arguments: dict[str, Any]) -> tuple[BrowserStep, dict[str, Any], str]:
+        requested_ms = int(arguments.get("ms", 1000))
+        limit = self._dynamic_wait_limit_ms()
+        target_ms = min(limit, requested_ms) if limit is not None else requested_ms
+        actual = {**arguments, "ms": target_ms}
+        should_chunk = bool(
+            self.hud_anchors
+            and self.hud_anchors.has_anchor("hp_bar")
+            and target_ms > 2500
+            and self._vitals_state.get("in_safe_zone") is not True
+        )
+        if not should_chunk:
+            return self.runtime.act("wait", actual), actual, ""
+
+        chunk_ms = 2000
+        elapsed = 0
+        baseline_hp: float | None = None
+        if self._last_anchor_hp and not self._last_anchor_hp.get("occluded"):
+            baseline_hp = self._last_anchor_hp.get("hp_ratio")
+        step: BrowserStep | None = None
+        interrupt_alert = ""
+        while elapsed < target_ms:
+            slice_ms = min(chunk_ms, target_ms - elapsed)
+            step = self.runtime.act("wait", {**arguments, "ms": slice_ms})
+            elapsed += slice_ms
+            if step.ended or step.state.get("skipped") or not step.frames:
+                break
+            cur = self.hud_anchors.measure(step.frames[-1].png, kind="hp_bar")
+            if cur and not cur.get("occluded") and cur.get("hp_ratio") is not None:
+                ratio = float(cur["hp_ratio"])
+                if baseline_hp is None:
+                    baseline_hp = ratio
+                drop = baseline_hp - ratio
+                if ratio < 0.55 or drop >= 0.15:
+                    pct = int(round(ratio * 100))
+                    if ratio < 0.45:
+                        interrupt_alert = (
+                            f"WAIT INTERRUPTED at {elapsed / 1000:.1f}s: CRITICAL LOW HP "
+                            f"({int(round(baseline_hp * 100))}% -> {pct}%)! EMERGENCY RETREAT "
+                            "OVERRIDE: immediately stop menus/market/combat and execute your "
+                            "recorded emergency_retreat path (in GUIDE.md) to return to a safe "
+                            "zone and refill recovery supplies."
+                        )
+                    else:
+                        interrupt_alert = (
+                            f"WAIT INTERRUPTED at {elapsed / 1000:.1f}s: HP bar dropped "
+                            f"({int(round(baseline_hp * 100))}% -> {pct}%). "
+                            "Verify health, recovery supplies, or retreat immediately."
+                        )
+                    break
+                baseline_hp = max(baseline_hp, ratio)
+        assert step is not None
+        actual = {**arguments, "ms": elapsed}
+        return step, actual, interrupt_alert
+
     def _execute(self, name: str, arguments: Any, token: str = "") -> ToolReply:
         self.action_warning = ""
         if self.finished:
             return ToolReply("The cloud-phone run has ended.", success=False)
         if not isinstance(arguments, dict):
             return ToolReply("Invalid action arguments.", success=False)
+        interrupt_alert = ""
         try:
             resumed = token != self._handoff_token
             reason = "manual control ended" if resumed else self._guard(name, arguments)
@@ -350,14 +443,9 @@ class CloudPhoneSession:
                     step = BrowserStep(fresh.frames, {**fresh.state, "skipped": reason})
             else:
                 if name == "wait":
-                    limit = self.layout.wait_limit_ms
-                    if self.hud.get("low_hp"):
-                        limit = 3000
-                    elif self.progress.stalled:
-                        limit = 5000
-                    if limit is not None:
-                        actual = {**arguments, "ms": min(limit, arguments.get("ms", 1000))}
-                step = self.runtime.act(name, actual)
+                    step, actual, interrupt_alert = self._run_wait(arguments)
+                else:
+                    step = self.runtime.act(name, actual)
         except Exception as exc:
             self._taps.reset()
             self._reset_no_change_taps()
@@ -368,6 +456,41 @@ class CloudPhoneSession:
         bundle = self._advance({"name": name, "arguments": arguments}, step)
         self.hud = self.layout.read(step.frames[-1].png)
         alert = self.progress.observe(self.decisions, time.monotonic(), self.hud)
+        if interrupt_alert:
+            alert = (interrupt_alert + " " + alert).strip()
+        if self.hud_anchors and self.hud_anchors.has_anchor("hp_bar") and step.frames:
+            measured = self.hud_anchors.measure(step.frames[-1].png, kind="hp_bar")
+            self._last_anchor_hp = measured
+            if measured is not None:
+                if measured.get("occluded"):
+                    self.hud["hp_bar_occluded"] = 1
+                    if self._vitals_state.get("in_safe_zone") is False:
+                        self._occluded_combat_steps += 1
+                        if self._occluded_combat_steps >= 3:
+                            occ_msg = (
+                                "HUD HP bar is occluded by a full-screen panel while in a non-safe zone. "
+                                "Return to a safe zone before lengthy menu/market work or close the panel to check health."
+                            )
+                            alert = (alert + " " + occ_msg).strip()
+                else:
+                    self._occluded_combat_steps = 0
+                    if measured.get("hp_ratio") is not None:
+                        self.hud["hp_bar_pct"] = int(round(float(measured["hp_ratio"]) * 100))
+                    if measured.get("bleeding") and not interrupt_alert:
+                        pct = self.hud.get("hp_bar_pct", 0)
+                        if float(measured.get("hp_ratio") or 0.0) < 0.45:
+                            bleed_msg = (
+                                f"CRITICAL LOW HP (~{pct}%)! EMERGENCY RETREAT OVERRIDE: "
+                                "immediately stop menus/market/combat and execute your recorded "
+                                "emergency_retreat path (in GUIDE.md) to return to a safe zone "
+                                "and refill recovery supplies before resuming."
+                            )
+                        else:
+                            bleed_msg = (
+                                f"HP bar anchor indicates low HP (~{pct}%). "
+                                "Verify health and recovery before waiting."
+                            )
+                        alert = (alert + " " + bleed_msg).strip()
         if self.last_capture_size_change or step.state.get("skipped") == "stream recovered":
             self._taps.reset()
         elif name == "tap" and not step.state.get("skipped") and self._taps.alternating():

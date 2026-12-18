@@ -23,7 +23,8 @@ from vista.core.user_directives import (
 from vista.core.dispatcher import GameToolDispatcher
 from vista.core.agenda import TASK_TOOL
 from vista.core.trades import LISTINGS_TOOL, TRADE_TOOL, record_trade, reprice_error, sync_listings
-from vista.core.game_memory import ASSET_TOOL, FACT_TOOL, GameMemory
+from vista.core.game_memory import ASSET_TOOL, FACT_TOOL, VITALS_TOOL, GameMemory
+from vista.core.hud_anchor import REGISTER_HUD_ANCHOR_TOOL, HudAnchorMonitor
 from vista.core.knowledge_store import KNOWLEDGE_TOPICS, KnowledgeStore
 from vista.core.playbook import PLAYBOOK_NAME, Playbook, persistent_playbook_path
 from vista.core.session import (
@@ -99,6 +100,7 @@ class TaskContext(SessionController):
         self.playbook: Playbook | None = None
         self.game_memory: GameMemory | None = None
         self.knowledge_store: KnowledgeStore | None = None
+        self.hud_anchors: HudAnchorMonitor | None = None
         self._recent_recall: list[str] = []
         self._blocked_spend_targets: set[tuple[int, int, int]] = set()
         self._blocked_reprices: set[tuple[int, int, int]] = set()
@@ -184,6 +186,19 @@ class TaskContext(SessionController):
             run = self.directory.parents[2].name
             self.game_memory = GameMemory.configured(run) or GameMemory(self.directory / "memory", run)
             self.knowledge_store = KnowledgeStore.for_memory_dir(self.directory)
+            self.hud_anchors = HudAnchorMonitor.for_memory_dir(self.directory)
+            session = getattr(runtime, "session", None)
+            if session is not None:
+                attach = getattr(session, "attach_hud_anchors", None)
+                if callable(attach):
+                    attach(self.hud_anchors)
+                update_vitals = getattr(session, "update_vitals_state", None)
+                if callable(update_vitals):
+                    try:
+                        if latest := self.game_memory.latest_vitals():
+                            update_vitals(latest)
+                    except OSError:
+                        pass
             seed_text = self.game_memory.restore(seed_text)
             self.game_memory.archive(seed_text, "seed")
         atomic_write_text(self.guide_path, seed_text, mode=0o600)
@@ -808,6 +823,60 @@ class TaskContext(SessionController):
                 return ToolReply(response)
             except (OSError, ValueError) as exc:
                 return ToolReply(str(exc), success=False)
+        if name == "record_vitals":
+            if (not self.game_memory or not self._current_ref
+                    or arguments["event"] != self._current_ref[0]):
+                return ToolReply("Use only the current screenshot event.", success=False)
+            try:
+                saved = self.game_memory.record_vitals(arguments)
+                summary = self.game_memory.vitals_summary()
+            except (OSError, ValueError) as exc:
+                return ToolReply(str(exc), success=False)
+            session = getattr(self.runtime, "session", None)
+            if session is not None and callable(getattr(session, "update_vitals_state", None)):
+                session.update_vitals_state(saved)
+            extra = ""
+            for fz in summary.get("fatal_zones") or ():
+                if fz["zone"].casefold() == saved["zone"].casefold() and fz.get("locked"):
+                    extra = (
+                        f" WARNING: '{fz['zone']}' has {fz['deaths']} prior death(s) and remains "
+                        "power-locked (<+10% power gain since last death)."
+                    )
+                    break
+            return ToolReply(
+                f"Vitals recorded ({saved['zone']}, safe={saved['in_safe_zone']}, "
+                f"status={saved['status']}).{extra}"
+            )
+        if name == "register_hud_anchor":
+            if (not self.hud_anchors or not self._current_ref
+                    or arguments["event"] != self._current_ref[0]):
+                return ToolReply("Use only the current screenshot event.", success=False)
+            record = self._records.get(arguments["event"])
+            obs_list = record["observation"].observations if record else ()
+            if not obs_list or not obs_list[-1].views:
+                return ToolReply("No screenshot available for this event.", success=False)
+            png = obs_list[-1].views[0].data
+            try:
+                info = self.hud_anchors.register(
+                    png,
+                    arguments["region"],
+                    kind=arguments["kind"],
+                    orientation=arguments.get("orientation", "horizontal"),
+                    current_hp_pct=arguments.get("current_hp_pct", 100.0),
+                )
+            except (OSError, ValueError) as exc:
+                return ToolReply(str(exc), success=False)
+            session = getattr(self.runtime, "session", None)
+            if session is not None and callable(getattr(session, "attach_hud_anchors", None)):
+                session.attach_hud_anchors(self.hud_anchors)
+            return ToolReply(
+                canonical({
+                    "ok": True,
+                    "kind": info["kind"],
+                    "norm_box": info["norm_box"],
+                    "initial_measure": info["initial_measure"],
+                })
+            )
         if name in ("record_asset", "record_fact"):
             if (not self.game_memory or not self._current_ref
                     or arguments["event"] != self._current_ref[0]):
@@ -995,7 +1064,8 @@ class TaskContext(SessionController):
             self.display_size, include_compact_checkpoint=self.backend == "codex"
         )
         for original in (*definitions, UPDATE_AUDIT_TODO_TOOL, UPDATE_USER_DIRECTIVE_TOOL,
-                         ASSET_TOOL, FACT_TOOL, TASK_TOOL, TRADE_TOOL, LISTINGS_TOOL):
+                         ASSET_TOOL, FACT_TOOL, VITALS_TOOL, REGISTER_HUD_ANCHOR_TOOL,
+                         TASK_TOOL, TRADE_TOOL, LISTINGS_TOOL):
             definition = copy.deepcopy(original)
             name = definition["name"]
             if name == "play":
@@ -1106,8 +1176,8 @@ class TaskContext(SessionController):
                 Effect.MEMORY
                 if name.startswith("write_")
                 or name in {"save_compact_checkpoint", "update_audit_todo", "update_user_directive",
-                            "record_asset", "record_fact", "schedule_task", "record_trade",
-                            "sync_listings"}
+                            "record_asset", "record_fact", "record_vitals", "register_hud_anchor",
+                            "schedule_task", "record_trade", "sync_listings"}
                 else Effect.NONE
             )
             bindings.append(

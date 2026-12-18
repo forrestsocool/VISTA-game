@@ -62,6 +62,37 @@ FACT_TOOL = {
     "annotations": ASSET_TOOL["annotations"],
 }
 
+VITALS_TOOL = {
+    "name": "record_vitals",
+    "description": (
+        "Record generic survival and combat-power vitals from the current screenshot "
+        "(zone, safe-zone status, combat power/rating, HP %, main recovery supply count, "
+        "auto-recovery toggle, and status: normal|bleeding|died|revived). "
+        "Persists across runs to track long-term power growth, supply burn rate, dynamic "
+        "wait caps, and fatal-zone power locks without game-specific hardcoding."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["event", "zone", "in_safe_zone"],
+        "properties": {
+            "event": {"type": "integer", "minimum": 0},
+            "zone": {"type": "string", "minLength": 1, "maxLength": 80},
+            "in_safe_zone": {"type": "boolean"},
+            "power": {"type": "number", "minimum": 0, "maximum": 10**15},
+            "hp_pct": {"type": "number", "minimum": 0, "maximum": 100},
+            "supply": {"type": "integer", "minimum": 0, "maximum": 10**12},
+            "auto_recovery": {"type": "boolean"},
+            "status": {
+                "type": "string",
+                "enum": ["normal", "bleeding", "died", "revived"],
+            },
+            "note": {"type": "string", "maxLength": 180},
+        },
+    },
+    "annotations": ASSET_TOOL["annotations"],
+}
+
 SPEND_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "required": ["event", "rule", "basis", "risk", "costs"],
@@ -219,6 +250,11 @@ class GameMemory:
                     run TEXT, source TEXT, event INTEGER, saved REAL,
                     UNIQUE(topic,field,run,source,event,state,value));
                 CREATE INDEX IF NOT EXISTS by_fact ON facts(topic,field,state,saved DESC);
+                CREATE TABLE IF NOT EXISTS vitals (
+                    run TEXT, event INTEGER, saved REAL, zone TEXT,
+                    in_safe_zone INTEGER, power REAL, hp_pct REAL,
+                    supply INTEGER, auto_recovery INTEGER, status TEXT, note TEXT);
+                CREATE INDEX IF NOT EXISTS by_vitals ON vitals(saved DESC);
             """)
         self.agenda = Agenda(self)
 
@@ -319,6 +355,166 @@ class GameMemory:
                        (row["item"].casefold().strip(), row["binding"], self.run,
                         row["event"], json.dumps(row, ensure_ascii=False)))
             return self.agenda.signal(db, "asset:" + row["item"].strip(), str(row["amount"]))
+
+    def record_vitals(self, row: dict, *, now: float | None = None) -> dict:
+        zone = " ".join(str(row.get("zone") or "").split())
+        if not zone:
+            raise ValueError("A zone name is required.")
+        in_safe = bool(row["in_safe_zone"])
+        power = float(row["power"]) if row.get("power") is not None else None
+        hp_pct = float(row["hp_pct"]) if row.get("hp_pct") is not None else None
+        supply = int(row["supply"]) if row.get("supply") is not None else None
+        auto_rec = None if row.get("auto_recovery") is None else int(bool(row["auto_recovery"]))
+        status = str(row.get("status") or "normal").strip().lower()
+        if status not in ("normal", "bleeding", "died", "revived"):
+            status = "normal"
+        note = " ".join(str(row.get("note") or "").split())[:180]
+        saved = time.time() if now is None else float(now)
+        with self.db() as db:
+            db.execute(
+                "INSERT INTO vitals VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    self.run,
+                    int(row["event"]),
+                    saved,
+                    zone,
+                    int(in_safe),
+                    power,
+                    hp_pct,
+                    supply,
+                    auto_rec,
+                    status,
+                    note,
+                ),
+            )
+            if power is not None:
+                self.agenda.signal(db, "vitals:power", str(round(power, 2)))
+        return {
+            "zone": zone,
+            "in_safe_zone": in_safe,
+            "power": power,
+            "hp_pct": hp_pct,
+            "supply": supply,
+            "auto_recovery": None if auto_rec is None else bool(auto_rec),
+            "status": status,
+            "note": note,
+            "saved": saved,
+        }
+
+    def latest_vitals(self) -> dict | None:
+        with self.db() as db:
+            row = db.execute(
+                """SELECT zone, in_safe_zone, power, hp_pct, supply, auto_recovery, status, note, saved, run, event
+                   FROM vitals ORDER BY saved DESC, rowid DESC LIMIT 1"""
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "zone": row[0],
+            "in_safe_zone": bool(row[1]),
+            "power": row[2],
+            "hp_pct": row[3],
+            "supply": row[4],
+            "auto_recovery": None if row[5] is None else bool(row[5]),
+            "status": row[6],
+            "note": row[7],
+            "saved": row[8],
+            "run": row[9],
+            "event": row[10],
+        }
+
+    def vitals_summary(self, *, unlock_power_pct: float = 10.0) -> dict:
+        """Compute cross-session power trend, supply burn rate, and fatal-zone locks."""
+        with self.db() as db:
+            rows = db.execute(
+                """SELECT run, event, saved, zone, in_safe_zone, power, hp_pct, supply, auto_recovery, status, note
+                   FROM vitals ORDER BY saved ASC, rowid ASC"""
+            ).fetchall()
+        if not rows:
+            return {}
+        last = rows[-1]
+        latest = {
+            "zone": last[3],
+            "in_safe_zone": bool(last[4]),
+            "power": last[5],
+            "hp_pct": last[6],
+            "supply": last[7],
+            "auto_recovery": None if last[8] is None else bool(last[8]),
+            "status": last[9],
+            "event": last[1],
+        }
+        powers = [r[5] for r in rows if r[5] is not None]
+        power_trend: dict = {}
+        current_power: float | None = None
+        if powers:
+            current_power = float(powers[-1])
+            power_trend = {
+                "first": round(float(powers[0]), 2),
+                "latest": round(current_power, 2),
+                "peak": round(float(max(powers)), 2),
+                "delta": round(current_power - float(powers[0]), 2),
+                "samples": len(powers),
+            }
+
+        # Supply burn rate from recent consecutive non-safe-zone drops in the same zone.
+        burn_rates: list[float] = []
+        recent_combat = [
+            r for r in rows[-30:] if not r[4] and r[7] is not None
+        ]
+        for prev, curr in zip(recent_combat, recent_combat[1:]):
+            if prev[3].casefold() != curr[3].casefold():
+                continue
+            dt = curr[2] - prev[2]
+            diff = prev[7] - curr[7]
+            if dt >= 15.0 and diff > 0:
+                burn_rates.append(diff / (dt / 60.0))
+        supply_burn: dict = {}
+        if burn_rates:
+            avg_burn = round(sum(burn_rates) / len(burn_rates), 2)
+            supply_burn["supply_burn_per_min"] = avg_burn
+            if latest["supply"] is not None and avg_burn > 0:
+                supply_burn["est_supply_minutes"] = round(latest["supply"] / avg_burn, 1)
+
+        # Cross-session fatal zones with power-gain unlock gate.
+        deaths_by_zone: dict[str, dict] = {}
+        last_known_power: float | None = None
+        for r in rows:
+            if r[5] is not None:
+                last_known_power = float(r[5])
+            if r[9] != "died":
+                continue
+            zkey = r[3].casefold().strip()
+            death_power = float(r[5]) if r[5] is not None else last_known_power
+            entry = deaths_by_zone.get(zkey)
+            if entry is None:
+                entry = {"zone": r[3], "deaths": 0, "last_death_power": None, "last_note": ""}
+                deaths_by_zone[zkey] = entry
+            entry["deaths"] += 1
+            if death_power is not None:
+                entry["last_death_power"] = round(death_power, 2)
+            if r[10]:
+                entry["last_note"] = r[10]
+
+        fatal_zones: list[dict] = []
+        for entry in deaths_by_zone.values():
+            dp = entry["last_death_power"]
+            gain_pct: float | None = None
+            locked = True
+            if dp is not None and dp > 0 and current_power is not None:
+                gain_pct = round((current_power - dp) / dp * 100.0, 2)
+                locked = gain_pct < unlock_power_pct
+            fatal_zones.append({
+                **entry,
+                **({"current_power": round(current_power, 2), "power_gain_pct": gain_pct} if gain_pct is not None else {}),
+                "locked": locked,
+            })
+
+        return {
+            "latest": latest,
+            **({"power_trend": power_trend} if power_trend else {}),
+            **supply_burn,
+            **({"fatal_zones": fatal_zones} if fatal_zones else {}),
+        }
 
     def check_spend(
         self,

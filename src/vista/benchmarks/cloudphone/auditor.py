@@ -44,6 +44,7 @@ from vista.core.game_memory import (
     safe_bound_backed_costs,
 )
 from vista.core.knowledge_store import KNOWLEDGE_TOPICS, MAX_TOPIC_CHARS, KnowledgeStore
+from vista.core.hud_anchor import HudAnchorMonitor
 from vista.core.playbook import PLAYBOOK_NAME, Playbook
 from vista.core.user_directives import UserDirectiveLedger, format_user_directives
 from vista.core.session import atomic_write_text
@@ -186,7 +187,7 @@ def _tap_bucket(arguments: Any) -> tuple[int, int] | None:
 
 def _hud_summary(samples: list[dict[str, Any]]) -> dict[str, Any]:
     summary = {}
-    flags = {"auto", "low_hp", "input_bar", "collapsed", "alerts"}
+    flags = {"auto", "low_hp", "input_bar", "collapsed", "alerts", "hp_bar_occluded"}
     for key in sorted({k for sample in samples for k in sample["hud"]} - flags):
         values = [(e["decision"], e["hud"][key], e.get("ts")) for e in samples
                   if type(e["hud"].get(key)) is int and "decision" in e]
@@ -319,6 +320,16 @@ def enrich_behavior_with_memory(
         unequipped = mem.unequipped_equipment()
         if unequipped:
             enriched["recorded_unequipped_equipment"] = unequipped
+        vitals = mem.vitals_summary()
+        if vitals:
+            enriched["vitals_summary"] = vitals
+    except OSError:
+        pass
+    try:
+        fallback = run_dir / "run/artifacts/context"
+        if not fallback.is_dir() and (run_dir / "artifacts/context").is_dir():
+            fallback = run_dir / "artifacts/context"
+        enriched["hp_bar_anchored"] = HudAnchorMonitor.for_memory_dir(fallback).has_anchor("hp_bar")
     except OSError:
         pass
     return enriched
@@ -574,13 +585,37 @@ request a read-only panel check. Opening a panel does not prove action eligibili
      directives that contradict an active human directive, and remind System-1
      to close completed, answered, or superseded directives with
      `update_user_directive`.
-5. Stagnation, game-agnostic telemetry & higher-yield progression.
+5. Stagnation, survival gating & game-agnostic telemetry.
    A hotspot is the top-left of a 20px bucket. dup_tap_ratio counts reuse
    anywhere in the telemetry window. Neither measures misclicks. Compare
    surrounding frames for actual loops. Distinguish productive timed combat
-   from idle waits. Track game-agnostic visual scalars via record_fact/record_asset
-   (level, stage, power/rating, primary currency, idle bound containers) even
-   when automatic HUD OCR is empty, and compare progress per minute.
+   from idle waits. Track game-agnostic visual scalars via record_fact/record_asset/record_vitals
+   (level, stage, power/rating, HP %, supply count, zone safety, idle bound
+   containers) even when automatic HUD OCR is empty, and compare progress per minute.
+   - Non-custom HP anchor, emergency retreat & safe waits: if `recent_behavior.hp_bar_anchored`
+     is false and a clear main-screen HP bar is visible, ask System-1 to call
+     `register_hud_anchor(kind="hp_bar", ...)` once (supports up to 3 positions
+     if sub-screens move the HP bar) so the host can interrupt long waits on
+     sudden HP drops. Ensure GUIDE.md records the game's shortest 1-2 step
+     `emergency_retreat` path (town teleport / return scroll / dungeon exit)
+     so critical low-HP overrides (<45%) can immediately retreat to safety.
+     Keep non-safe-zone waits short (<=10s in combat, <=3-5s when bleeding or low supply).
+   - Cross-session fatal-zone power lock: check `recent_behavior.vitals_summary.fatal_zones`.
+     After 1 death in a paid-entry dungeon or 2 deaths against a free boss/zone,
+     record it in `farming` and lock retries via `schedule_task(blocked)` until
+     power increases by >=10% or a major gear/skill upgrade is verified—NEVER
+     propose re-entering a locked fatal dungeon/boss merely because level >=
+     requirement or the container restarted.
+   - Safe-zone menu hygiene & market lookup cap: require returning to a safe
+     zone (town/disengaged) before opening multi-step full-screen panels
+     (market, crafting, shop, bag sorting) that occlude the HP bar. If market
+     price checks produce no verifiable sale price after ~15-20 actions, finish
+     with retry/unknown instead of looping for hundreds of taps.
+   - Pre-combat 3-point gate & supply-burn retreat: before paid dungeons, bosses,
+     or combat AFK, require sufficient recovery supplies, auto-recovery ON (if
+     dying with ample supplies, fix auto-recovery settings before retrying), and
+     healthy HP. If `supply_burn_per_min` gives <10 min endurance or negative
+     net gold, retreat to a lower-drain safe zone and record it in `farming`.
    Match the same open panel and layout when judging coordinates. Give control
    labels and visual anchors, never reusable tap coordinates.
 6. Audit follow-through. Review the previous directives, status, defer counts,

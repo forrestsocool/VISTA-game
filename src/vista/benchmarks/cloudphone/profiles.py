@@ -38,6 +38,8 @@ VISTA_TOOLS = (
     "read_guide",
     "record_asset",
     "record_fact",
+    "record_vitals",
+    "register_hud_anchor",
     "schedule_task",
     "record_trade",
     "sync_listings",
@@ -405,6 +407,26 @@ def system_prompt(
             "Record visible core progression scalars (level, stage, combat power/rating, "
             "primary currency, and idle bound containers) with record_fact/record_asset "
             "at first sight and after material changes. "
+            "Call record_vitals on zone changes, deaths/revivals, supply checks, or power "
+            "changes so long-term power growth, supply burn rate, and dynamic wait caps stay "
+            "accurate. On the first clear main-screen HUD (no full-screen overlay), call "
+            "register_hud_anchor(kind='hp_bar', region=...) once (and again if a sub-screen "
+            "moves the HP bar to a different spot; up to 3 positions are tracked) so the host "
+            "can interrupt long waits early if HP drops. Before leaving a safe zone for combat, "
+            "record the shortest 1-2 step `emergency_retreat` path (town teleport, return "
+            "scroll, exit dungeon, or safe disengage) in GUIDE.md; whenever an EMERGENCY "
+            "RETREAT OVERRIDE alert fires (<45% HP), immediately stop menus/market/combat and "
+            "retreat to safety to recover and refill supplies. In non-safe combat zones keep "
+            "wait short (<=10s "
+            "normal combat, <=3-5s when losing HP or low on supplies—never wait 30s while "
+            "bleeding). Before opening multi-step full-screen panels (market, crafting, shop, "
+            "bag sorting) that cover the HP bar, return to a safe zone or disengage combat. "
+            "Before paid dungeons, bosses, or combat AFK verify 3 checks: recovery supply "
+            "above safe floor, auto-recovery enabled, and healthy HP; after 1 paid-dungeon "
+            "death or 2 free-boss deaths log record_vitals(status='died') and lock retries "
+            "in farming until power rises >=10% or a major upgrade is verified. Cap dead-end "
+            "market searches (~15 steps without verifiable completed sale -> record retry and "
+            "exit instead of looping). "
             "When ACTIVE_USER_DIRECTIVES are present, prioritize them over routine "
             "autonomous farming/audits while respecting hard safety redlines; once verified "
             "on screen, answered, or superseded, close them promptly via update_user_directive. "
