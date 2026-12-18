@@ -74,6 +74,23 @@ SPEND_SCHEMA = {
         "basis": {"type": "string", "minLength": 8, "maxLength": 240,
                   "description": "Screen evidence for prerequisite, intended benefit and reserve calculation."},
         "risk": {"type": "string", "enum": ["safe", "destruction", "unknown"]},
+        "target": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["item", "binding", "preserved"],
+            "properties": {
+                "item": ASSET_TOOL["inputSchema"]["properties"]["item"],
+                "binding": ASSET_TOOL["inputSchema"]["properties"]["binding"],
+                "preserved": {"type": "boolean"},
+                "keeps_tradable": {"type": "boolean"},
+            },
+            "description": (
+                "Optional preserved upgrade target (equipped, unequipped, or tradable) "
+                "that is upgraded in-place rather than consumed. For a tradable target, "
+                "set preserved=true and keeps_tradable=true only after preview confirms "
+                "0% destruction risk and that upgrading does not bind the item."
+            ),
+        },
         "costs": {"type": "array", "minItems": 1, "maxItems": 8, "items": {
             "type": "object", "additionalProperties": False,
             "required": ["item", "binding", "balance", "cost", "reserve"],
@@ -315,6 +332,15 @@ class GameMemory:
             return "Stale event. Verify the current confirmation screen."
         if plan["risk"] != "safe" or len(plan["basis"].strip()) < 8:
             return "Unsafe or unverified outcome. Inspect prerequisites and risk."
+        if "target" in plan and plan["target"] is not None:
+            target = plan["target"]
+            if not isinstance(target, dict) or target.get("preserved") is not True:
+                return "Target item must be preserved on non-destructive upgrade."
+            if target.get("binding") == "tradable" and target.get("keeps_tradable") is not True:
+                return (
+                    "Tradable target must remain preserved and tradable "
+                    "(verify preview does not bind or destroy it)."
+                )
         if error := budget_error(plan["costs"]):
             return error
         rule_ok = (
@@ -343,6 +369,79 @@ class GameMemory:
                 AND (instr(item,?) OR instr(lower(data),?)) ORDER BY rowid DESC LIMIT 8""",
                               (query.casefold(), query.lower()))
             return "\n".join(f"[{run}] {data}" for run, data in rows)
+
+    def idle_bound_assets(
+        self,
+        *,
+        recent_spent_items: set[str] | frozenset[str] = frozenset(),
+        limit: int = 8,
+    ) -> list[dict]:
+        """Return latest bound non-currency/non-equipment stacks with positive balance and zero recent spend."""
+        spent = {str(item).casefold().strip() for item in recent_spent_items if str(item).strip()}
+        results: list[dict] = []
+        with self.db() as db:
+            rows = db.execute("""SELECT item,event,data FROM assets WHERE rowid IN
+                (SELECT max(rowid) FROM assets GROUP BY item,binding)
+                AND binding='bound' ORDER BY rowid DESC""")
+            for key, event, raw in rows:
+                if key in spent:
+                    continue
+                try:
+                    data = json.loads(raw)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                if data.get("kind") not in ("material", "item"):
+                    continue
+                amount = data.get("amount")
+                if type(amount) is not int or amount <= 0:
+                    continue
+                results.append({
+                    "item": str(data.get("item") or key),
+                    "kind": data["kind"],
+                    "amount": amount,
+                    "event": event,
+                    "facts": bounded(str(data.get("facts") or ""), 160),
+                })
+                if len(results) >= limit:
+                    break
+        return results
+
+    def unequipped_equipment(self, *, limit: int = 8) -> list[dict]:
+        """Return latest recorded unequipped equipment stacks for value-add upgrade evaluation."""
+        results: list[dict] = []
+        with self.db() as db:
+            rows = db.execute("""SELECT item,binding,event,data FROM assets WHERE rowid IN
+                (SELECT max(rowid) FROM assets GROUP BY item,binding)
+                ORDER BY rowid DESC""")
+            for key, binding, event, raw in rows:
+                try:
+                    data = json.loads(raw)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                if data.get("kind") != "equipment" or data.get("equipped") is not False:
+                    continue
+                amount = data.get("amount")
+                if type(amount) is not int or amount <= 0:
+                    continue
+                entry: dict = {
+                    "item": str(data.get("item") or key),
+                    "binding": binding,
+                    "amount": amount,
+                    "event": event,
+                    "facts": bounded(str(data.get("facts") or ""), 160),
+                }
+                if type(data.get("level")) is int:
+                    entry["level"] = data["level"]
+                if isinstance(data.get("grade"), str) and data["grade"].strip():
+                    entry["grade"] = data["grade"].strip()
+                results.append(entry)
+                if len(results) >= limit:
+                    break
+        return results
 
     def search(self, query: str, budget: int = 4096) -> str:
         terms = list(dict.fromkeys(re.findall(r"[\w+.-]+", query.lower())))[:12]

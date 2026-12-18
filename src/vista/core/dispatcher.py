@@ -12,6 +12,7 @@ from jsonschema import Draft202012Validator
 
 from vista.core.audit_todos import AuditTodoLedger
 from vista.core.json import canonical
+from vista.core.knowledge_store import KNOWLEDGE_TOPICS, MAX_TOPIC_CHARS
 from vista.core.player import ToolExecutor
 from vista.core.tools import (
     MAX_GUIDE_CHARS,
@@ -162,6 +163,22 @@ class GameToolDispatcher:
         return ToolExecution("Unknown tool.", False)
 
     def _read_guide(self, arguments: dict[str, Any]) -> ToolExecution:
+        if set(arguments) == {"topic"} and isinstance(arguments["topic"], str):
+            store = getattr(self.controller, "knowledge_store", None)
+            if store is None:
+                return ToolExecution("Topic knowledge store is unavailable.", False)
+            try:
+                topic = store.validate_topic(arguments["topic"])
+                content = store.read(topic)
+            except (ValueError, OSError) as exc:
+                return ToolExecution(str(exc), False)
+            if not content:
+                return ToolExecution(
+                    f"Knowledge topic '{topic}' is currently empty. "
+                    f"Record durable discoveries with write_guide(topic='{topic}', mode='append', content=...).",
+                    True,
+                )
+            return ToolExecution(f"# {topic}.md\n{content}", True)
         if set(arguments) == {"query"} and isinstance(arguments["query"], str):
             memory = getattr(self.controller, "game_memory", None)
             if memory is None:
@@ -173,10 +190,16 @@ class GameToolDispatcher:
         if arguments:
             return ToolExecution("Invalid arguments.", False)
         try:
-            return ToolExecution(
-                self.guide_path.read_text(encoding="utf-8", errors="replace"),
-                True,
-            )
+            text = self.guide_path.read_text(encoding="utf-8", errors="replace")
+            store = getattr(self.controller, "knowledge_store", None)
+            if store is not None:
+                try:
+                    index = store.index_summary()
+                except OSError:
+                    index = ""
+                if index:
+                    text = text.rstrip() + "\n\n" + index + "\n"
+            return ToolExecution(text, True)
         except OSError:
             return ToolExecution("GUIDE.md is unavailable.", False)
 
@@ -209,6 +232,33 @@ class GameToolDispatcher:
 
     def _write_guide(self, arguments: dict[str, Any]) -> ToolExecution:
         content = arguments.get("content")
+        if "topic" in arguments:
+            topic = arguments.get("topic")
+            mode = arguments.get("mode", "replace")
+            if (
+                not set(arguments).issubset({"content", "topic", "mode"})
+                or not isinstance(topic, str)
+                or topic.strip().casefold() not in KNOWLEDGE_TOPICS
+                or mode not in ("replace", "append")
+                or not isinstance(content, str)
+                or not content.strip()
+                or len(content) > MAX_TOPIC_CHARS
+            ):
+                return ToolExecution("Invalid knowledge topic update.", False)
+            store = getattr(self.controller, "knowledge_store", None)
+            if store is None:
+                return ToolExecution("Topic knowledge store is unavailable.", False)
+            try:
+                key = store.validate_topic(topic)
+                if self.playbook_write_conflict(store.path_for(key)):
+                    return ToolExecution("Knowledge topic overlaps the read-only PLAYBOOK.md.", False)
+                written = store.write(key, content, mode=mode)
+                memory = getattr(self.controller, "game_memory", None)
+                if memory is not None:
+                    memory.archive(f"# {key}\n{written}", source=f"knowledge:{key}")
+            except (ValueError, OSError) as exc:
+                return ToolExecution(str(exc), False)
+            return ToolExecution(f"Knowledge topic '{key}' updated ({mode}).", True)
         if (
             set(arguments) != {"content"}
             or not isinstance(content, str)
