@@ -177,12 +177,12 @@ def normalize_capture_frame(
     )
 
 
-def capture_native_video(locator: Any) -> Frame | None:
+def capture_native_video(locator: Any, *, monitor=False) -> Frame | None:
     """Read the video at decoded resolution in its on-page orientation."""
     try:
         data_url = locator.evaluate(
             """
-            video => {
+            (video, monitor) => {
                 if (!(video instanceof HTMLVideoElement) || video.readyState < 2) {
                     return null;
                 }
@@ -221,12 +221,19 @@ def capture_native_video(locator: Any) -> Frame | None:
                 ctx.translate(width / 2, height / 2);
                 ctx.rotate(quarterTurn * Math.PI / 2);
                 ctx.drawImage(video, -videoWidth / 2, -videoHeight / 2);
+                if (monitor) {
+                    if (!video.currentTime || video.paused ||
+                        video.currentTime === video.__vistaLastSample) return null;
+                    video.__vistaLastSample = video.currentTime;
+                    return canvas.toDataURL('image/jpeg', .94);
+                }
                 const webp = canvas.toDataURL('image/webp', 1);
                 return webp.startsWith('data:image/webp;')
                     ? webp : canvas.toDataURL('image/jpeg', 1);
             }
             """,
-            timeout=2000,
+            *([True] if monitor else []),
+            timeout=400 if monitor else 2000,
         )
         if not isinstance(data_url, str):
             return None
@@ -960,6 +967,25 @@ class CloudPhoneBrowser:
 
     def start(self) -> BrowserStep:
         return self._run(self._start)
+
+    def survival_frame(self) -> Frame | None:
+        """Read only live decoded video. Never reload or change the action reference."""
+        return self._run(lambda: capture_native_video(self._capture_locator, monitor=True)
+                         if self._capture_locator is not None else None)
+
+    def survival_wait(self, milliseconds: int) -> BrowserStep:
+        # Avoid an action settle and random jitter on every subinterval.
+        def sample():
+            self._wait(milliseconds)
+            recovered = self._ensure_live_page()
+            self._shown_frame = self._capture_one()
+            self._after_swipe = False
+            state = self._state()
+            if recovered:
+                state["skipped"] = "stream recovered"
+            return BrowserStep((self._shown_frame,), state)
+
+        return self._run(sample)
 
     def _start(self) -> BrowserStep:
         self._wait(self.settle_ms)

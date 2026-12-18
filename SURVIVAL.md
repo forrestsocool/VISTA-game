@@ -1,0 +1,77 @@
+# Cloud-phone survival checks
+
+The default is off. Never set the watcher's environment in the model sandbox.
+The existing launcher isolates VISTA_MEMORY_DIR per player. The application and
+auditor must receive the same value. Existing layout checks still apply.
+
+## Offline evaluation
+
+Run with PYTHONPATH=src. Supply a reference screenshot and the full track rectangle
+in screenshot pixels, even if the bar is only partly filled. The values below
+describe an example fixture. No game coordinates are bundled with the player.
+
+```sh
+python -m vista.benchmarks.cloudphone.survival_replay full.png frame*.png \
+    --hp 100 --bar 20 10 200 12 --output gauges.json
+```
+
+The output file is created exclusively. Without --output the command writes
+only JSON lines to stdout. For vertical or reversed bars set --direction to up,
+down or left. For evenly spaced frames only, --interval sets the spacing in
+seconds and enables trend estimation. For legible numeric HP, optional --digits
+takes x, y, width, height and the verified denominator. OCR uses a local Tesseract
+executable. Treat unknown, conflicting, or occluded images as unverified.
+Recalibrate after layout, character or maximum HP changes. Validate low, full,
+overlay, death and revival frames independently.
+
+## Observation and enforcement
+
+* VISTA_SURVIVAL=shadow reads gauges.json in the player's memory directory.
+  Seed it with a reviewed calibration first. The monitor samples native video
+  through the existing browser worker. It does not publish actions, model tools,
+  agenda items or audit prompts. Read survival.jsonl in the run directory.
+  If no decoded video or calibration is available there are no live readings.
+* VISTA_SURVIVAL=guard enables report_survival and the short-wait policy. Report
+  the current event, zone, safe flag and visible values. Use activity=market for
+  the search reminder. Distinguish paid runs, free bosses and field deaths with
+  encounter. Mark temporary bonuses with buffed=true. Survival reports and
+  confirmed calibration live outside GUIDE in survival.sqlite3 and gauges.json.
+  Avoidance is strategic advice. A zone is not inferred from a tap. The monitor
+  cannot block arbitrary dungeon navigation. Policies do not grant spending
+  authority. Use the existing user directives and PLAYBOOK for purchases.
+* A reported safe zone expires after 30 seconds. Other waits are capped at 10 s
+  or 3 s under uncertainty, low stock or damage, sampled in at most 2 s slices.
+  Capture and browser latency are additional. Thresholds are conservative initial
+  settings. Single low readings interrupt waits. Consecutive video observations
+  request a fresh decision. No extra System 2 calls are made.
+* To disable, unset both VISTA_SURVIVAL and VISTA_FREE_ESCAPE and restart the
+  player. The original model contract is preserved. No memory deletion is needed.
+
+## Optional local escape
+
+Disabled unless a trusted operator supplies VISTA_FREE_ESCAPE pointing to a
+read-only JSON file outside model-writable storage. Only authorize tested,
+free, non-destructive UI controls. Never use generic confirmation buttons,
+purchases, consumables, or controls whose meaning varies across screens.
+Use the exact game ID and the basename of the player's memory directory.
+
+```json
+{
+  "game": "fixture",
+  "scope": "fixture-memory",
+  "approved_free": true,
+  "steps": [{"reference": "field.png", "box": [20, 30, 48, 48]}],
+  "safe": {"reference": "town.png", "box": [100, 40, 95, 30]}
+}
+```
+
+A route has one or two taps. Each box is x, y, width, height. Provide full
+reference screenshots. Each target patch must uniquely identify the control
+and its context. The final marker must identify safety and be absent before
+the escape. Only the center of a matching control can be tapped. The monitor
+requires a recent unsafe-zone report, repeated danger and a fresh check.
+A mismatched view, pause, recovered stream or uncertain result ends the attempt.
+The next model action is discarded to refresh its screenshot. The monitor never
+writes to user directives or the audit queue. Inspect origin=escape in
+survival.jsonl and verify success against the next full frame.
+

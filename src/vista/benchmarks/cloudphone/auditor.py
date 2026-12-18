@@ -32,6 +32,7 @@ from vista.benchmarks.cloudphone.audit_dossier import (
     stage_dossier,
 )
 from vista.benchmarks.cloudphone.environment import capture_native_video
+from vista.benchmarks.cloudphone.survival import review as survival_review
 from vista.benchmarks.cloudphone.liveness import player, publication_lock
 from vista.core.audit_todos import (
     RECEIPT_INSTRUCTION, AuditTodo, AuditTodoLedger, active_todos, focus_todo, proposal_text,
@@ -378,6 +379,10 @@ def build_audit_prompt(
                "prerequisite, prefix [after ID]. To gate an EXISTING objective use "
                "[after prerequisiteID] [objectiveID]. Do not change its gain metric."
                if ids else "No active IDs. Write new directives without any task ID prefix.")
+    if summary.get("survival"):
+        id_rule += (" Survival reports are historical observations. Check current conditions "
+                    "before retries; defer risky zones with hold=true. Flag low supplies or "
+                    "repeated unproductive market searches. These reports grant no spending authority.")
     evidence = json.dumps(
         {
             "goal": goal_text,
@@ -1293,6 +1298,8 @@ def run_audit_once(
         raise RuntimeError(f"Auditor run directory does not exist: {run_dir}")
     base_url, bearer_token = load_provider_env(env_path)
     summary = summarize_recent_behavior(run_dir)
+    summary.update(survival_review(Path(os.getenv("VISTA_MEMORY_DIR") or run_dir),
+                                   run_dir.name, os.getenv("VISTA_SURVIVAL")))
     guide = _read_memory(run_dir, "GUIDE.md")
     working = _read_memory(run_dir, "WORKING.md")
     goal = _read_goal(run_dir) if goal_text is None else goal_text

@@ -1,0 +1,321 @@
+"""Host-owned observations. Only guard mode may affect a game decision."""
+
+from __future__ import annotations
+
+import io
+import json
+import logging
+import sqlite3
+import threading
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+from PIL import Image
+
+from vista.core.contracts import Capability, Effect, ToolReply, ToolSpec
+from vista.core.session import atomic_write_text
+
+from .liveness import handoff, publication_lock
+from .survival import Decision, Ledger, Risk
+from .survival_vision import Gauge, Reading, ocr_hp, read_hp
+
+log = logging.getLogger(__name__)
+NONNEG = {"type": "integer", "minimum": 0, "maximum": 10**12}
+
+REPORT = ToolSpec(
+    "report_survival",
+    "Record visible zone, safety, HP %, power, supply count and auto-heal at transitions. "
+    "Omit guesses. Optional bar=[x,y,width,height] tightly bounds the whole HP track "
+    "including empty part. Optionally digits=[x,y,width,height,maxHP] for current/max text.",
+    {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["zone", "event", "safe"],
+        "properties": {
+            "event": NONNEG,
+            "zone": {"type": "string", "minLength": 1, "maxLength": 80},
+            "difficulty": {"type": "string", "minLength": 1, "maxLength": 40},
+            "safe": {"type": "boolean"},
+            "status": {"enum": ["normal", "died", "revived"]},
+            "encounter": {"enum": ["field", "paid", "boss"]},
+            "activity": {"enum": ["combat", "menu", "market", "travel"]},
+            "hp": {"type": "number", "minimum": 0, "maximum": 100},
+            "power": NONNEG,
+            "buffed": {"type": "boolean"},
+            "retry_zone": {"type": "string", "minLength": 1, "maxLength": 80},
+            "upgrade": {
+                "type": "string",
+                "minLength": 5,
+                "maxLength": 120,
+                "description": "Visible major upgrade supporting retry_zone with higher base power.",
+            },
+            "supply": NONNEG,
+            "auto": {"type": "boolean"},
+            "bar": {"type": "array", "items": NONNEG, "minItems": 4, "maxItems": 4},
+            "direction": {"enum": ["right", "left", "up", "down"]},
+            "digits": {"type": "array", "items": NONNEG, "minItems": 5, "maxItems": 5},
+        },
+    },
+    Capability.MEMORY,
+    Effect.MEMORY,
+)
+
+
+class Monitor:
+    def __init__(self, mode: str, directory: Path, run: Path):
+        if mode not in ("shadow", "guard"):
+            raise ValueError("Unsupported survival mode")
+        self.active = mode == "guard"
+        self.current_event = lambda: None
+        directory.mkdir(parents=True, exist_ok=True)
+        self.ledger = Ledger(directory.resolve(), run.name)
+        self.config = directory / "gauges.json"
+        self.trace = run / "survival.jsonl"
+        self.risk = Risk()
+        self.gauges = []
+        self.digits = None
+        self.last = Decision()
+        self.seen = 0
+        self.activity = None
+        self.steps = 0
+        self.lock = threading.RLock()
+        self.stop = threading.Event()
+        self.worker = None
+        self.escape = None
+        self.pending = ""
+        self.handled = False
+        self.inputs = threading.RLock()
+        self.last_ocr = -1
+        if self.config.exists():
+            try:
+                config = json.loads(self.config.read_text(encoding="utf8"))
+                self.gauges = [Gauge(**g) for g in config["gauges"][:8]]
+                self.digits = config.get("digits")
+            except (OSError, KeyError, TypeError, ValueError):
+                log.warning("Ignoring invalid HP calibration; recalibration needed")
+
+    def start(self, session):
+        if self.worker or not hasattr(session.runtime, "survival_frame"):
+            return
+        self.worker = threading.Thread(
+            target=self._watch, args=(session,), name="survival", daemon=True
+        )
+        self.worker.start()
+
+    def close(self):
+        self.stop.set()
+        if self.worker:
+            self.worker.join(timeout=3)
+
+    def _watch(self, session):
+        token = ""
+        while not self.stop.wait(0.8):
+            if session.finished or session.closed:
+                return
+            try:
+                control = session.control_dir
+                current = handoff(control) if control else ""
+                if token != current:
+                    self.reset()
+                    token = current
+                if current.startswith("paused") or not (self.gauges or self.digits):
+                    continue
+                frame = session.runtime.survival_frame()
+                if self.stop.is_set() or (control and handoff(control) != current):
+                    continue
+                if frame is not None:
+                    decision = self.observe(frame.png, origin="video")
+                    if self.active and decision.confirmed:
+                        self.intervene(session, current)
+                elif time.monotonic() - self.seen > 3:
+                    self.reset()
+            except Exception:
+                self.reset()
+                log.warning("Survival sample failed", exc_info=True)
+
+    def intervene(self, session, token):
+        control = session.control_dir
+
+        def valid():
+            return (
+                not session.closed
+                and not session.finished
+                and not self.stop.is_set()
+                and not token.startswith("paused")
+                and handoff(control) == token
+                and token == session._handoff_token
+            )
+
+        if not self.active or not control or self.handled or not self.last.confirmed:
+            return
+        with self.inputs, publication_lock(control), self.lock:
+            now = time.monotonic()
+            if not valid() or not self.last.confirmed or now - self.seen > 2:
+                return
+            self.handled = True
+            self.pending = "survival alert: " + self.last.reason
+            if not self.escape or now >= self.risk.checked_until:
+                return
+            # Pin a fresh browser action reference, then verify danger and
+            # every approved free control again under the handoff lock.
+            step = session.runtime.act("wait", {"ms": 0})
+            if step.state.get("skipped") or step.ended or not step.frames:
+                return
+            if not self.observe(step.frames[-1].png, origin="recheck").urgent:
+                return
+            result = self.escape.execute(session, step, valid)
+            self.pending = result + ". Check current location and health"
+            self.write(origin="escape", result=result)
+            if result == "escape verified":
+                self.risk.report({"safe": True}, time.monotonic())
+                self.last = Decision()
+
+    def reset(self):
+        with self.lock:
+            self.risk.reset()
+            self.last = Decision()
+            self.seen = 0
+            self.activity = None
+            self.handled = False
+
+    def report(self, args, png):
+        with self.lock:
+            if self.pending or args["event"] != self.current_event() or not png:
+                return ToolReply("Use the current screenshot event.", success=False)
+            try:
+                image = Image.open(io.BytesIO(png))
+                gauge = None
+                if "bar" in args:
+                    gauge = Gauge.learn(
+                        image,
+                        args["bar"],
+                        args.get("hp", 0),
+                        args.get("direction", "right"),
+                    )
+                if "digits" in args:
+                    x, y, w, h, maximum = args["digits"]
+                    if not (
+                        0 < w <= 512
+                        and 0 < h <= 128
+                        and maximum
+                        and x + w <= image.width
+                        and y + h <= image.height
+                    ):
+                        raise ValueError("Invalid HP fraction region")
+                self.ledger.add(args["event"], args, time.time())
+                if gauge or "digits" in args:
+                    if gauge:
+                        self.gauges = [gauge] + [
+                            g for g in self.gauges if list(g.box) != list(gauge.box)
+                        ][:7]
+                    self.digits = args.get("digits")
+                    atomic_write_text(
+                        self.config,
+                        json.dumps(
+                            {
+                                "gauges": [asdict(g) for g in self.gauges],
+                                "digits": self.digits,
+                            }
+                        ),
+                        mode=0o600,
+                    )
+                now = time.monotonic()
+                self.risk.report(args, now)
+                self.last = self.risk.observe(Reading(args.get("hp"), "screen"), now)
+                self.seen = now
+                if self.activity != args.get("activity"):
+                    self.steps = 0
+                self.activity = args.get("activity")
+                summary = self.ledger.summary()
+                advice = ""
+                if self.activity == "combat" and not (
+                    args.get("auto")
+                    and args.get("supply", 0) > 20
+                    and args.get("hp", 0) >= 70
+                ):
+                    advice = " Verify HP, recovery and stock before combat."
+                if not args["safe"] and self.activity in ("market", "menu"):
+                    advice += " Disengage or reach safety before opening panels."
+                if summary["burn_per_min"]:
+                    advice += (
+                        f" Recent supply burn/min: {summary['burn_per_min']}, "
+                        f"about {summary['supply_minutes']} min left if unchanged."
+                    )
+                    if summary["supply_minutes"] < 2:
+                        self.risk.low_supply = True
+                        advice += " Refill now."
+                holds = [z for z, item in summary["avoid"].items() if item["hold"]]
+                if holds:
+                    advice += f" Avoid retries until stronger: {holds[-5:]}."
+                return ToolReply("Recorded." + advice + " " + self.last.reason)
+            except sqlite3.IntegrityError:
+                return ToolReply(
+                    "Already recorded this event. Use a new observation.", success=False
+                )
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                return ToolReply(f"Report failed: {exc}", success=False)
+
+    def write(self, **fields):
+        try:
+            with self.trace.open("a", encoding="utf8") as f:
+                print(
+                    json.dumps(dict(ts=time.time(), active=self.active, **fields)),
+                    file=f,
+                )
+        except OSError:
+            log.warning("Survival observations unavailable", exc_info=True)
+
+    def observe(self, png, *, origin="step"):
+        with self.lock:
+            try:
+                image = Image.open(io.BytesIO(png))
+                digits = None
+                if self.digits and time.monotonic() - self.last_ocr > 1:
+                    self.last_ocr = time.monotonic()
+                    digits = ocr_hp(image, self.digits)
+                reading = read_hp(image, self.gauges, digits)
+            except (ValueError, OSError, TypeError):
+                reading = Reading()
+            self.seen = time.monotonic()
+            self.last = self.risk.observe(reading, self.seen)
+            if reading.pct is not None and reading.pct >= 70 and not self.last.urgent:
+                self.handled = False
+            self.write(origin=origin, **asdict(reading), **asdict(self.last))
+            return self.last
+
+    def wait(self, browser, arguments):
+        with self.lock:
+            limit = self.last.wait_ms if time.monotonic() - self.seen <= 3 else 3000
+            if time.monotonic() >= self.risk.safe_until:
+                limit = min(limit, 10000)
+            if self.risk.low_supply:
+                limit = min(limit, 3000)
+            target = min(arguments.get("ms", 1000), limit)
+            safe = time.monotonic() + target / 1000 < self.risk.safe_until
+        elapsed = 0
+        overhead = 0
+        started = time.monotonic()
+        while True:
+            ms = target if safe else min(2000, target - elapsed - overhead)
+            step = (
+                browser.survival_wait(ms)
+                if hasattr(browser, "survival_wait")
+                else browser.act("wait", {**arguments, "ms": ms})
+            )
+            elapsed += ms
+            if step.ended or step.state.get("skipped") or not step.frames:
+                break
+            status = self.observe(step.frames[-1].png, origin="wait")
+            target = min(target, status.wait_ms)
+            overhead = max(0, int(1000 * (time.monotonic() - started)) - elapsed)
+            if status.urgent or elapsed + overhead >= target:
+                break
+        self.write(
+            origin="wait_result",
+            requested=arguments.get("ms", 1000),
+            elapsed_ms=elapsed,
+            wall_ms=round(1000 * (time.monotonic() - started)),
+            interrupted=elapsed < arguments.get("ms", 1000),
+        )
+        return step, {**arguments, "ms": elapsed}

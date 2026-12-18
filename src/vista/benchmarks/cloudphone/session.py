@@ -35,6 +35,7 @@ from .liveness import handoff, publication_lock
 from pathlib import Path
 from .layouts import HudLayout
 from .progress import ProgressMonitor, TapHistory
+from .survival_monitor import REPORT, Monitor
 
 VIEW = "screen"
 SCREEN_PROMPT = "Cloud-phone screen: use this image's exact pixel dimensions for coordinates.\n"
@@ -58,6 +59,7 @@ class CloudPhoneSession:
         capture_mode: str = "auto",
         allow_reload: bool | None = None,
         layout: HudLayout = HudLayout(),
+        survival: Monitor | None = None,
     ) -> None:
         if type(max_decisions) is not int or not 0 <= max_decisions <= 1_000_000:
             raise ValueError("max_decisions must be in 0..1000000 (0 = unlimited)")
@@ -66,6 +68,7 @@ class CloudPhoneSession:
         if not goal.strip():
             raise ValueError("goal must not be empty")
         self.runtime = runtime
+        self.survival = survival
         self.game_id = game_id
         self.goal = goal
         self.max_decisions = max_decisions
@@ -148,6 +151,8 @@ class CloudPhoneSession:
         self.tools = tuple(
             ToolBinding(spec, handlers[spec.name]) for spec in specs
         )
+        if survival and survival.active:
+            self.tools += (ToolBinding(REPORT, lambda args: survival.report(args, self._last_frame_png)),)
 
     @staticmethod
     def _frame_changed(previous: bytes, current: bytes) -> bool:
@@ -312,6 +317,12 @@ class CloudPhoneSession:
         return ""
 
     def _act(self, name: str, arguments: Any) -> ToolReply:
+        if self.survival and self.survival.active:
+            with self.survival.inputs:
+                return self._controlled_action(name, arguments)
+        return self._controlled_action(name, arguments)
+
+    def _controlled_action(self, name: str, arguments: Any) -> ToolReply:
         if self.control_dir is None:
             return self._execute(name, arguments)
         with publication_lock(self.control_dir):
@@ -331,17 +342,22 @@ class CloudPhoneSession:
             return ToolReply("Invalid action arguments.", success=False)
         try:
             resumed = token != self._handoff_token
-            reason = "manual control ended" if resumed else self._guard(name, arguments)
+            pending = self.survival.pending if self.survival else ""
+            reason = "manual control ended" if resumed else pending or self._guard(name, arguments)
             actual = arguments
             if reason:
                 fresh = self.runtime.act("wait", {"ms": 250})
+                if self.survival:
+                    self.survival.pending = ""
+                    if resumed:
+                        self.survival.reset()
                 # Only honor an explicitly requested Back on a persistent editor.
                 # A stale frame must never turn dismissal into a game exit.
                 if resumed:
                     self._handoff_token = token
                     self._taps.reset()
                     self._bar_steps = 0
-                if (not resumed and name == "key" and self._bar_steps >= 2 and not self._bar_back_used
+                if (not resumed and not pending and name == "key" and self._bar_steps >= 2 and not self._bar_back_used
                         and not fresh.ended and not fresh.state.get("skipped")
                         and self.layout.read(fresh.frames[-1].png).get("input_bar")):
                     self._bar_back_used = True
@@ -357,7 +373,10 @@ class CloudPhoneSession:
                         limit = 5000
                     if limit is not None:
                         actual = {**arguments, "ms": min(limit, arguments.get("ms", 1000))}
-                step = self.runtime.act(name, actual)
+                if name == "wait" and self.survival and self.survival.active:
+                    step, actual = self.survival.wait(self.runtime, actual)
+                else:
+                    step = self.runtime.act(name, actual)
         except Exception as exc:
             self._taps.reset()
             self._reset_no_change_taps()
@@ -368,6 +387,18 @@ class CloudPhoneSession:
         bundle = self._advance({"name": name, "arguments": arguments}, step)
         self.hud = self.layout.read(step.frames[-1].png)
         alert = self.progress.observe(self.decisions, time.monotonic(), self.hud)
+        if monitor := self.survival:
+            if monitor.active and (name != "wait" or reason):
+                monitor.observe(step.frames[-1].png)
+            elif not monitor.active and not monitor.worker:
+                monitor.observe(step.frames[-1].png)
+            if monitor.active:
+                monitor.steps += 1
+                if monitor.last.urgent or (monitor.last.reason and monitor.steps % 5 == 1):
+                    alert = (alert + " " + monitor.last.reason).strip()
+                if monitor.activity == "market" and monitor.steps >= 15:
+                    alert += " Market review limit reached. Exit and defer unresolved checks."
+                    monitor.activity = None
         if self.last_capture_size_change or step.state.get("skipped") == "stream recovered":
             self._taps.reset()
         elif name == "tap" and not step.state.get("skipped") and self._taps.alternating():
@@ -489,8 +520,14 @@ class CloudPhoneSession:
             "browser_errors": list(getattr(self.runtime, "errors", ())),
         }
 
+    def start_survival(self) -> None:
+        if self.survival:
+            self.survival.start(self)
+
     def close(self) -> None:
         if self.closed:
             return
         self.closed = True
+        if self.survival:
+            self.survival.close()
         self.runtime.close()

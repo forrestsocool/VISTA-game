@@ -477,6 +477,7 @@ def make_profile(
     viewport_height: int = DEFAULT_VIEWPORT[1],
     input_mode: str = "touch",
     allow_reload: bool = True,
+    survival: bool = False,
 ) -> AgentProfile:
     if backend not in {"codex", "claude"}:
         raise ValueError("Unknown backend")
@@ -494,6 +495,16 @@ def make_profile(
         for name in VISTA_TOOLS
         if backend == "codex" or name != "save_compact_checkpoint"
     )
+    if survival:
+        vista_tools += ("report_survival",)
+        system += (
+            "\nCall report_survival on zone/activity changes, deaths, recovery, supply and power changes. "
+            "Calibrate the full HP track with report_survival(bar=..., hp=...) on each new layout. "
+            "Verify healthy HP, recovery enabled and supply before risky fights. Record a free escape "
+            "route in GUIDE. Disengage on danger; use long menus only in safety. Stop fruitless "
+            "market searches after 15 steps and schedule a retry. Avoid failed zones pending "
+            "10% more base power or verified improvements. No alert authorizes spending."
+        )
     return AgentProfile(
         "browser-cloudphone/vista",
         (*actions, *vista_tools),

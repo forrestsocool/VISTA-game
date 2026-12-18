@@ -41,6 +41,7 @@ jobs:
       - name: Run tests
         run: >-
           python -m unittest
+          tests/test_survival.py
           tests/test_user_directives.py
           tests/test_audit_dossier.py
           tests/test_audit_todos.py

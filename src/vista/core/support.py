@@ -356,6 +356,10 @@ class TaskContext(SessionController):
             )
         ]
 
+    @property
+    def current_event(self) -> int | None:
+        return self._current_ref[0] if self._current_ref else None
+
     def _current_manifest(self) -> list[dict[str, Any]]:
         if self._current_ref is None:
             return []

@@ -1,0 +1,321 @@
+import unittest
+
+from PIL import Image, ImageDraw
+
+from vista.benchmarks.cloudphone.survival_vision import Gauge, read_hp
+
+
+def frame(hp, color="lime", y=10):
+    im = Image.new("RGB", (320, 100), "#252232")
+    draw = ImageDraw.Draw(im)
+    draw.rectangle((15, y - 2, 224, y + 13), fill="#718090")
+    draw.rectangle((20, y, 219, y + 11), fill="#080809")
+    if hp:
+        draw.rectangle((20, y, 19 + 2 * hp, y + 11), fill=color)
+    draw.rectangle((101, y, 117, y + 11), fill="#cecece")
+    return im
+
+
+class GaugeTests(unittest.TestCase):
+    def test_text_crossing_threshold_cannot_trigger_retreat(self):
+        known = Gauge.learn(frame(100), (20, 10, 200, 12), 100)
+        # 48% is above the emergency threshold but the tip hides behind text.
+        self.assertIsNone(read_hp(frame(48), [known]).pct)
+        self.assertEqual(read_hp(frame(48), [known], digits=48).pct, 48)
+
+    def test_learns_from_visible_fill_and_rejects_occlusion(self):
+        gauge = Gauge.learn(frame(100), (20, 10, 200, 12), 100)
+        for hp in (100, 28, 9):
+            self.assertAlmostEqual(read_hp(frame(hp), [gauge]).pct, hp, delta=3)
+        self.assertIsNone(read_hp(Image.new("RGB", (320, 100), "lime"), [gauge]).pct)
+
+    def test_other_layout_and_conflicting_digits(self):
+        a = Gauge.learn(frame(100), (20, 10, 200, 12), 100)
+        b = Gauge.learn(frame(100, "orange", 55), (20, 55, 200, 12), 100)
+        low = frame(20, "orange", 55).resize((640, 200))
+        self.assertAlmostEqual(read_hp(low, [a, b]).pct, 20, delta=2)
+        self.assertEqual(read_hp(low, [a, b], digits=94).source, "conflict")
+        from vista.benchmarks.cloudphone.survival_vision import parse_fraction
+
+        self.assertAlmostEqual(parse_fraction(" 581 / 6,238\n", 6238), 9.31, places=1)
+        for invalid in ("581", "581/628", "6721/6238", "581/6238 100/100"):
+            self.assertIsNone(parse_fraction(invalid, 6238))
+
+
+class RiskTests(unittest.TestCase):
+    def test_boss_retry_conditions(self):
+        import tempfile
+        from pathlib import Path
+
+        from vista.benchmarks.cloudphone.survival import Ledger
+
+        ledger = Ledger(Path(self.enterContext(tempfile.TemporaryDirectory())), "one")
+        row = dict(zone="Gate", status="died", encounter="boss", power=100)
+        ledger.add(1, row, 0)
+        self.assertFalse(ledger.summary()["avoid"]["gate"]["hold"])
+        ledger.add(2, row, 10)
+        ledger.add(3, dict(zone="Town", safe=True, power=120, buffed=True), 20)
+        self.assertTrue(ledger.summary()["avoid"]["gate"]["hold"])
+        ledger.add(
+            4,
+            dict(
+                zone="Town",
+                safe=True,
+                power=104,
+                upgrade="new armor equipped",
+                retry_zone="Gate",
+            ),
+            30,
+        )
+        self.assertNotIn("gate", ledger.summary()["avoid"])
+
+    def test_danger_overrides_stale_safe_zone_and_blind_wait(self):
+        from vista.benchmarks.cloudphone.survival import Risk
+        from vista.benchmarks.cloudphone.survival_vision import Reading
+
+        risk = Risk()
+        risk.report(dict(safe=False, supply=100, auto=True), 0)
+        self.assertEqual(risk.observe(Reading(100, "gauge"), 0).wait_ms, 10000)
+        self.assertEqual(risk.observe(Reading(84, "gauge"), 1).wait_ms, 3000)
+        self.assertTrue(risk.observe(Reading(68, "gauge"), 2).urgent)
+        self.assertFalse(risk.observe(Reading(), 3).confirmed)
+        self.assertEqual(risk.observe(Reading(), 4).wait_ms, 3000)
+        risk.report(dict(safe=True), 5)
+        self.assertFalse(risk.observe(Reading(30, "gauge"), 6).urgent)
+        self.assertTrue(risk.observe(Reading(29, "gauge"), 60).urgent)
+        self.assertTrue(risk.observe(Reading(24, "gauge"), 61).confirmed)
+
+
+class LedgerTests(unittest.TestCase):
+    def test_retry_carries_across_runs_until_conditions_change(self):
+        import tempfile
+        from pathlib import Path
+
+        from vista.benchmarks.cloudphone.survival import Ledger
+
+        with tempfile.TemporaryDirectory() as directory:
+            first = Ledger(Path(directory), "one")
+            first.add(1, dict(zone="Forest", safe=False, power=100, supply=80), 0)
+            first.add(2, dict(zone="Forest", safe=False, supply=20), 60)
+            self.assertEqual(first.summary()["burn_per_min"], 60)
+            first.add(
+                3,
+                dict(
+                    zone="Forest (mission)",
+                    safe=False,
+                    status="died",
+                    encounter="paid",
+                    power=100,
+                ),
+                65,
+            )
+            second = Ledger(Path(directory), "two")
+            self.assertIn("forest", second.summary()["avoid"])
+            second.add(4, dict(zone="Forest", power=109, safe=False), 100)
+            self.assertIn("forest", second.summary()["avoid"])
+            second.add(5, dict(zone="Forest", power=110, safe=False), 120)
+            self.assertNotIn("forest", second.summary()["avoid"])
+
+
+def browser_step(hp):
+    import io
+
+    from vista.benchmarks.cloudphone.environment import BrowserStep, Frame
+
+    buf = io.BytesIO()
+    frame(hp).save(buf, "PNG")
+    return BrowserStep((Frame.from_png(buf.getvalue()),), {})
+
+
+class Browser:
+    def __init__(self):
+        self.calls = []
+        self.hp = 100
+
+    def start(self):
+        return browser_step(self.hp)
+
+    def act(self, name, arguments):
+        self.calls.append((name, arguments))
+        return self.start()
+
+    def close(self):
+        pass
+
+
+class SessionTests(unittest.TestCase):
+    def create(self, mode):
+        import tempfile
+        from pathlib import Path
+
+        from vista.benchmarks.cloudphone.session import CloudPhoneSession
+        from vista.benchmarks.cloudphone.survival_monitor import Monitor
+
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(directory)
+        self.browser = Browser()
+        self.monitor = Monitor(mode, self.root, self.root)
+        self.session = CloudPhoneSession(
+            self.browser, game_id="unknown", goal="play", survival=self.monitor
+        )
+        self.addCleanup(self.session.close)
+
+    def test_interrupt_one_decision_no_extra_model_turn(self):
+        self.create("guard")
+        from vista.backends.binding import tool_interface
+        from vista.benchmarks.cloudphone.profiles import make_profile
+        from vista.core.profiles import Experiment
+        from vista.core.runtime import TaskRuntime
+
+        profile = make_profile(goal="play", survival=True)
+        runtime = TaskRuntime(
+            self.session,
+            Experiment(
+                "Cloud phone",
+                "test",
+                "test",
+                profile,
+                "codex",
+                "test",
+                "low",
+                {},
+                {},
+                "test",
+            ),
+            artifact_dir=self.root / "artifacts",
+        )
+        self.addCleanup(runtime.close)
+        self.monitor.current_event = lambda: runtime.context.current_event
+        executor = tool_interface(runtime, "codex").executor
+        report = dict(
+            zone="woods",
+            safe=False,
+            hp=100,
+            supply=100,
+            auto=True,
+            bar=[20, 10, 200, 12],
+        )
+        self.assertFalse(
+            executor.execute("report_survival", dict(report, event=1), "a").success
+        )
+        runtime.acknowledge()
+        self.assertTrue(
+            executor.execute("report_survival", dict(report, event=0), "b").success
+        )
+        runtime.acknowledge()
+        self.browser.hp = 26
+        result = executor.execute("wait", {"ms": 30000}, "c")
+        self.assertTrue(result.success, result.text)
+        self.assertIn("Disengage", result.text)
+        self.assertEqual(self.session.decisions, 1)
+        self.assertEqual(self.browser.calls, [("wait", {"ms": 2000})])
+
+    def test_shadow_observes_without_changing_tools_waits_or_handoff(self):
+        import threading
+
+        self.create("shadow")
+        self.monitor.gauges = [Gauge.learn(frame(100), (20, 10, 200, 12), 100)]
+        self.assertNotIn("report_survival", [t.spec.name for t in self.session.tools])
+        self.session.control_dir = self.root
+        gate = threading.Event()
+        self.browser.survival_frame = lambda: (gate.set(), browser_step(15).frames[0])[
+            -1
+        ]
+        pause = self.root / "handoff"
+        pause.write_text("paused:test")
+        self.session.start_survival()
+        self.assertFalse(gate.wait(0.15))
+        pause.write_text("running:test")
+        self.assertTrue(gate.wait(2.5))
+        self.assertFalse(self.browser.calls)
+        wait = next(t.handler for t in self.session.tools if t.spec.name == "wait")
+        self.assertFalse(wait({"ms": 30000}).success)  # handoff refresh
+        self.assertTrue(wait({"ms": 30000}).success)
+        self.assertEqual(self.browser.calls[-1], ("wait", {"ms": 30000}))
+        self.session.close()
+        self.assertIn('"origin": "video"', self.monitor.trace.read_text())
+
+    def test_only_approved_verified_escape_can_preempt_and_invalidate_input(self):
+        self.create("guard")
+        from vista.benchmarks.cloudphone.escape import Escape, Target
+
+        self.session.control_dir = self.root
+        self.browser.hp = 15
+        self.monitor.gauges = [Gauge.learn(frame(100), (20, 10, 200, 12), 100)]
+        before = frame(15)
+        target = Target(before, (9, 3, 30, 26))
+        self.monitor.escape = Escape([target], Target(frame(100), (165, 3, 30, 26)))
+        self.monitor.risk.report(dict(safe=False), 0)
+        self.monitor.observe(self.browser.start().frames[0].png)
+        import time
+
+        time.sleep(0.45)
+        self.monitor.observe(self.browser.start().frames[0].png)
+        self.assertTrue(self.monitor.last.confirmed)
+        pause = self.root / "handoff"
+        pause.write_text("paused:manual")
+        self.monitor.intervene(self.session, "")
+        self.assertFalse(self.browser.calls)
+        pause.write_text("")
+        original = self.browser.act
+
+        def act(name, arguments):
+            if name == "tap":
+                self.browser.hp = 100
+            return original(name, arguments)
+
+        self.browser.act = act
+        self.monitor.risk.checked_until = time.monotonic() + 60
+        self.monitor.intervene(self.session, "")
+        self.assertEqual([x[0] for x in self.browser.calls], ["wait", "tap"])
+        tap = next(t.handler for t in self.session.tools if t.spec.name == "tap")
+        result = tap(dict(x=100, y=20))
+        self.assertFalse(result.success)
+        self.assertIn("escape verified", result.text)
+        self.assertEqual(self.browser.calls[-1][0], "wait")
+        self.assertFalse(target.matches(Image.new("RGB", before.size, "white")))
+
+
+class ReviewTests(unittest.TestCase):
+    def test_only_guard_adds_bounded_review_without_player_instructions(self):
+        import tempfile
+        from pathlib import Path
+
+        from vista.benchmarks.cloudphone.survival import Ledger, review
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        ledger = Ledger(root, "new")
+        for i in range(10):
+            ledger.add(i, dict(zone=f"Z{i}", safe=False, power=200, status="died"), i)
+        self.assertEqual(review(root, "new", "off"), {})
+        self.assertEqual(review(root, "new", "shadow"), {})
+        report = review(root, "new", "guard")["survival"]
+        self.assertEqual(report["deaths"], 10)
+        self.assertLessEqual(len(report["avoid"]), 4)
+        self.assertEqual(report["latest"]["event"], 9)
+
+
+class ReplayTests(unittest.TestCase):
+    def test_replay_persists_calibration_only_and_reuses_in_shadow(self):
+        import tempfile
+        from pathlib import Path
+
+        from vista.benchmarks.cloudphone.survival_monitor import Monitor
+        from vista.benchmarks.cloudphone.survival_replay import replay
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        frame(100).save(root / "full.png")
+        frame(18).save(root / "low.png")
+        records = list(
+            replay(
+                root / "full.png",
+                [20, 10, 200, 12],
+                100,
+                [root / "low.png"],
+                output=root / "gauges.json",
+            )
+        )
+        self.assertTrue(records[0]["urgent"])
+        self.assertFalse((root / "survival.sqlite3").exists())
+        monitor = Monitor("shadow", root, root)
+        self.assertTrue(monitor.observe((root / "low.png").read_bytes()).urgent)

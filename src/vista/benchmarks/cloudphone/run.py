@@ -37,6 +37,8 @@ from .environment import (
 from .layouts import LAYOUTS
 from .profiles import REVISION, make_experiment, make_profile
 from .session import SCREEN_PROMPT, CloudPhoneSession
+from .survival_monitor import Monitor
+from .escape import Escape
 
 _DEFAULT_TODO_REMIND_INTERVAL = 6
 _WAIT_REMINDER_THRESHOLD = 3
@@ -564,8 +566,20 @@ def run_task(
             timeout_ms=timeout_ms,
         )
         try:
+            mode = os.getenv("VISTA_SURVIVAL", "off")
+            monitor = None
+            if mode in ("guard", "shadow"):
+                directory = Path(os.getenv("VISTA_MEMORY_DIR") or root.parent)
+                monitor = Monitor(mode, directory, root.parent)
+                route = os.getenv("VISTA_FREE_ESCAPE")
+                if monitor.active and route:
+                    try:
+                        monitor.escape = Escape.load(Path(route), game_id, directory.name)
+                    except (OSError, TypeError, ValueError, KeyError):
+                        monitor.write(origin="config", result="auto escape disabled: invalid route")
             session = CloudPhoneSession(
                 browser,
+                survival=monitor,
                 game_id=game_id,
                 layout=LAYOUTS[os.getenv("VISTA_HUD_LAYOUT", "")],
                 goal=goal,
@@ -581,6 +595,7 @@ def run_task(
             raise
         profile = make_profile(
             goal=goal,
+            survival=bool(monitor and monitor.active),
             backend=backend,
             max_decisions=max_decisions,
             viewport_width=viewport_width,
@@ -619,6 +634,9 @@ def run_task(
         if prior.startswith("paused"):
             set_paused(control_dir, True, automatic=prior.startswith(AUTO_PAUSE), expected="")
         session.control_dir = control_dir
+        if monitor:
+            monitor.current_event = lambda: runtime.context.current_event
+            session.start_survival()
         play_loop(session, runtime, backend_session, control_dir=control_dir)
         result = session.result()
         error = runtime.failure
