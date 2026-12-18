@@ -1,3 +1,4 @@
+import os
 import unittest
 
 from PIL import Image, ImageDraw
@@ -17,6 +18,32 @@ def frame(hp, color="lime", y=10):
 
 
 class GaugeTests(unittest.TestCase):
+    @unittest.skipUnless(os.getenv("VISTA_TEST_CHROME"), "requires local Chromium")
+    def test_monitor_uses_playing_video_without_mutating_normal_captures(self):
+        from playwright.sync_api import sync_playwright
+
+        from vista.benchmarks.cloudphone.environment import capture_native_video
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=os.environ["VISTA_TEST_CHROME"])
+            page = browser.new_page()
+            page.set_content('<video autoplay muted width="320" height="180"></video>')
+            page.evaluate("""() => {
+                const canvas = document.createElement("canvas");
+                canvas.width = 640; canvas.height = 360;
+                const ctx = canvas.getContext('2d');
+                document.querySelector("video").srcObject = canvas.captureStream(20);
+                setInterval(() => ctx.fillRect(0,0,640,360), 50);
+            }""")
+            page.wait_for_function("document.querySelector('video').currentTime > .1", timeout=5000)
+            locator = page.locator("video")
+            sample = capture_native_video(locator, monitor=True)
+            self.assertEqual((sample.width, sample.height), (640, 360))
+            locator.evaluate("v => v.pause()")
+            self.assertIsNone(capture_native_video(locator, monitor=True))
+            self.assertIsNotNone(capture_native_video(locator))
+            browser.close()
+
     def test_text_crossing_threshold_cannot_trigger_retreat(self):
         known = Gauge.learn(frame(100), (20, 10, 200, 12), 100)
         # 48% is above the emergency threshold but the tip hides behind text.

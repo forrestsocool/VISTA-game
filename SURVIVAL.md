@@ -74,4 +74,3 @@ A mismatched view, pause, recovered stream or uncertain result ends the attempt.
 The next model action is discarded to refresh its screenshot. The monitor never
 writes to user directives or the audit queue. Inspect origin=escape in
 survival.jsonl and verify success against the next full frame.
-
