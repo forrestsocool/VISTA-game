@@ -7,6 +7,7 @@ from typing import Any
 
 from vista.core.contracts import Capability, Effect, ToolSpec
 from vista.core.game_memory import SPEND_SCHEMA
+from vista.core import handbook
 from vista.core.playbook import PLAYBOOK_POLICY
 from vista.core.profiles import (
     AgentProfile,
@@ -79,6 +80,10 @@ def action_specs(*, allow_reload: bool = True) -> tuple[ToolSpec, ...]:
         "spend": SPEND_SCHEMA,
     }
     required = ["x", "y"] + (["intent"] if os.getenv("VISTA_MEMORY_DIR") else [])
+    if handbook.enabled():
+        intent["spend"] = {**SPEND_SCHEMA, "properties": {
+            **SPEND_SCHEMA["properties"], **handbook.SPEND_FIELDS,
+        }}
     specs: list[ToolSpec] = [
         ToolSpec(
             "tap",
@@ -495,6 +500,17 @@ def make_profile(
         for name in VISTA_TOOLS
         if backend == "codex" or name != "save_compact_checkpoint"
     )
+    if handbook.enabled():
+        system += (
+            "\nUse record_fact(domain=..., triggers=...) for item tap/hold shortcuts, scoped "
+            "recipes and risks, unlock requirements and guaranteed quest rewards. Check future "
+            "rewards before crafting; revisit gated menus on level/item changes. Inspect idle "
+            "gear for safe growth or positive net completed-sale value after costs. Record "
+            "preserved equipment and include spend.upgrade for upgrades. For mixed stacks use "
+            "one exact item label with separate bindings and spend.mixed for the exact recipe. "
+            "Only probe a safe authorized unit. Verify both balances before scaling. If protection "
+            "is uncertain, stop. Record actual consumption priority separately from previews."
+        )
     if survival:
         vista_tools += ("report_survival",)
         system += (

@@ -10,6 +10,7 @@ import zlib
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from . import handbook
 from .agenda import Agenda
 
 ASSET_TOOL = {
@@ -204,6 +205,7 @@ class GameMemory:
                 CREATE INDEX IF NOT EXISTS by_fact ON facts(topic,field,state,saved DESC);
             """)
         self.agenda = Agenda(self)
+        self.handbook = handbook.Handbook(self) if handbook.enabled() else None
 
     @classmethod
     def configured(cls, run: str):
@@ -264,9 +266,19 @@ class GameMemory:
             inserted = db.execute("INSERT OR IGNORE INTO facts VALUES(?,?,?,?,?,?,?,?,?)",
                        (topic.casefold(), field.casefold(), row["state"], value, evidence,
                         self.run, source, row["event"], time.time()))
-            if inserted.rowcount and row["state"] != "unknown" and source == "event":
-                return self.agenda.signal(db, f"{topic}/{field}", value)
-            return ""
+            if not inserted.rowcount or source != "event":
+                return ""
+            wake = ""
+            if self.handbook:
+                self.handbook.index(db, inserted.lastrowid, row)
+            if row["state"] != "unknown":
+                wake = self.agenda.signal(db, f"{topic}/{field}", value)
+        if self.handbook:
+            self.handbook.export(row.get("domain"))
+            related = self.handbook.lookup(f"{topic}/{field}", triggers_only=True, limit=2)
+            if related:
+                wake += "\nRecheck historical gates on screen.\n" + bounded(related, 500)
+        return wake
 
     def facts(self, query: str = "", budget: int = 1800) -> str:
         """Project immutable evidence. A current-state question never retracts a discovery."""
@@ -317,6 +329,10 @@ class GameMemory:
             return "Unsafe or unverified outcome. Inspect prerequisites and risk."
         if error := budget_error(plan["costs"]):
             return error
+        if self.handbook and (error := self.handbook.check_upgrade(plan)):
+            return error
+        if self.handbook and (error := self.handbook.check_stacks(plan)):
+            return error
         rule_ok = (
             cited(plan["rule"], book)
             or authorized_by_directive(plan["rule"], plan.get("directive_id"), active_directives)
@@ -357,6 +373,8 @@ class GameMemory:
             result.insert(0, assets)
         if facts := self.facts(query, budget):
             result.insert(0, facts)
+        if self.handbook and (chapter := self.handbook.lookup(query, limit=12)):
+            result.insert(0, chapter)
         return bounded("Historical observations only. Verify on screen.\n" +
                        "\n".join(result), budget) if result else "No matching evidence. Status unknown."
 
@@ -366,6 +384,8 @@ class GameMemory:
         if not query:
             return ""
         matches = [self.facts(query, 720)]
+        if self.handbook and (links := self.handbook.lookup(query, triggers_only=True, limit=2)):
+            matches.append(bounded(links, 380))
         with self.db() as db:
             rows = db.execute("""SELECT run,topic,text FROM notes
                 WHERE (length(topic)>=2 AND instr(?,lower(topic)))

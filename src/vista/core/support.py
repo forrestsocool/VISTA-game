@@ -24,6 +24,7 @@ from vista.core.dispatcher import GameToolDispatcher
 from vista.core.agenda import TASK_TOOL
 from vista.core.trades import LISTINGS_TOOL, TRADE_TOOL, record_trade, reprice_error, sync_listings
 from vista.core.game_memory import ASSET_TOOL, FACT_TOOL, GameMemory
+from vista.core import handbook
 from vista.core.playbook import PLAYBOOK_NAME, Playbook, persistent_playbook_path
 from vista.core.session import (
     MAX_GUIDE_CHARS,
@@ -1002,12 +1003,17 @@ class TaskContext(SessionController):
                     "turn/frame", "event/moment/view"
                 )
             schema = definition["inputSchema"]
+            if (name == "record_fact" and self.task.task_id.startswith("cloudphone/")
+                    and handbook.enabled()):
+                schema["properties"].update(handbook.FACT_FIELDS)
             if name == "read_guide" and self.task.task_id.startswith("cloudphone/"):
                 schema["properties"]["query"] = {"type": "string", "minLength": 1, "maxLength": 120}
                 definition["description"] = (
                     "Read current GUIDE or search archived observations by query (item or topic, "
                     "including original UI labels). Historical evidence may be obsolete."
                 )
+                if handbook.enabled():
+                    definition["description"] += " Query a domain: " + ", ".join(handbook.DOMAINS)
             if name in {"inspect", "read_pixels"}:
                 item = schema["properties"]["views"]["items"]
                 item["required"] = [

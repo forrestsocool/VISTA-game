@@ -383,6 +383,10 @@ def build_audit_prompt(
         id_rule += (" Survival reports are historical observations. Check current conditions "
                     "before retries; defer risky zones with hold=true. Flag low supplies or "
                     "repeated unproductive market searches. These reports grant no spending authority.")
+    if summary.get("inspection_candidates"):
+        id_rule += (" Treat candidates as historical. Compare inspection, safe upgrades, recipes "
+                    "and imminent free rewards. Weigh realized sale prices net of fees and costs. "
+                    "Recommend only feasible next checks within existing priorities.")
     evidence = json.dumps(
         {
             "goal": goal_text,
@@ -1310,6 +1314,9 @@ def run_audit_once(
     playbook = Playbook.for_run(run_dir, playbook_path).read()
     if not dry_run and (memory := GameMemory.configured(run_dir.name)):
         guide = memory.hot(guide)
+        if memory.handbook:
+            summary["inspection_candidates"] = memory.handbook.opportunities()
+            summary["future_reward_evidence"] = memory.handbook.lookup("roadmap", limit=2)
     prompt = build_audit_prompt(
         guide, working, summary, goal, playbook_text=playbook, todo_receipts=todo_receipts
     )

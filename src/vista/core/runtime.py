@@ -430,6 +430,14 @@ class TaskRuntime:
                 reply = binding.handler(arguments)
                 if not isinstance(reply, ToolReply):
                     raise TypeError("A task handler did not return ToolReply")
+                if (tool == "tap" and reply.success and isinstance(arguments, dict)
+                        and arguments.get("intent") == "spend"
+                        and (arguments.get("spend") or {}).get("mixed")
+                        and self.context.game_memory and self.context.game_memory.handbook):
+                    try:
+                        self.context.game_memory.handbook.note_dispatch(arguments["spend"])
+                    except OSError:
+                        reply = replace(reply, text=reply.text + " Probe log unavailable. Do not batch.")
                 if (tool in ("tap", "long_press") and reply.success
                         and isinstance(arguments, dict) and arguments.get("topic")):
                     notes = self.context.recall(arguments["topic"], label=True)
