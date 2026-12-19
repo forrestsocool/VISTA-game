@@ -21,7 +21,9 @@ down or left. For evenly spaced frames only, --interval sets the spacing in
 seconds and enables trend estimation. For legible numeric HP, optional --digits
 takes x, y, width, height and the verified denominator. OCR uses a local Tesseract
 executable. Treat unknown, conflicting, or occluded images as unverified.
-Recalibrate after layout, character or maximum HP changes. Validate low, full,
+Recalibrate after layout or character changes. The live monitor can also
+update maximum HP in memory after three separate OCR samples within 90 s
+agree with visible fill of at least 60%. Validate low, full,
 overlay, death and revival frames independently.
 
 ## Observation and enforcement
@@ -39,8 +41,12 @@ overlay, death and revival frames independently.
   Avoidance is strategic advice. A zone is not inferred from a tap. The monitor
   cannot block arbitrary dungeon navigation. Policies do not grant spending
   authority. Use the existing user directives and PLAYBOOK for purchases.
-* A reported safe zone expires after 30 seconds. Other waits are capped at 10 s
-  or 3 s under uncertainty, low stock or damage, sampled in at most 2 s slices.
+* A reported safe zone expires after 30 seconds. During ordinary play, two
+  consecutive stable video readings at 70% HP or higher can cover a full wait
+  with a single final screenshot. Damage, uncertainty, low stock or a 3 s
+  video gap interrupts it. Without stable video, waits outside safe zones
+  are capped at 10 s or 3 s under uncertainty, low stock or damage, sampled
+  in at most 2 s slices.
   Capture and browser latency are additional. Thresholds are conservative initial
   settings. Single low readings interrupt waits. Consecutive video observations
   request a fresh decision. No extra System 2 calls are made.

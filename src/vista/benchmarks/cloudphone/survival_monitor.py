@@ -81,6 +81,9 @@ class Monitor:
         self.steps = 0
         self.lock = threading.RLock()
         self.stop = threading.Event()
+        self.wake = threading.Event()
+        self.video_streak = 0
+        self.last_video = -10
         self.worker = None
         self.escape = None
         self.pending = ""
@@ -106,6 +109,7 @@ class Monitor:
 
     def close(self):
         self.stop.set()
+        self.wake.set()
         if self.worker:
             self.worker.join(timeout=3)
 
@@ -174,6 +178,8 @@ class Monitor:
 
     def reset(self):
         with self.lock:
+            self.video_streak = 0
+            self.wake.set()
             self.risk.reset()
             self.last = Decision()
             self.seen = 0
@@ -303,6 +309,21 @@ class Monitor:
                     )
             self.seen = time.monotonic()
             self.last = self.risk.observe(reading, self.seen)
+            if (
+                reading.pct is None
+                or reading.pct < 70
+                or self.last.reason
+                or self.risk.low_supply
+                or self.seen < self.risk.safe_until
+            ):
+                self.video_streak = 0
+                self.wake.set()
+            elif origin == "video":
+                if self.seen - self.last_video >= 3:
+                    self.video_streak = 0
+                    self.wake.set()
+                self.last_video = self.seen
+                self.video_streak += 1
             if reading.pct is not None and reading.pct >= 70 and not self.last.urgent:
                 self.handled = False
             self.write(
@@ -315,7 +336,18 @@ class Monitor:
             return self.last
 
     def wait(self, browser, arguments):
+        requested = arguments.get("ms", 1000)
         with self.lock:
+            tracked = (
+                requested > 3000
+                and hasattr(browser, "survival_wait")
+                and self.video_streak >= 2
+                and time.monotonic() - self.last_video < 3
+                and not self.risk.low_supply
+                and not self.stop.is_set()
+            )
+            if tracked:
+                self.wake.clear()
             limit = self.last.wait_ms if time.monotonic() - self.seen <= 3 else 3000
             if time.monotonic() >= self.risk.safe_until:
                 limit = min(limit, 10000)
@@ -326,6 +358,17 @@ class Monitor:
         elapsed = 0
         overhead = 0
         started = time.monotonic()
+        # A live monitor can cover the original wait without extra model turns
+        # or full screenshots. Loss of its heartbeat must end the wait too.
+        if tracked:
+            deadline = started + requested / 1000
+            while not self.stop.is_set():
+                with self.lock:
+                    remaining = min(deadline, self.last_video + 3) - time.monotonic()
+                if remaining <= 0 or self.wake.wait(remaining):
+                    break
+            elapsed = min(requested, round((time.monotonic() - started) * 1000))
+            target = elapsed
         while True:
             ms = target if safe else min(2000, target - elapsed - overhead)
             step = (

@@ -282,6 +282,39 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.session.decisions, 1)
         self.assertEqual(self.browser.calls, [("wait", {"ms": 2000})])
 
+    def test_stable_video_preserves_long_wait_but_damage_or_stalls_wake_it(self):
+        from unittest.mock import patch
+
+        self.create("guard")
+        m = self.monitor
+        m.gauges = [Gauge.learn(frame(100), (20, 10, 200, 12), 100)]
+        self.browser.survival_wait = lambda ms: self.browser.act("wait", {"ms": ms})
+        for stop_at in (None, "damage", "stall"):
+            now = 100.0
+            m.reset()
+
+            def tick(seconds):
+                nonlocal now
+                now += min(1, seconds)
+                if stop_at != "stall":
+                    self.browser.hp = 20 if stop_at == "damage" and now >= 104 else 100
+                    m.observe(self.browser.start().frames[0].png, origin="video")
+                return m.wake.is_set()
+
+            with patch("time.monotonic", side_effect=lambda: now):
+                self.browser.hp = 100
+                for _ in range(2):
+                    now += 1
+                    m.observe(self.browser.start().frames[0].png, origin="video")
+                self.browser.calls.clear()
+                with patch.object(m.wake, "wait", side_effect=tick):
+                    _, actual = m.wait(self.browser, {"ms": 60000})
+            self.assertEqual(self.browser.calls, [("wait", {"ms": 0})])
+            if stop_at:
+                self.assertLessEqual(actual["ms"], 3500)
+            else:
+                self.assertEqual(actual["ms"], 60000)
+
     def test_shadow_observes_without_changing_tools_waits_or_handoff(self):
         import threading
 
