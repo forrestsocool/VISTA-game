@@ -428,6 +428,16 @@ class SessionTests(unittest.TestCase):
             self.assertTrue(m.report(args, png).success)
         self.assertEqual(m.digits, [90, 10, 50, 12, 6466])
         self.assertEqual([g.box for g in m.gauges], [(20, 10, 200, 12)])
+        m.current_event = lambda: 2
+        with patch(
+            "vista.benchmarks.cloudphone.survival_monitor.ocr_hp", return_value=None
+        ):
+            self.assertTrue(
+                m.report(
+                    dict(args, event=2, digits=[40, 10, 50, 12, 6466]), png
+                ).success
+            )
+        self.assertEqual(m.digits, [90, 10, 50, 12, 6466])
 
     def test_single_disputed_bar_at_text_edge_does_not_latch(self):
         self.create("guard")

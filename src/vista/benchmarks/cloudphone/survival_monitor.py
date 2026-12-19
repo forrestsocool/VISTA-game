@@ -73,7 +73,7 @@ REPORT = ToolSpec(
 def same_region(a, b):
     """Both centers fall inside the other box, in the same pixel space."""
     return all(
-        abs((2 * a[i] + a[i + 2]) - (2 * b[i] + b[i + 2])) < min(a[i + 2], b[i + 2])
+        abs((2 * a[i] + a[i + 2]) - (2 * b[i] + b[i + 2])) <= min(a[i + 2], b[i + 2])
         for i in (0, 1)
     )
 
@@ -236,12 +236,14 @@ class Monitor:
                         for g in self.gauges
                     ):
                         args.pop("bar")
-                    if (
-                        "digits" in args
-                        and self.digits
-                        and same_region(args["digits"], self.digits)
-                    ):
-                        args.pop("digits")
+                    if "digits" in args and self.digits:
+                        # A genuinely different fraction must be legible before
+                        # it can displace a verified OCR region.
+                        if (
+                            same_region(args["digits"], self.digits)
+                            or ocr_hp(image, args["digits"]) is None
+                        ):
+                            args.pop("digits")
                 gauge = None
                 if "bar" in args:
                     gauge = Gauge.learn(
