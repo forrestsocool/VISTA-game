@@ -39,6 +39,16 @@ class GaugeTests(unittest.TestCase):
         self.assertIsNone(gauge.measure(panel))
         self.assertEqual(read_hp(panel, [gauge], digits=51).pct, 51)
 
+    def test_empty_track_supports_obscured_edge_but_faint_fill_does_not(self):
+        full = frame(100)
+        ImageDraw.Draw(full).rectangle((87, 10, 137, 21), fill="#dddddd")
+        ImageDraw.Draw(full).rectangle((99, 10, 104, 21), fill="lime")
+        gauge = Gauge.learn(full, (20, 10, 200, 12), 100)
+        panel = frame(33)
+        self.assertAlmostEqual(gauge.measure(panel), 33, delta=1)
+        ImageDraw.Draw(panel).rectangle((99, 10, 104, 21), fill="#084009")
+        self.assertIsNone(gauge.measure(panel))
+
     def test_faint_fill_beyond_obscured_endpoint_needs_review(self):
         g = Gauge.learn(frame(100), (20, 10, 200, 12), 100)
         panel = frame(25)

@@ -113,19 +113,22 @@ class Gauge:
             return None
         # If the reference itself has no visible fill near the cut-off, the
         # apparent endpoint may be the start of a number painted over the bar.
-        if (
-            tip < 90
-            and 90 in self.hidden
-            and (
-                tip in self.hidden
-                or tip + 1 in self.hidden
-                or not any(
-                    all(i not in self.hidden for i in range(j, j + 4))
-                    for j in range(tip, 87)
-                )
-            )
-        ):
-            return None
+        if tip < 90 and 90 in self.hidden:
+            visible = [i for i in range(tip, 90) if i not in self.hidden]
+            if not any(i + 3 == j for i, j in zip(visible, visible[3:])):
+                return None
+            if tip in self.hidden or tip + 1 in self.hidden:
+                # Look for the same empty track immediately after the edge
+                # and at the far end. Reject even weak residual fill in the
+                # gaps between digits that were visible at calibration.
+                tail = np.median(crop[:, 155:185], axis=1, keepdims=True)
+                gap = crop[:, tip : visible[-1] + 1]
+                if (np.abs(gap - tail).mean(axis=2) < 24).mean() < 0.35:
+                    return None
+                ref = np.array(self.color) - np.mean(self.color)
+                strength = (crop[:, visible] @ ref) / max(1, ref @ ref)
+                if np.maximum(0, strength).mean() > 0.10:
+                    return None
         return tip / 2
 
     def columns(self, crop):
