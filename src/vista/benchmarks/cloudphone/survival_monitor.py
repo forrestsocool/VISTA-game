@@ -6,10 +6,10 @@ import io
 import json
 import logging
 import os
-from collections import deque
 import sqlite3
 import threading
 import time
+from collections import deque
 from dataclasses import asdict
 from pathlib import Path
 

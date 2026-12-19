@@ -6,6 +6,7 @@ import io
 import os
 import time
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageChops
@@ -30,10 +31,9 @@ from .environment import (
     Frame,
     redact_url,
 )
-from .profiles import action_specs
-from .liveness import handoff, publication_lock
-from pathlib import Path
 from .layouts import HudLayout
+from .liveness import handoff, publication_lock
+from .profiles import action_specs
 from .progress import ProgressMonitor, TapHistory
 from .survival_monitor import REPORT, Monitor
 
