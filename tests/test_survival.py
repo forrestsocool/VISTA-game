@@ -63,7 +63,10 @@ class GaugeTests(unittest.TestCase):
     def test_monitor_uses_playing_video_without_mutating_normal_captures(self):
         from playwright.sync_api import sync_playwright
 
-        from vista.benchmarks.cloudphone.environment import capture_native_video
+        from vista.benchmarks.cloudphone.environment import (
+            capture_native_video,
+            normalize_capture_frame,
+        )
 
         with sync_playwright() as pw:
             browser = pw.chromium.launch(
@@ -76,7 +79,11 @@ class GaugeTests(unittest.TestCase):
                 canvas.width = 640; canvas.height = 360;
                 const ctx = canvas.getContext('2d');
                 document.querySelector("video").srcObject = canvas.captureStream(20);
-                setInterval(() => ctx.fillRect(0,0,640,360), 50);
+                setInterval(() => {
+                    ctx.fillStyle = "#234567"; ctx.fillRect(0,0,640,360);
+                    ctx.fillStyle = "#cd1922"; ctx.fillRect(30,20,164,11);
+                    ctx.fillStyle = "white"; ctx.fillText("581/6238",60,30);
+                }, 50);
             }""")
             page.wait_for_function(
                 "document.querySelector('video').currentTime > .1", timeout=5000
@@ -86,7 +93,14 @@ class GaugeTests(unittest.TestCase):
             self.assertEqual((sample.width, sample.height), (640, 360))
             locator.evaluate("v => v.pause()")
             self.assertIsNone(capture_native_video(locator, monitor=True))
-            self.assertIsNotNone(capture_native_video(locator))
+            original = capture_native_video(locator)
+            transfer = capture_native_video(locator, png_transfer=True)
+            self.assertEqual(original.mime_type, "image/webp")
+            self.assertEqual(transfer.mime_type, "image/png")
+            self.assertEqual(
+                normalize_capture_frame(original, image_format="webp", jpeg_quality=65),
+                normalize_capture_frame(transfer, image_format="webp", jpeg_quality=65),
+            )
             browser.close()
 
     def test_text_crossing_threshold_cannot_trigger_retreat(self):

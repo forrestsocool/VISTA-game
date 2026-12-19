@@ -177,12 +177,12 @@ def normalize_capture_frame(
     )
 
 
-def capture_native_video(locator: Any, *, monitor=False) -> Frame | None:
+def capture_native_video(locator: Any, *, monitor=False, png_transfer=False) -> Frame | None:
     """Read the video at decoded resolution in its on-page orientation."""
     try:
         data_url = locator.evaluate(
             """
-            (video, monitor) => {
+            (video, mode) => {
                 if (!(video instanceof HTMLVideoElement) || video.readyState < 2) {
                     return null;
                 }
@@ -221,24 +221,27 @@ def capture_native_video(locator: Any, *, monitor=False) -> Frame | None:
                 ctx.translate(width / 2, height / 2);
                 ctx.rotate(quarterTurn * Math.PI / 2);
                 ctx.drawImage(video, -videoWidth / 2, -videoHeight / 2);
-                if (monitor) {
+                if (mode === "monitor") {
                     if (!video.currentTime || video.paused ||
                         video.currentTime === video.__vistaLastSample) return null;
                     video.__vistaLastSample = video.currentTime;
                     return canvas.toDataURL('image/jpeg', .94);
                 }
+                if (mode === "png") return canvas.toDataURL("image/png");
                 const webp = canvas.toDataURL('image/webp', 1);
                 return webp.startsWith('data:image/webp;')
                     ? webp : canvas.toDataURL('image/jpeg', 1);
             }
             """,
-            *([True] if monitor else []),
+            *(["monitor"] if monitor else ["png"] if png_transfer else []),
             timeout=400 if monitor else 2000,
         )
         if not isinstance(data_url, str):
             return None
         header, _, data = data_url.partition(",")
-        if header not in {"data:image/webp;base64", "data:image/jpeg;base64"}:
+        if header not in {"data:image/webp;base64", "data:image/jpeg;base64"} and not (
+            png_transfer and header == "data:image/png;base64"
+        ):
             return None
         frame = Frame.from_bytes(base64.b64decode(data, validate=True))
         return frame if frame.width > frame.height else None
@@ -896,7 +899,14 @@ class CloudPhoneBrowser:
             box = self._capture_locator.bounding_box()
 
         try_native = box is not None and os.getenv("VISTA_CAPTURE_NATIVE_VIDEO") == "1"
-        frame = capture_native_video(self._capture_locator) if try_native else None
+        # Use a cheaper lossless intermediate on local CDP. The final WebP
+        # quality, coordinate space and target recheck remain unchanged.
+        frame = None
+        if try_native:
+            frame = capture_native_video(
+                self._capture_locator,
+                png_transfer=image_format == "webp" and os.getenv("VISTA_CAPTURE_PNG_TRANSFER") == "1",
+            )
         if frame is not None:
             output_format = image_format or ("png" if jpeg_quality is None else "jpeg")
             frame = normalize_capture_frame(

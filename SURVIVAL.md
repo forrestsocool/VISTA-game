@@ -52,6 +52,10 @@ overlay, death and revival frames independently.
   request a fresh decision. No extra System 2 calls are made.
 * To disable, unset both VISTA_SURVIVAL and VISTA_FREE_ESCAPE and restart the
   player. The original model contract is preserved. No memory deletion is needed.
+* On local CDP, VISTA_CAPTURE_PNG_TRANSFER=1 can reduce CPU time on detailed
+  frames by transferring lossless PNG to the player for final WebP encoding.
+  This uses more local bandwidth. The default transfer, background samples,
+  auditor captures and model image settings are unchanged when disabled.
 
 ## Optional local escape
 
