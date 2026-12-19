@@ -613,6 +613,7 @@ class DockerCodexRunner:
         self.recovery_prompts = recovery_prompts
         self.native_compaction = native_compaction
         self.keep_alive = keep_alive
+        self.background = None
         self.visible_dir = visible_dir.resolve()
         self.guide_path = self.visible_dir / "GUIDE.md"
         self.working_path = self.visible_dir / "WORKING.md"
@@ -983,6 +984,8 @@ class DockerCodexRunner:
                 turn_input.append(_image_input_from_path(Path(image_path)))
             if ordered_input is not None:
                 turn_input = ordered_input
+            if self.background:
+                self.background.begin_turn(session_id, turn_input, proactive_checkpoint and reused)
             turn_params: dict[str, Any] = {
                 "threadId": self._active_thread_id,
                 "input": turn_input,
@@ -1027,7 +1030,8 @@ class DockerCodexRunner:
                 and not compact_paused
                 and not retry_paused
                 and not self.controller.terminal
-                and self._last_context_tokens >= compact_limit
+                and (self._last_context_tokens >= compact_limit
+                     or (self.background and self.background.pending))
                 and self.controller.compact_checkpoint_marker is not None
                 and not self.controller.compact_checkpoint_marker.exists()
                 and (
@@ -1039,9 +1043,10 @@ class DockerCodexRunner:
                     or not self.controller.compact_restore_marker.exists()
                 )
             ):
-                self.controller.request_compact_checkpoint(
-                    reason="proactive_token_limit"
-                )
+                if not self.background or not self.background.advance(self):
+                    self.controller.request_compact_checkpoint(
+                        reason="proactive_token_limit"
+                    )
             keep_connection = (
                 self.keep_alive
                 and returncode == 0
@@ -1659,7 +1664,10 @@ class DockerCodexRunner:
         arguments: Any,
         call_id: str,
     ) -> ToolExecution:
-        return self.tool_dispatcher.execute(tool, arguments, call_id)
+        result = self.tool_dispatcher.execute(tool, arguments, call_id)
+        if self.background and self.background.pending:
+            self.background.add_result(tool, arguments, result)
+        return result
 
 
 def _image_input_from_path(path: Path) -> dict[str, Any]:

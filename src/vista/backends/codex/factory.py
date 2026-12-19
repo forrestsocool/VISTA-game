@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from vista.core.profiles import CompactionMode
@@ -52,4 +53,9 @@ def create_backend(
         task_timeout=resolve_timeout(runtime, task_timeout),
         **({"image": image} if image is not None else {}),
     )
+    monitor = getattr(runtime.session, "survival", None)
+    if getattr(monitor, "active", False) and os.getenv("VISTA_ASYNC_COMPACT", "1") != "0":
+        from .background import BackgroundCheckpoint
+
+        runner.background = BackgroundCheckpoint(runtime.artifacts.record)
     return BackendSession(runtime, runner, kind="codex")

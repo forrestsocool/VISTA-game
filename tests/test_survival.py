@@ -300,6 +300,42 @@ class SessionTests(unittest.TestCase):
         )
         self.addCleanup(self.session.close)
 
+    def test_retreat_requires_confirmed_treatment_and_local_loss(self):
+        self.create("guard")
+        m = self.monitor
+        m.track_health(43, 1)
+        m.track_health(35, 5)
+        self.assertFalse(m.retreat)
+        m.heal_until = 40
+        m.track_health(35, 12)
+        m.track_health(30, 13)
+        self.assertFalse(m.retreat)
+        m.track_health(29, 14)
+        self.assertTrue(m.retreat)
+        self.assertIn("Escape NOW", m.before_action(2, None, "tap", "heal"))
+        for rescue in ("escape", "close", "revive"):
+            self.assertFalse(m.before_action(3, None, "tap", rescue))
+        m.track_health(None, 15)
+        m.track_health(60, 16)
+        self.assertTrue(m.retreat)
+        m.track_health(62, 18)
+        self.assertFalse(m.retreat)
+
+    def test_retreat_auto_and_reset(self):
+        self.create("guard")
+        m = self.monitor
+        m.auto_until = 10
+        m.track_health(50, 1)
+        m.track_health(45, 2)
+        self.assertFalse(m.retreat)
+        m.track_health(44, 3)
+        self.assertTrue(m.retreat)
+        m.reset()
+        self.assertFalse(m.retreat)
+        m.track_health(40, 4)
+        m.track_health(20, 5)
+        self.assertFalse(m.retreat)
+
     def test_interrupt_one_decision_no_extra_model_turn(self):
         self.create("guard")
         from vista.backends.binding import tool_interface

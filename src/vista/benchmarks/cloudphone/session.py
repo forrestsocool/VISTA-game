@@ -405,6 +405,8 @@ class CloudPhoneSession:
         self.hud = self.layout.read(step.frames[-1].png)
         alert = self.progress.observe(self.decisions, time.monotonic(), self.hud)
         if monitor := self.survival:
+            if monitor.active and rescue == "heal" and not reason and not step.ended and not step.state.get("skipped"):
+                monitor.healed_action()
             if monitor.active and (name != "wait" or reason):
                 monitor.observe(step.frames[-1].png)
             elif not monitor.active and not monitor.worker:
@@ -415,7 +417,9 @@ class CloudPhoneSession:
                     alert = (alert + " " + monitor.correction).strip()
                 if monitor.last.urgent or (monitor.last.reason and monitor.steps % 5 == 1):
                     alert = (alert + " " + monitor.last.reason).strip()
-                if monitor.danger and not monitor.last.urgent:
+                if monitor.retreat and not monitor.correction:
+                    alert += " " + monitor.retreat_message
+                elif monitor.danger and not monitor.last.urgent:
                     alert += " HP danger persists. Verify recovery or use an immediate rescue action."
                 if monitor.activity == "market" and monitor.steps >= 15:
                     alert += " Market review limit reached. Exit and defer unresolved checks."

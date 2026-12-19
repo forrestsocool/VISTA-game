@@ -5,6 +5,8 @@ from __future__ import annotations
 import io
 import json
 import logging
+import os
+from collections import deque
 import sqlite3
 import threading
 import time
@@ -83,6 +85,11 @@ class Monitor:
         if mode not in ("shadow", "guard"):
             raise ValueError("Unsupported survival mode")
         self.active = mode == "guard"
+        self.force_escape = self.active and os.getenv("VISTA_FORCE_RETREAT", "1") != "0"
+        self.trend = deque()
+        self.heal_until = self.auto_until = -1
+        self.retreat = False
+        self.recovering_since = None
         self.current_event = lambda: None
         directory.mkdir(parents=True, exist_ok=True)
         self.ledger = Ledger(directory.resolve(), run.name)
@@ -203,6 +210,7 @@ class Monitor:
 
     def reset(self, *, stream_lost=False):
         with self.lock:
+            self._clear_retreat()
             if not stream_lost:
                 self.danger = False
             self.previous_hp = None
@@ -284,6 +292,10 @@ class Monitor:
                     )
                 now = time.monotonic()
                 self.risk.report(args, now)
+                if args["safe"] or args.get("death"):
+                    self._clear_retreat()
+                elif "auto" in args:
+                    self.auto_until = now + 30 if args["auto"] else -1
                 self.observe(png, origin="report", reported=args.get("hp"))
                 if self.activity != args.get("activity"):
                     self.steps = 0
@@ -327,10 +339,55 @@ class Monitor:
         except OSError:
             log.warning("Survival observations unavailable", exc_info=True)
 
+    def _clear_retreat(self):
+        self.trend.clear()
+        self.heal_until = self.auto_until = -1
+        self.retreat = False
+        self.recovering_since = None
+
+    def healed_action(self):
+        with self.lock:
+            self.heal_until = time.monotonic() + 30
+
+    retreat_message = (
+        "HP still falling despite treatment. Escape NOW via a verified free route "
+        "(rescue=escape). Close blocking panels first (rescue=close). "
+        "No potion settings, repeated healing, spending or blind taps."
+    )
+
+    def _track_retreat(self, pct, now):
+        # Only local frames contribute. A model's mistaken fraction cannot trigger this.
+        if not self.force_escape:
+            return
+        if pct <= 0 or now < self.risk.safe_until:
+            self._clear_retreat()
+            return
+        while self.trend and now - self.trend[0][0] > 10:
+            self.trend.popleft()
+        if pct >= 45:
+            if not self.trend or now - self.trend[-1][0] > 3:
+                self.recovering_since = None
+            if self.recovering_since is None:
+                self.recovering_since = now
+            elif now - self.recovering_since >= 2:
+                self._clear_retreat()
+        else:
+            self.recovering_since = None
+            if (
+                self.trend
+                and now <= max(self.heal_until, self.auto_until)
+                and self.trend[0][1] - pct > 5
+                and self.trend[-1][1] > pct
+            ):
+                self.retreat = self.danger = True
+                self.wake.set()
+        self.trend.append((now, pct))
+
     def track_health(self, pct, now):
         """Bridge short gaps between OCR samples. This cannot trigger an auto tap."""
         if pct is None:
             return
+        self._track_retreat(pct, now)
         if self.previous_hp:
             timestamp, previous = self.previous_hp
             if 0 < now - timestamp <= 10 and pct < 45 and pct + 3 <= previous < 60:
@@ -430,6 +487,7 @@ class Monitor:
                 )
             ):
                 self.danger = False
+                self._clear_retreat()
             veto = (
                 conflict
                 and not self.last.urgent
@@ -450,8 +508,10 @@ class Monitor:
                 closing = close_icon(
                     image or Image.open(io.BytesIO(png)), arguments["x"], arguments["y"]
                 )
-            blocked = veto or (
-                self.danger and name != "wait" and not rescue and not closing
+            blocked = (
+                veto
+                or (self.retreat and rescue == "heal")
+                or (self.danger and name != "wait" and not rescue and not closing)
             )
             self.write(
                 origin="decision",
@@ -466,6 +526,7 @@ class Monitor:
                 rescue=rescue,
                 close_icon=closing,
                 danger=self.danger,
+                retreat=self.retreat,
                 blocked=blocked,
             )
             self.correction = (
@@ -480,6 +541,8 @@ class Monitor:
                 )
             if veto:
                 return self.correction
+            if blocked and self.retreat:
+                return self.retreat_message
             if blocked:
                 return (
                     "Low HP. Ordinary actions paused. Verify HP and use rescue=heal, "
@@ -589,6 +652,8 @@ class Monitor:
                 limit = min(limit, 3000)
             if self.danger:
                 limit = min(limit, 2000)
+            if self.retreat:
+                limit = min(limit, 250)
             target = min(arguments.get("ms", 1000), limit)
             safe = time.monotonic() + target / 1000 < self.risk.safe_until
         elapsed = 0
