@@ -311,7 +311,7 @@ class Monitor:
             self.healthy_reports = 0
         self.previous_hp = now, pct
 
-    def _screen_evidence(self, png, disputed):
+    def _screen_evidence(self, png, reported, escape):
         # Reuse the exact displayed frame. A newer video read must not
         # replace it, and an old decision must not advance the video clock.
         with self.lock:
@@ -325,11 +325,29 @@ class Monitor:
             if png and gauges:
                 image = Image.open(io.BytesIO(png))
                 local = read_hp(image, gauges)
+        # The leading edge of overlaid numbers can resemble a half-empty
+        # track. Seek a second source before latching on one disputed edge.
+        uncertain_edge = (
+            reported is not None
+            and reported >= 45
+            and local.pct is not None
+            and local.pct < 45
+            and len(local.bars) == 1
+            and any(
+                abs(i - 2 * local.pct) <= 12
+                for g in gauges
+                for i in g.hidden
+                if i >= 50
+            )
+        )
+        disputed = escape or (reported is not None and 0 < reported < 45)
         if (
-            disputed
-            and png
-            and (local.pct is None or 45 <= local.pct < 48)
+            png
             and (gauges or region)
+            and (
+                uncertain_edge
+                or (disputed and (local.pct is None or 45 <= local.pct < 48))
+            )
         ):
             recent = (
                 video[1]
@@ -342,24 +360,24 @@ class Monitor:
             check = decision_hp(image, gauges, region, recent)
             if check.pct is not None:
                 local = check
+            elif uncertain_edge:
+                local = Reading(None, "conflict", local.bars)
         return local, image
 
     def before_action(self, event, hp, name, rescue, png=None, arguments=None):
         reported = round(100 * hp[0] / hp[1], 2) if hp else None
         low = reported is not None and reported < 45
-        local, image = self._screen_evidence(
-            png, (low and reported > 0) or rescue == "escape"
-        )
+        local, image = self._screen_evidence(png, reported, rescue == "escape")
         conflict = (
             local.pct is not None
             and local.pct >= 48
             and (low or (reported is None and rescue == "escape" and local.pct >= 70))
         )
-        pct = (
-            local.pct
-            if conflict or (local.pct is not None and local.pct < 45)
-            else reported
-        )
+        pct = reported
+        if conflict or (local.pct is not None and local.pct < 45):
+            pct = local.pct
+        elif local.source == "conflict" and not low:
+            pct = None
         with self.lock:
             if hp and not conflict:
                 self.model_max = hp[1]
@@ -413,7 +431,7 @@ class Monitor:
                 local=local.pct,
                 local_source=local.source,
                 effective=pct,
-                conflict=conflict,
+                conflict=conflict or local.source == "conflict",
                 action=name,
                 rescue=rescue,
                 close_icon=closing,
@@ -426,6 +444,10 @@ class Monitor:
                 if conflict
                 else ""
             )
+            if local.source == "conflict":
+                self.correction = (
+                    "HP conflict. Verify the player fraction and bar before proceeding."
+                )
             if veto:
                 return self.correction
             if blocked:

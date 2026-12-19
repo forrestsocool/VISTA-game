@@ -330,13 +330,10 @@ def decision_hp(image, gauges, region, recent=None):
     if bars and max(bars) - min(bars) <= 9:
         return Reading(min(bars), "visible_fill", bars)
     digits = ocr_hp(image, region)
-    if (
-        digits is None
-        and recent is not None
-        and recent >= 50
-        and any(g.supports_half(image) for g in gauges)
-    ):
-        return Reading(recent, "recent_ocr_and_fill")
+    if (digits is None or digits < 25) and any(g.supports_half(image) for g in gauges):
+        if recent is not None and recent >= 50:
+            return Reading(recent, "recent_ocr_and_fill")
+        return Reading()
     return read_hp(image, (), digits)
 
 
@@ -345,7 +342,12 @@ def read_hp(image, gauges, digits=None, reported=None):
     estimates = [pct for pct in (*bars, digits, reported) if pct is not None]
     if not estimates:
         return Reading()
-    if max(estimates) - min(estimates) > 9:
+    if max(estimates) - min(estimates) > 9 or (
+        not bars
+        and digits is not None
+        and digits < 25
+        and any(g.supports_half(image) for g in gauges)
+    ):
         return Reading(None, "conflict", bars, digits, reported)
     return Reading(
         digits if digits is not None else min(estimates),

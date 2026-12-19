@@ -18,6 +18,22 @@ def frame(hp, color="lime", y=10):
 
 
 class GaugeTests(unittest.TestCase):
+    def test_ocr_missing_digit_cannot_override_visible_half_bar(self):
+        from unittest.mock import patch
+
+        from vista.benchmarks.cloudphone.survival_vision import decision_hp
+
+        g = Gauge.learn(frame(100), (20, 10, 200, 12), 100)
+        panel = frame(52)
+        ImageDraw.Draw(panel).rectangle((0, 0, 319, 9), fill="white")
+        ImageDraw.Draw(panel).rectangle((0, 22, 319, 99), fill="white")
+        self.assertEqual(read_hp(panel, [g], digits=5.24).source, "conflict")
+        with patch(
+            "vista.benchmarks.cloudphone.survival_vision.ocr_hp", return_value=5.24
+        ):
+            self.assertEqual(decision_hp(panel, [g], None, recent=51.44).pct, 51.44)
+            self.assertEqual(decision_hp(frame(5), [g], None, recent=51.44).pct, 5.24)
+
     def test_fraction_follows_small_vertical_hud_shift_only_with_two_edges(self):
         from vista.benchmarks.cloudphone.survival_vision import digit_box
 
@@ -387,6 +403,16 @@ class SessionTests(unittest.TestCase):
         self.assertFalse(m.danger)
         self.assertIsNone(m.model_max)
         self.assertNotIn("HP conflict", wait(dict(ms=500, hp=[6250, 6466])).text)
+
+    def test_single_disputed_bar_at_text_edge_does_not_latch(self):
+        self.create("guard")
+        m = self.monitor
+        m.gauges = [Gauge.learn(frame(100), (20, 10, 200, 12), 100)]
+        m.before_action(1, [55, 100], "tap", None, browser_step(35).frames[0].png)
+        self.assertFalse(m.danger)
+        self.assertIn("conflict", m.correction)
+        m.before_action(2, [55, 100], "tap", None, browser_step(15).frames[0].png)
+        self.assertTrue(m.danger)
 
     def test_recent_ocr_needs_visible_support_on_this_frame(self):
         import io
