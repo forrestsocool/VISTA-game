@@ -353,8 +353,13 @@ class CloudPhoneSession:
                     and 0 <= hp[0] <= hp[1] and hp[1] > 0
                 ):
                     return ToolReply("Use hp=[current,positive maximum] or null if unreadable.", success=False)
-                if not resumed and not pending:
-                    pending = self.survival.before_action(self.decisions, hp, name, rescue)
+                if not resumed and (not pending or not self.survival.escape):
+                    # Without automatic input a video alert leaves the current
+                    # action reference intact. Let the guard evaluate the rescue.
+                    pending = self.survival.before_action(
+                        self.decisions, hp, name, rescue, self._last_frame_png, arguments
+                    )
+                    self.survival.pending = ""
             reason = "manual control ended" if resumed else pending or self._guard(name, arguments)
             actual = arguments
             if reason:
@@ -406,6 +411,8 @@ class CloudPhoneSession:
                 monitor.observe(step.frames[-1].png)
             if monitor.active:
                 monitor.steps += 1
+                if not reason and monitor.correction:
+                    alert = (alert + " " + monitor.correction).strip()
                 if monitor.last.urgent or (monitor.last.reason and monitor.steps % 5 == 1):
                     alert = (alert + " " + monitor.last.reason).strip()
                 if monitor.danger and not monitor.last.urgent:

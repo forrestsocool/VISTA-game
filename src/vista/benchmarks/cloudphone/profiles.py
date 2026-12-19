@@ -531,10 +531,11 @@ def make_profile(
         vista_tools += ("report_survival",)
         system += (
             "\nEvery screen action requires hp=[current,max] from the latest player HUD, even in menus. "
-            "Cross-check the fraction against bar length. Use null if unreadable. Never guess, "
+            "Check the leading digit against bar length. Use null on mismatch or unreadable text. Never guess, "
             "reuse old values or read mana. Below 45% HP or "
             "during danger, prioritize immediate verified healing, free escape, closing a panel or "
-            "free revival. Mark only these actions rescue=heal/escape/close/revive. No map browsing. "
+            "free revival. Mark only these actions rescue=heal/escape/close/revive. To close, tap "
+            "the visible X or exit icon, not the panel title. No map browsing. "
             "Call report_survival on zone/activity changes, deaths, recovery, supply and power changes. "
             "Calibrate the full HP track with report_survival(bar=..., hp=..., digits=...) on each new "
             "layout and update digits when maximum HP changes. Omit digits if no HP fraction is visible. "

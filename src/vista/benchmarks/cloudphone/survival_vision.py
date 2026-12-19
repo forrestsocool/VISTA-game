@@ -94,11 +94,20 @@ class Gauge:
             np.vstack(strips).astype(float),
         )
 
-    def measure(self, image) -> float | None:
+    def measure(self, image, *, dimmed=False) -> float | None:
         if abs(image.width / image.height / (self.size[0] / self.size[1]) - 1) > 0.03:
             return None
         crop, border = self.parts(image)
-        if np.median(np.abs(border - self.border)) > 32:
+        if dimmed:
+            # A translucent panel changes both trim and brightness. Require
+            # a distinct coloured head and fill well past the danger zone.
+            ref = np.array(self.color) - np.mean(self.color)
+            strength = ref / max(1, ref @ ref)
+            scale = np.median(crop[:, 10:50] @ strength)
+            if not 0.25 <= scale <= 1.5 or np.median(border @ strength) > scale * 0.5:
+                return None
+            crop = crop / scale
+        elif np.median(np.abs(border - self.border)) > 32:
             return None
         columns = self.columns(crop)
         runs = np.flatnonzero(
@@ -107,6 +116,8 @@ class Gauge:
         if not runs.size or runs[0] > 12:
             return None
         tip = int(runs[-1]) + 5
+        if dimmed and (tip < 110 or columns[10:50].mean() < 0.8):
+            return None
         if tip < 90 and columns[max(90, tip + 5) :].sum() >= 3:
             return None
         if columns[:tip].mean() < 0.45:
@@ -130,6 +141,21 @@ class Gauge:
                 if np.maximum(0, strength).mean() > 0.10:
                     return None
         return tip / 2
+
+    def supports_half(self, image):
+        """Weak colour between overlaid digits can corroborate a recent OCR."""
+        if abs(image.width / image.height / (self.size[0] / self.size[1]) - 1) > 0.03:
+            return False
+        crop, border = self.parts(image)
+        ref = np.array(self.color) - np.mean(self.color)
+        strength = ref / max(1, ref @ ref)
+        if (
+            self.columns(crop[:, 10:50]).mean() < 0.8
+            or np.median(border @ strength) > 0.3
+        ):
+            return False
+        # Between 45% and 52% on the normalized 200-column track.
+        return (crop[:, 90:104] @ strength > 0.10).mean() >= 0.4
 
     def columns(self, crop):
         # Compare the colour component separately from brightness for gradients.
@@ -186,6 +212,35 @@ class MaximumCheck:
         return None
 
 
+def digit_box(image, region):
+    """Follow small HUD shifts only with two strong, aligned dark outlines."""
+    x, y, w, h, _ = region
+    pad = min(h // 2, 8, y, image.height - y - h)
+    if pad >= 2:
+        inset = w // 10
+        strip = image.crop((x + inset, y - pad, x + w - inset, y + h + pad)).convert(
+            "L"
+        )
+        profile = np.percentile(np.asarray(strip), 90, axis=1)
+        edges = (profile[:-2] + profile[2:]) / 2 - profile[1:-1]
+        top = edges[: 2 * pad - 1]
+        score = top[pad - 1] + edges[pad + h - 2] + 25
+        box = x, y, x + w, y + h
+        # Permit a little extra padding in a replacement calibration, while
+        # preserving the fraction's aspect ratio and horizontal center.
+        for height in range(h, h - h // 4 - 1, -1):
+            bottom = edges[height - 1 : height - 1 + len(top)]
+            scores = top + bottom
+            best = int(scores.argmax())
+            if min(top[best], bottom[best]) >= 12 and scores[best] > score:
+                score = scores[best]
+                margin = w * (h - height) // (2 * h)
+                start = y + best - pad + 1
+                box = x + margin, start, x + w - margin, start + height
+        return box
+    return x, y, x + w, y + h
+
+
 def ocr_hp(image, region, *, candidates=None):
     """Optional independent check. Never accept a guessed denominator."""
     if not region or not shutil.which("tesseract"):
@@ -199,8 +254,8 @@ def ocr_hp(image, region, *, candidates=None):
         or y + h > image.height
     ):
         return None
-    crop = image.crop((x, y, x + w, y + h)).convert("L")
-    enlarged = ImageOps.autocontrast(crop.resize((4 * w, 4 * h)))
+    crop = image.crop(digit_box(image, region)).convert("L")
+    enlarged = ImageOps.autocontrast(crop.resize((4 * crop.width, 4 * crop.height)))
     raw = _read_digits(enlarged, maximum, candidates)
     if raw is not None:
         return raw
@@ -235,6 +290,54 @@ def _read_digits(image, maximum, candidates):
     if candidates is not None and (pair := _fraction(text)):
         candidates.append(pair)
     return parse_fraction(text, maximum)
+
+
+def close_icon(image, x, y):
+    """Check only the requested point for two isolated, centered diagonals."""
+    radius = max(12, round(min(image.size) / 40))
+    if not (radius <= x < image.width - radius and radius <= y < image.height - radius):
+        return False
+    patch = image.crop(
+        (x - radius, y - radius, x + radius + 1, y + radius + 1)
+    ).convert("L")
+    mask = np.asarray(patch) > np.median(patch) + 42
+    rows, cols = np.nonzero(mask)
+    if len(rows) < 16:
+        return False
+    w, h = int(np.ptp(cols)) + 1, int(np.ptp(rows)) + 1
+    if not (
+        0.75 <= w / h <= 1.3
+        and radius * 0.55 <= min(w, h)
+        and max(w, h) <= 1.55 * radius
+    ):
+        return False
+    cx, cy = cols.min() + (w - 1) / 2, rows.min() + (h - 1) / 2
+    if max(abs(cx - radius), abs(cy - radius)) > 0.2 * radius:
+        return False
+    dx, dy = (cols - cx) / w, (rows - cy) / h
+    if (np.abs(np.abs(dx) - np.abs(dy)) > 0.16).mean() > 0.08:
+        return False
+    for diagonal in (dx - dy, dx + dy):
+        along = np.unique(rows[abs(diagonal) <= 0.16])
+        if len(along) < h * 0.85:
+            return False
+    return True
+
+
+def decision_hp(image, gauges, region, recent=None):
+    """Secondary evidence for a disputed action, never for automated input."""
+    bars = tuple(p for g in gauges if (p := g.measure(image, dimmed=True)) is not None)
+    if bars and max(bars) - min(bars) <= 9:
+        return Reading(min(bars), "visible_fill", bars)
+    digits = ocr_hp(image, region)
+    if (
+        digits is None
+        and recent is not None
+        and recent >= 50
+        and any(g.supports_half(image) for g in gauges)
+    ):
+        return Reading(recent, "recent_ocr_and_fill")
+    return read_hp(image, (), digits)
 
 
 def read_hp(image, gauges, digits=None, reported=None):

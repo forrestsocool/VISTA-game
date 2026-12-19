@@ -18,7 +18,15 @@ from vista.core.session import atomic_write_text
 
 from .liveness import handoff, publication_lock
 from .survival import Decision, Ledger, Risk
-from .survival_vision import Gauge, MaximumCheck, Reading, ocr_hp, read_hp
+from .survival_vision import (
+    Gauge,
+    MaximumCheck,
+    Reading,
+    close_icon,
+    decision_hp,
+    ocr_hp,
+    read_hp,
+)
 
 log = logging.getLogger(__name__)
 NONNEG = {"type": "integer", "minimum": 0, "maximum": 10**12}
@@ -87,6 +95,7 @@ class Monitor:
         self.worker = None
         self.escape = None
         self.pending = ""
+        self.correction = ""
         self.handled = False
         self.inputs = threading.RLock()
         self.last_ocr = -1
@@ -95,6 +104,8 @@ class Monitor:
         self.previous_hp = None
         self.healthy_reports = 0
         self.model_max = None
+        self.screen = None, Reading()
+        self.video_digits = None
         if self.config.exists():
             try:
                 config = json.loads(self.config.read_text(encoding="utf8"))
@@ -187,6 +198,8 @@ class Monitor:
             self.previous_hp = None
             self.healthy_reports = 0
             self.model_max = None
+            self.screen = None, Reading()
+            self.video_digits = None
             self.maximum_check = MaximumCheck()
             self.video_streak = 0
             self.wake.set()
@@ -298,43 +311,123 @@ class Monitor:
             self.healthy_reports = 0
         self.previous_hp = now, pct
 
-    def before_action(self, event, hp, name, rescue):
-        # A decision refers to the last displayed screenshot. Never inject it
-        # into the newer video timeline as if it were a fresh observation.
+    def _screen_evidence(self, png, disputed):
+        # Reuse the exact displayed frame. A newer video read must not
+        # replace it, and an old decision must not advance the video clock.
         with self.lock:
-            pct = round(100 * hp[0] / hp[1], 2) if hp else None
-            if hp:
+            frame, local = self.screen
+            gauges = self.gauges
+            region = self.digits
+            video = self.video_digits
+        image = None
+        if png is not frame:
+            local = Reading()
+            if png and gauges:
+                image = Image.open(io.BytesIO(png))
+                local = read_hp(image, gauges)
+        if (
+            disputed
+            and png
+            and (local.pct is None or 45 <= local.pct < 48)
+            and (gauges or region)
+        ):
+            recent = (
+                video[1]
+                if video
+                and 0 <= time.monotonic() - video[0] <= 6
+                and video[2] == region
+                else None
+            )
+            image = image or Image.open(io.BytesIO(png))
+            check = decision_hp(image, gauges, region, recent)
+            if check.pct is not None:
+                local = check
+        return local, image
+
+    def before_action(self, event, hp, name, rescue, png=None, arguments=None):
+        reported = round(100 * hp[0] / hp[1], 2) if hp else None
+        low = reported is not None and reported < 45
+        local, image = self._screen_evidence(
+            png, (low and reported > 0) or rescue == "escape"
+        )
+        conflict = (
+            local.pct is not None
+            and local.pct >= 48
+            and (low or (reported is None and rescue == "escape" and local.pct >= 70))
+        )
+        pct = (
+            local.pct
+            if conflict or (local.pct is not None and local.pct < 45)
+            else reported
+        )
+        with self.lock:
+            if hp and not conflict:
                 self.model_max = hp[1]
             recent = time.monotonic() - self.last_video < 3
             if pct is not None and pct < 45:
                 self.danger = True
                 self.risk.safe_until = -1
                 self.video_streak = 0
-            self.healthy_reports = (
-                self.healthy_reports + 1 if pct is not None and pct >= 70 else 0
+            # A weak corroboration may veto a false alarm, never clear a prior one.
+            healthy = (
+                pct is not None and pct >= 70 and local.source != "recent_ocr_and_fill"
             )
+            self.healthy_reports = self.healthy_reports + 1 if healthy else 0
             if (
                 self.danger
                 and not self.last.urgent
                 and (
                     self.healthy_reports >= 2
-                    or (
-                        recent and self.video_streak >= 2 and (pct is None or pct >= 70)
-                    )
+                    or (recent and self.video_streak >= 2 and (pct is None or healthy))
                 )
             ):
                 self.danger = False
-            blocked = self.danger and name != "wait" and not rescue
+            veto = (
+                conflict
+                and not self.last.urgent
+                and (
+                    rescue == "escape"
+                    or (rescue == "heal" and local.pct >= 70 and not self.danger)
+                )
+            )
+            closing = False
+            if (
+                self.danger
+                and name == "tap"
+                and not rescue
+                and png
+                and arguments
+                and arguments.get("intent") == "ui"
+            ):
+                closing = close_icon(
+                    image or Image.open(io.BytesIO(png)), arguments["x"], arguments["y"]
+                )
+            blocked = veto or (
+                self.danger and name != "wait" and not rescue and not closing
+            )
             self.write(
                 origin="decision",
                 event=event,
                 hp=hp,
-                reported=pct,
+                reported=reported,
+                local=local.pct,
+                local_source=local.source,
+                effective=pct,
+                conflict=conflict,
                 action=name,
                 rescue=rescue,
+                close_icon=closing,
                 danger=self.danger,
                 blocked=blocked,
             )
+            self.correction = (
+                f"HP conflict on the prior frame: local evidence ~{local.pct:.0f}%. "
+                "Read player HP, not mana. Use hp=null if unsure. Do not retreat on a guess."
+                if conflict
+                else ""
+            )
+            if veto:
+                return self.correction
             if blocked:
                 return (
                     "Low HP. Ordinary actions paused. Verify HP and use rescue=heal, "
@@ -364,6 +457,8 @@ class Monitor:
         except (ValueError, OSError, TypeError):
             reading = Reading()
         with self.lock:
+            if origin in ("step", "wait"):
+                self.screen = png, reading
             if origin == "video" and self.seen > started:
                 return Decision()
             if region and region == self.digits and reading.bars:
@@ -382,6 +477,11 @@ class Monitor:
                         origin="maximum_verified", previous=region[4], maximum=changed
                     )
             self.seen = time.monotonic()
+            if origin == "video" and reading.pct is not None:
+                if reading.digits is not None:
+                    self.video_digits = started, reading.digits, region
+                elif reading.pct < 45:
+                    self.video_digits = None
             if self.active:
                 self.track_health(reading.pct, self.seen)
             self.last = self.risk.observe(reading, self.seen)
