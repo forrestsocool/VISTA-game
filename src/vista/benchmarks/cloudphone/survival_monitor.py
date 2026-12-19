@@ -70,6 +70,14 @@ REPORT = ToolSpec(
 )
 
 
+def same_region(a, b):
+    """Both centers fall inside the other box, in the same pixel space."""
+    return all(
+        abs((2 * a[i] + a[i + 2]) - (2 * b[i] + b[i + 2])) < min(a[i + 2], b[i + 2])
+        for i in (0, 1)
+    )
+
+
 class Monitor:
     def __init__(self, mode: str, directory: Path, run: Path):
         if mode not in ("shadow", "guard"):
@@ -83,6 +91,7 @@ class Monitor:
         self.risk = Risk()
         self.gauges = []
         self.digits = None
+        self.verified_layout = False
         self.last = Decision()
         self.seen = 0
         self.activity = None
@@ -111,6 +120,7 @@ class Monitor:
                 config = json.loads(self.config.read_text(encoding="utf8"))
                 self.gauges = [Gauge(**g) for g in config["gauges"][:8]]
                 self.digits = config.get("digits")
+                self.verified_layout = config.get("verified_layout", False)
             except (OSError, KeyError, TypeError, ValueError):
                 log.warning("Ignoring invalid HP calibration; recalibration needed")
 
@@ -215,6 +225,23 @@ class Monitor:
                 return ToolReply("Use the current screenshot event.", success=False)
             try:
                 image = Image.open(io.BytesIO(png))
+                # Model boxes drift across reports. Keep a corroborated layout
+                # stable. MaximumCheck handles stat changes independently.
+                if self.verified_layout and any(
+                    tuple(g.size) == image.size for g in self.gauges
+                ):
+                    args = dict(args)
+                    if "bar" in args and any(
+                        tuple(g.size) == image.size and same_region(args["bar"], g.box)
+                        for g in self.gauges
+                    ):
+                        args.pop("bar")
+                    if (
+                        "digits" in args
+                        and self.digits
+                        and same_region(args["digits"], self.digits)
+                    ):
+                        args.pop("digits")
                 gauge = None
                 if "bar" in args:
                     gauge = Gauge.learn(
@@ -235,6 +262,7 @@ class Monitor:
                         raise ValueError("Invalid HP fraction region")
                 self.ledger.add(args["event"], args, time.time())
                 if gauge or "digits" in args:
+                    self.verified_layout = False
                     if gauge:
                         self.gauges = [gauge] + [
                             g for g in self.gauges if list(g.box) != list(gauge.box)
@@ -484,6 +512,8 @@ class Monitor:
             if origin == "video" and self.seen > started:
                 return Decision()
             if region and region == self.digits and reading.bars:
+                if reading.digits is not None and reading.pct is not None:
+                    self.verified_layout = True
                 changed = self.maximum_check.verify(
                     region[4], candidates, reading.pct, started
                 )

@@ -404,6 +404,31 @@ class SessionTests(unittest.TestCase):
         self.assertIsNone(m.model_max)
         self.assertNotIn("HP conflict", wait(dict(ms=500, hp=[6250, 6466])).text)
 
+    def test_overlapping_model_boxes_cannot_replace_working_calibration(self):
+        from unittest.mock import patch
+
+        self.create("guard")
+        m = self.monitor
+        m.current_event = lambda: 1
+        m.gauges = [Gauge.learn(frame(100), (20, 10, 200, 12), 100)]
+        m.digits = [90, 10, 50, 12, 6466]
+        png = browser_step(100).frames[0].png
+        args = dict(
+            event=1,
+            safe=True,
+            zone="town",
+            hp=100,
+            bar=[19, 10, 200, 12],
+            digits=[78, 8, 80, 16, 6466],
+        )
+        with patch(
+            "vista.benchmarks.cloudphone.survival_monitor.ocr_hp", return_value=100
+        ):
+            m.observe(png, origin="video")
+            self.assertTrue(m.report(args, png).success)
+        self.assertEqual(m.digits, [90, 10, 50, 12, 6466])
+        self.assertEqual([g.box for g in m.gauges], [(20, 10, 200, 12)])
+
     def test_single_disputed_bar_at_text_edge_does_not_latch(self):
         self.create("guard")
         m = self.monitor
