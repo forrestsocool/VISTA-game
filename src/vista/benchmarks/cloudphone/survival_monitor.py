@@ -91,6 +91,10 @@ class Monitor:
         self.inputs = threading.RLock()
         self.last_ocr = -1
         self.maximum_check = MaximumCheck()
+        self.danger = False
+        self.previous_hp = None
+        self.healthy_reports = 0
+        self.model_max = None
         if self.config.exists():
             try:
                 config = json.loads(self.config.read_text(encoding="utf8"))
@@ -134,9 +138,9 @@ class Monitor:
                     if self.active and decision.confirmed:
                         self.intervene(session, current)
                 elif time.monotonic() - self.seen > 3:
-                    self.reset()
+                    self.reset(stream_lost=True)
             except Exception:
-                self.reset()
+                self.reset(stream_lost=True)
                 log.warning("Survival sample failed", exc_info=True)
 
     def intervene(self, session, token):
@@ -176,8 +180,14 @@ class Monitor:
                 self.risk.report({"safe": True}, time.monotonic())
                 self.last = Decision()
 
-    def reset(self):
+    def reset(self, *, stream_lost=False):
         with self.lock:
+            if not stream_lost:
+                self.danger = False
+            self.previous_hp = None
+            self.healthy_reports = 0
+            self.model_max = None
+            self.maximum_check = MaximumCheck()
             self.video_streak = 0
             self.wake.set()
             self.risk.reset()
@@ -274,6 +284,64 @@ class Monitor:
         except OSError:
             log.warning("Survival observations unavailable", exc_info=True)
 
+    def track_health(self, pct, now):
+        """Bridge short gaps between OCR samples. This cannot trigger an auto tap."""
+        if pct is None:
+            return
+        if self.previous_hp:
+            timestamp, previous = self.previous_hp
+            if 0 < now - timestamp <= 10 and pct < 45 and pct + 3 <= previous < 60:
+                self.danger = True
+                self.risk.safe_until = -1
+                self.wake.set()
+        if pct < 70:
+            self.healthy_reports = 0
+        self.previous_hp = now, pct
+
+    def before_action(self, event, hp, name, rescue):
+        # A decision refers to the last displayed screenshot. Never inject it
+        # into the newer video timeline as if it were a fresh observation.
+        with self.lock:
+            pct = round(100 * hp[0] / hp[1], 2) if hp else None
+            if hp:
+                self.model_max = hp[1]
+            recent = time.monotonic() - self.last_video < 3
+            if pct is not None and pct < 45:
+                self.danger = True
+                self.risk.safe_until = -1
+                self.video_streak = 0
+            self.healthy_reports = (
+                self.healthy_reports + 1 if pct is not None and pct >= 70 else 0
+            )
+            if (
+                self.danger
+                and not self.last.urgent
+                and (
+                    self.healthy_reports >= 2
+                    or (
+                        recent and self.video_streak >= 2 and (pct is None or pct >= 70)
+                    )
+                )
+            ):
+                self.danger = False
+            blocked = self.danger and name != "wait" and not rescue
+            self.write(
+                origin="decision",
+                event=event,
+                hp=hp,
+                reported=pct,
+                action=name,
+                rescue=rescue,
+                danger=self.danger,
+                blocked=blocked,
+            )
+            if blocked:
+                return (
+                    "Low HP. Ordinary actions paused. Verify HP and use rescue=heal, "
+                    "escape, close or revive only for immediate recovery. No spending permission."
+                )
+            return ""
+
     def observe(self, png, *, origin="step", reported=None):
         started = time.monotonic()
         with self.lock:
@@ -302,13 +370,24 @@ class Monitor:
                 changed = self.maximum_check.verify(
                     region[4], candidates, reading.pct, started
                 )
-                if changed:
+                if changed and (
+                    self.model_max == changed
+                    or (
+                        self.model_max is None
+                        and region[4] / 2 <= changed <= region[4] * 2
+                    )
+                ):
                     self.digits = [*region[:4], changed]
                     self.write(
                         origin="maximum_verified", previous=region[4], maximum=changed
                     )
             self.seen = time.monotonic()
+            if self.active:
+                self.track_health(reading.pct, self.seen)
             self.last = self.risk.observe(reading, self.seen)
+            if self.active and self.last.confirmed:
+                self.danger = True
+                self.healthy_reports = 0
             if (
                 reading.pct is None
                 or reading.pct < 70
@@ -344,6 +423,7 @@ class Monitor:
                 and self.video_streak >= 2
                 and time.monotonic() - self.last_video < 3
                 and not self.risk.low_supply
+                and not self.danger
                 and not self.stop.is_set()
             )
             if tracked:
@@ -353,6 +433,8 @@ class Monitor:
                 limit = min(limit, 10000)
             if self.risk.low_supply:
                 limit = min(limit, 3000)
+            if self.danger:
+                limit = min(limit, 2000)
             target = min(arguments.get("ms", 1000), limit)
             safe = time.monotonic() + target / 1000 < self.risk.safe_until
         elapsed = 0

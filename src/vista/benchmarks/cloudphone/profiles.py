@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from typing import Any
 
 from vista.core.contracts import Capability, Effect, ToolSpec
@@ -61,7 +62,7 @@ def _bounded_number(description: str, minimum: int, maximum: int) -> dict[str, A
     }
 
 
-def action_specs(*, allow_reload: bool = True) -> tuple[ToolSpec, ...]:
+def action_specs(*, allow_reload: bool = True, survival: bool = False) -> tuple[ToolSpec, ...]:
     """One browser interaction per tool call.
 
     Coordinates are always in the coordinate space of the most recently
@@ -340,6 +341,21 @@ def action_specs(*, allow_reload: bool = True) -> tuple[ToolSpec, ...]:
                 costs={"game_decisions": 1},
             )
         )
+    if survival:
+        for i, spec in enumerate(specs):
+            schema = spec.public_definition()["inputSchema"]
+            schema.setdefault("required", []).append("hp")
+            schema["properties"]["hp"] = {
+                "description": "Player HP [current,max] on the latest screenshot, null if unreadable.",
+                "type": ["array", "null"], "minItems": 2, "maxItems": 2,
+                "items": {"type": "integer", "minimum": 0, "maximum": 10**12},
+            }
+            if spec.name in ("tap", "key", "swipe", "long_press"):
+                schema["properties"]["rescue"] = {
+                    "description": "Only for an immediate survival action. Never authorizes spending.",
+                    "enum": ["heal", "escape", "close", "revive"],
+                }
+            specs[i] = replace(spec, input_schema=schema)
     return tuple(specs)
 
 
@@ -514,7 +530,12 @@ def make_profile(
     if survival:
         vista_tools += ("report_survival",)
         system += (
-            "\nCall report_survival on zone/activity changes, deaths, recovery, supply and power changes. "
+            "\nEvery screen action requires hp=[current,max] from the latest player HUD, even in menus. "
+            "Cross-check the fraction against bar length. Use null if unreadable. Never guess, "
+            "reuse old values or read mana. Below 45% HP or "
+            "during danger, prioritize immediate verified healing, free escape, closing a panel or "
+            "free revival. Mark only these actions rescue=heal/escape/close/revive. No map browsing. "
+            "Call report_survival on zone/activity changes, deaths, recovery, supply and power changes. "
             "Calibrate the full HP track with report_survival(bar=..., hp=..., digits=...) on each new "
             "layout and update digits when maximum HP changes. Omit digits if no HP fraction is visible. "
             "Verify healthy HP, recovery enabled and supply before risky fights. Record a free escape "

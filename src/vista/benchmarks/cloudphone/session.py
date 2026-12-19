@@ -114,7 +114,7 @@ class CloudPhoneSession:
         self.allow_reload = (
             allow_reload if allow_reload is not None else not is_redfinger
         )
-        specs = action_specs(allow_reload=self.allow_reload)
+        specs = action_specs(allow_reload=self.allow_reload, survival=bool(survival and survival.active))
 
         self.task = PublicTask(
             f"cloudphone/{game_id}",
@@ -343,6 +343,18 @@ class CloudPhoneSession:
         try:
             resumed = token != self._handoff_token
             pending = self.survival.pending if self.survival else ""
+            if self.survival and self.survival.active:
+                arguments = dict(arguments)
+                hp = arguments.pop("hp", False)
+                rescue = arguments.pop("rescue", None)
+                if hp is not None and not (
+                    isinstance(hp, list) and len(hp) == 2
+                    and all(type(n) is int for n in hp)
+                    and 0 <= hp[0] <= hp[1] and hp[1] > 0
+                ):
+                    return ToolReply("Use hp=[current,positive maximum] or null if unreadable.", success=False)
+                if not resumed and not pending:
+                    pending = self.survival.before_action(self.decisions, hp, name, rescue)
             reason = "manual control ended" if resumed else pending or self._guard(name, arguments)
             actual = arguments
             if reason:
@@ -396,6 +408,8 @@ class CloudPhoneSession:
                 monitor.steps += 1
                 if monitor.last.urgent or (monitor.last.reason and monitor.steps % 5 == 1):
                     alert = (alert + " " + monitor.last.reason).strip()
+                if monitor.danger and not monitor.last.urgent:
+                    alert += " HP danger persists. Verify recovery or use an immediate rescue action."
                 if monitor.activity == "market" and monitor.steps >= 15:
                     alert += " Market review limit reached. Exit and defer unresolved checks."
                     monitor.activity = None

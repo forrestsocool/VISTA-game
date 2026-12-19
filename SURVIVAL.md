@@ -41,6 +41,16 @@ overlay, death and revival frames independently.
   Avoidance is strategic advice. A zone is not inferred from a tap. The monitor
   cannot block arbitrary dungeon navigation. Policies do not grant spending
   authority. Use the existing user directives and PLAYBOOK for purchases.
+* In guard mode each screen action requires a top-level hp pair [current,max]
+  from the displayed player HUD, or null when unreadable. Batched taps use
+  one pair for the whole decision. Memory tools and the auditor are unchanged.
+  The host checks this before sending input. Below 45%, ordinary actions
+  are skipped and waits capped at 2 seconds. Loss of the HUD cannot by
+  itself clear danger. Two healthy reports or fresh stable video with no
+  contrary report can clear it. The optional rescue field identifies an
+  immediate heal, escape, close or revive action. This is the model's stated
+  purpose, not independent proof of what a button does. Existing spending
+  and target checks still apply. Inspect origin=decision in survival.jsonl.
 * A reported safe zone expires after 30 seconds. During ordinary play, two
   consecutive stable video readings at 70% HP or higher can cover a full wait
   with a single final screenshot. Damage, uncertainty, low stock or a 3 s

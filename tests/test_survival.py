@@ -300,11 +300,53 @@ class SessionTests(unittest.TestCase):
         )
         runtime.acknowledge()
         self.browser.hp = 26
-        result = executor.execute("wait", {"ms": 30000}, "c")
+        self.assertFalse(executor.execute("wait", {"ms": 30000}, "missing").success)
+        self.assertFalse(self.browser.calls)
+        result = executor.execute("wait", {"ms": 30000, "hp": [100, 100]}, "c")
         self.assertTrue(result.success, result.text)
         self.assertIn("Disengage", result.text)
         self.assertEqual(self.session.decisions, 1)
         self.assertEqual(self.browser.calls, [("wait", {"ms": 2000})])
+
+    def test_hp_contract_and_danger_before_action(self):
+        self.create("guard")
+        tools = {t.spec.name: t for t in self.session.tools}
+        for name, binding in tools.items():
+            if name != "report_survival":
+                self.assertIn("hp", binding.spec.input_schema["required"])
+        tap = tools["tap"].handler
+        for pair in ([1, 0], [12, 10], [-1, 2], [False, 1], [1], "1/2"):
+            self.assertFalse(tap(dict(x=10, y=10, hp=pair)).success)
+        self.assertFalse(self.browser.calls)
+        self.browser.hp = 30
+        for pair in ([1716, 4293], None, [886, 4293]):
+            self.assertFalse(tap(dict(x=10, y=10, hp=pair)).success)
+        self.monitor.reset(stream_lost=True)
+        self.assertFalse(tap(dict(x=10, y=10, hp=None)).success)
+        self.assertTrue(all(t == "wait" for t, _ in self.browser.calls))
+        self.assertTrue(tap(dict(x=10, y=10, hp=None, rescue="heal")).success)
+        self.assertEqual(self.browser.calls[-1], ("tap", {"x": 10, "y": 10}))
+        tools["wait"].handler(dict(ms=60000, hp=None))
+        self.assertLessEqual(self.browser.calls[-1][1]["ms"], 2000)
+        self.browser.hp = 100
+        self.monitor.gauges = [Gauge.learn(frame(100), (20, 10, 200, 12), 100)]
+        self.monitor.observe(self.browser.start().frames[0].png, origin="video")
+        self.monitor.observe(self.browser.start().frames[0].png, origin="video")
+        self.assertTrue(tap(dict(x=10, y=10, hp=[100, 100])).success)
+
+    def test_decline_survives_occlusion_and_one_incorrect_model_read(self):
+        self.create("guard")
+        m = self.monitor
+        m.track_health(47.73, 0)
+        m.track_health(None, 3)
+        m.track_health(43.05, 6)
+        m.track_health(None, 7)
+        self.assertTrue(m.before_action(234, [3116, 4293], "tap", None))
+        self.assertTrue(m.before_action(235, None, "swipe", None))
+        m.reset()
+        for t in range(0, 20, 6):
+            m.track_health(7.21, t)
+        self.assertFalse(m.before_action(1, None, "tap", None))
 
     def test_stable_video_preserves_long_wait_but_damage_or_stalls_wake_it(self):
         from unittest.mock import patch
@@ -398,7 +440,7 @@ class SessionTests(unittest.TestCase):
         self.monitor.intervene(self.session, "")
         self.assertEqual([x[0] for x in self.browser.calls], ["wait", "tap"])
         tap = next(t.handler for t in self.session.tools if t.spec.name == "tap")
-        result = tap(dict(x=100, y=20))
+        result = tap(dict(x=100, y=20, hp=None))
         self.assertFalse(result.success)
         self.assertIn("escape verified", result.text)
         self.assertEqual(self.browser.calls[-1][0], "wait")
