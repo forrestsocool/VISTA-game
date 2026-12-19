@@ -405,8 +405,9 @@ class CloudPhoneSession:
         self.hud = self.layout.read(step.frames[-1].png)
         alert = self.progress.observe(self.decisions, time.monotonic(), self.hud)
         if monitor := self.survival:
-            if monitor.active and rescue == "heal" and not reason and not step.ended and not step.state.get("skipped"):
-                monitor.healed_action()
+            if (monitor.active and rescue in ("heal", "revive")
+                    and not reason and not step.ended and not step.state.get("skipped")):
+                monitor.rescue_executed(rescue)
             if monitor.active and (name != "wait" or reason):
                 monitor.observe(step.frames[-1].png)
             elif not monitor.active and not monitor.worker:

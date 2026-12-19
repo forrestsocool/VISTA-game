@@ -87,6 +87,7 @@ class Monitor:
         self.active = mode == "guard"
         self.force_escape = self.active and os.getenv("VISTA_FORCE_RETREAT", "1") != "0"
         self.trend = deque()
+        self.retreat_zone = None
         self.heal_until = self.auto_until = -1
         self.retreat = False
         self.recovering_since = None
@@ -292,7 +293,10 @@ class Monitor:
                     )
                 now = time.monotonic()
                 self.risk.report(args, now)
-                if args["safe"] or args.get("death"):
+                if self.retreat_zone != args["zone"]:
+                    self._clear_retreat()
+                    self.retreat_zone = args["zone"]
+                if args["safe"] or args.get("status") in ("died", "revived"):
                     self._clear_retreat()
                 elif "auto" in args:
                     self.auto_until = now + 30 if args["auto"] else -1
@@ -345,9 +349,12 @@ class Monitor:
         self.retreat = False
         self.recovering_since = None
 
-    def healed_action(self):
+    def rescue_executed(self, rescue):
         with self.lock:
-            self.heal_until = time.monotonic() + 30
+            if rescue == "revive":
+                self._clear_retreat()
+            elif rescue == "heal":
+                self.heal_until = time.monotonic() + 30
 
     retreat_message = (
         "HP still falling despite treatment. Escape NOW via a verified free route "
@@ -383,11 +390,12 @@ class Monitor:
                 self.wake.set()
         self.trend.append((now, pct))
 
-    def track_health(self, pct, now):
+    def track_health(self, pct, now, *, local=True):
         """Bridge short gaps between OCR samples. This cannot trigger an auto tap."""
         if pct is None:
             return
-        self._track_retreat(pct, now)
+        if local:
+            self._track_retreat(pct, now)
         if self.previous_hp:
             timestamp, previous = self.previous_hp
             if 0 < now - timestamp <= 10 and pct < 45 and pct + 3 <= previous < 60:
@@ -600,7 +608,7 @@ class Monitor:
                 elif reading.pct < 45:
                     self.video_digits = None
             if self.active:
-                self.track_health(reading.pct, self.seen)
+                self.track_health(reading.pct, self.seen, local=reported is None)
             self.last = self.risk.observe(reading, self.seen)
             if self.active and self.last.confirmed:
                 self.danger = True

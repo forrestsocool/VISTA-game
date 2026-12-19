@@ -321,11 +321,27 @@ class SessionTests(unittest.TestCase):
         m.track_health(62, 18)
         self.assertFalse(m.retreat)
 
+    def test_revive_allows_healing_without_a_zero_hp_frame(self):
+        self.create("guard")
+        m = self.monitor
+        tap = next(t.handler for t in self.session.tools if t.spec.name == "tap")
+        self.browser.hp = 30
+        self.assertTrue(tap(dict(x=10, y=10, hp=[40, 100], rescue="heal")).success)
+        m.track_health(40, m.heal_until - 29)
+        m.track_health(30, m.heal_until - 25)
+        self.assertFalse(tap(dict(x=10, y=10, hp=None, rescue="heal")).success)
+        self.assertEqual(self.browser.calls[-1][0], "wait")
+        self.assertTrue(tap(dict(x=20, y=20, hp=None, rescue="revive")).success)
+        self.assertFalse(m.retreat)
+        self.assertTrue(tap(dict(x=10, y=10, hp=None, rescue="heal")).success)
+
     def test_retreat_auto_and_reset(self):
         self.create("guard")
         m = self.monitor
         m.auto_until = 10
         m.track_health(50, 1)
+        m.track_health(20, 1.5, local=False)
+        self.assertFalse(m.retreat)
         m.track_health(45, 2)
         self.assertFalse(m.retreat)
         m.track_health(44, 3)
