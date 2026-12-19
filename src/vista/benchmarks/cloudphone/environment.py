@@ -975,8 +975,9 @@ class CloudPhoneBrowser:
 
     def survival_wait(self, milliseconds: int) -> BrowserStep:
         # Avoid an action settle and random jitter on every subinterval.
+        # Leave the Playwright worker available for read-only video sampling.
+        self._wait(milliseconds)
         def sample():
-            self._wait(milliseconds)
             recovered = self._ensure_live_page()
             self._shown_frame = self._capture_one()
             self._after_swipe = False

@@ -18,7 +18,7 @@ from vista.core.session import atomic_write_text
 
 from .liveness import handoff, publication_lock
 from .survival import Decision, Ledger, Risk
-from .survival_vision import Gauge, Reading, ocr_hp, read_hp
+from .survival_vision import Gauge, MaximumCheck, Reading, ocr_hp, read_hp
 
 log = logging.getLogger(__name__)
 NONNEG = {"type": "integer", "minimum": 0, "maximum": 10**12}
@@ -87,6 +87,7 @@ class Monitor:
         self.handled = False
         self.inputs = threading.RLock()
         self.last_ocr = -1
+        self.maximum_check = MaximumCheck()
         if self.config.exists():
             try:
                 config = json.loads(self.config.read_text(encoding="utf8"))
@@ -209,7 +210,9 @@ class Monitor:
                         self.gauges = [gauge] + [
                             g for g in self.gauges if list(g.box) != list(gauge.box)
                         ][:7]
-                    self.digits = args.get("digits")
+                    if "digits" in args:
+                        self.digits = args["digits"]
+                        self.maximum_check = MaximumCheck()
                     atomic_write_text(
                         self.config,
                         json.dumps(
@@ -279,15 +282,25 @@ class Monitor:
                 self.last_ocr = started
                 region = self.digits
         # Let normal steps publish fresh frames while a background OCR runs.
+        candidates = []
         try:
             image = Image.open(io.BytesIO(png))
-            digits = ocr_hp(image, region) if region else None
+            digits = ocr_hp(image, region, candidates=candidates) if region else None
             reading = read_hp(image, gauges, digits, reported)
         except (ValueError, OSError, TypeError):
             reading = Reading()
         with self.lock:
             if origin == "video" and self.seen > started:
                 return Decision()
+            if region and region == self.digits and reading.bars:
+                changed = self.maximum_check.verify(
+                    region[4], candidates, reading.pct, started
+                )
+                if changed:
+                    self.digits = [*region[:4], changed]
+                    self.write(
+                        origin="maximum_verified", previous=region[4], maximum=changed
+                    )
             self.seen = time.monotonic()
             self.last = self.risk.observe(reading, self.seen)
             if reading.pct is not None and reading.pct >= 70 and not self.last.urgent:

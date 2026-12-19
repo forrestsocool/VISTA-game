@@ -76,6 +76,24 @@ class LivenessTests(unittest.TestCase):
             liveness.switch(self.state, "runs/first-run")
             self.assertEqual(liveness.instance(self.root, "first").status, "quota")
 
+    def test_waits_for_slow_start_menu_and_clicks_once(self):
+        from unittest.mock import Mock
+        from scripts.vista_open_pad import wait_for_player_tab
+
+        page, start = Mock(), Mock()
+        tab = Mock(url="about:blank")
+        tab.is_closed.return_value = False
+        start.count.return_value = 1
+        start.first.is_visible.side_effect = lambda: page.wait_for_timeout.call_count >= 4
+
+        def poll(ms):
+            if start.first.click.called and page.wait_for_timeout.call_count >= 9:
+                tab.url = "https://example.invalid/player?padId=123"
+
+        page.wait_for_timeout.side_effect = poll
+        self.assertIs(wait_for_player_tab(Mock(pages=[tab]), page, "padId=123", start), tab)
+        start.first.click.assert_called_once()
+
     def test_late_player_tab_is_reacquired_without_another_click(self):
         from unittest.mock import Mock
         from scripts.vista_open_pad import wait_for_player_tab

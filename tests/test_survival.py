@@ -18,6 +18,27 @@ def frame(hp, color="lime", y=10):
 
 
 class GaugeTests(unittest.TestCase):
+    def test_changed_max_needs_repeated_independent_agreement(self):
+        from vista.benchmarks.cloudphone.survival_vision import MaximumCheck
+
+        check = MaximumCheck()
+        for t in (1, 6, 11):
+            self.assertIsNone(check.verify(6238, [(15, 6466)], 100, t))
+        for t in (16, 21):
+            self.assertIsNone(check.verify(6238, [(6466, 6466)], 100, t))
+        self.assertEqual(check.verify(6238, [(6400, 6466)], 99, 26), 6466)
+        self.assertIsNone(check.verify(6466, [(231, 4293)], None, 31))
+
+    def test_only_hidden_extent_would_cross_threshold(self):
+        full = frame(100)
+        ImageDraw.Draw(full).rectangle((87, 10, 137, 21), fill="#dddddd")
+        ImageDraw.Draw(full).rectangle((99, 10, 103, 21), fill="lime")
+        gauge = Gauge.learn(full, (20, 10, 200, 12), 100)
+        panel = full.copy()
+        ImageDraw.Draw(panel).rectangle((99, 10, 219, 21), fill="#080809")
+        self.assertIsNone(gauge.measure(panel))
+        self.assertEqual(read_hp(panel, [gauge], digits=51).pct, 51)
+
     def test_faint_fill_beyond_obscured_endpoint_needs_review(self):
         g = Gauge.learn(frame(100), (20, 10, 200, 12), 100)
         panel = frame(25)

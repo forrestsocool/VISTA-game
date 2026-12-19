@@ -7,13 +7,16 @@ import argparse
 import sys
 
 
-def wait_for_player_tab(context, webapp, url_match):
+def wait_for_player_tab(context, webapp, url_match, start=None):
     # A newly opened tab may still be about:blank when the launch dialog
     # disappears. Pump Playwright events without clicking the launch button twice.
     for _ in range(60):
         for page in context.pages:
             if not page.is_closed() and url_match in (page.url or ""):
                 return page
+        if start is not None and start.count() == 1 and start.first.is_visible():
+            start.first.click(timeout=5_000)
+            start = None
         webapp.wait_for_timeout(500)
     return None
 
@@ -133,11 +136,8 @@ def main() -> int:
                 print(f"{args.pad_name} card not found after reload", file=sys.stderr)
                 return 2
             target.locator(".func").click(force=True, timeout=10_000)
-        webapp.wait_for_timeout(800)
         start = webapp.get_by_text("开始控制", exact=True)
-        if start.count():
-            start.first.click()
-        player = wait_for_player_tab(context, webapp, url_match)
+        player = wait_for_player_tab(context, webapp, url_match, start)
         if player is not None:
             try:
                 player.bring_to_front()

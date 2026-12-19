@@ -116,9 +116,13 @@ class Gauge:
         if (
             tip < 90
             and 90 in self.hidden
-            and not any(
-                all(i not in self.hidden for i in range(j, j + 4))
-                for j in range(tip, 87)
+            and (
+                tip in self.hidden
+                or tip + 1 in self.hidden
+                or not any(
+                    all(i not in self.hidden for i in range(j, j + 4))
+                    for j in range(tip, 87)
+                )
             )
         ):
             return None
@@ -139,14 +143,47 @@ class Gauge:
         return (match & (alignment >= 0.92)).mean(axis=0) >= 0.30
 
 
-def parse_fraction(text, maximum):
+def _fraction(text):
     match = re.fullmatch(r"(\d+)/(\d+)", re.sub(r"[,\s]", "", text))
-    if match and maximum > 0 and int(match[2]) == maximum and int(match[1]) <= maximum:
-        return round(100 * int(match[1]) / maximum, 2)
+    if match and 0 <= int(match[1]) <= int(match[2]) and int(match[2]) > 0:
+        return int(match[1]), int(match[2])
     return None
 
 
-def ocr_hp(image, region):
+def parse_fraction(text, maximum):
+    pair = _fraction(text)
+    if pair and pair[1] == maximum:
+        return round(100 * pair[0] / maximum, 2)
+    return None
+
+
+class MaximumCheck:
+    """Only rebase after three separately sampled readings agree with visible fill."""
+
+    def __init__(self):
+        self.observations = []
+
+    def verify(self, maximum, candidates, bar, now):
+        self.observations = [(t, m) for t, m in self.observations if 0 <= now - t <= 90]
+        if bar is None or bar < 60:
+            return None
+        matches = {m for n, m in candidates if m > 0 and abs(100 * n / m - bar) <= 6}
+        if maximum in matches or len(matches) > 1:
+            self.observations.clear()
+            return None
+        if not matches or (self.observations and now - self.observations[-1][0] < 1):
+            return None
+        candidate = matches.pop()
+        if self.observations and self.observations[-1][1] != candidate:
+            self.observations.clear()
+        self.observations.append((now, candidate))
+        if len(self.observations) >= 3:
+            self.observations.clear()
+            return candidate
+        return None
+
+
+def ocr_hp(image, region, *, candidates=None):
     """Optional independent check. Never accept a guessed denominator."""
     if not region or not shutil.which("tesseract"):
         return None
@@ -161,16 +198,16 @@ def ocr_hp(image, region):
         return None
     crop = image.crop((x, y, x + w, y + h)).convert("L")
     enlarged = ImageOps.autocontrast(crop.resize((4 * w, 4 * h)))
-    raw = _read_digits(enlarged, maximum)
+    raw = _read_digits(enlarged, maximum, candidates)
     if raw is not None:
         return raw
     clean = ImageOps.expand(
         enlarged.point(lambda v: 255 if v < 117 else 0), border=8, fill=255
     )
-    return _read_digits(clean, maximum)
+    return _read_digits(clean, maximum, candidates)
 
 
-def _read_digits(image, maximum):
+def _read_digits(image, maximum, candidates):
     stream = io.BytesIO()
     image.save(stream, format="PNG")
     try:
@@ -191,7 +228,10 @@ def _read_digits(image, maximum):
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    return parse_fraction(result.stdout.decode("ascii", "ignore"), maximum)
+    text = result.stdout.decode("ascii", "ignore")
+    if candidates is not None and (pair := _fraction(text)):
+        candidates.append(pair)
+    return parse_fraction(text, maximum)
 
 
 def read_hp(image, gauges, digits=None, reported=None):
