@@ -92,6 +92,13 @@ class TakeoverMonitor:
         # A previously opened card menu can cover a different pad's button.
         web.keyboard.press("Escape")
         web.wait_for_timeout(400)
+        # Redfinger can display its daily notice after the cards are already
+        # visible. Only dismiss this notice, never a takeover confirmation.
+        notice = web.locator(".daily-notice-modal:visible")
+        if notice.count() and self.active(token):
+            notice.locator(".close-btn").click(timeout=3000)
+            notice.wait_for(state="hidden", timeout=3000)
+            print("[m3] dismissed daily notice", flush=True)
         cards = [c for c in web.locator(".pad-item.item").all()
                  if c.locator(".pad-name").inner_text(timeout=1500).strip().lower() == "m3"]
         if len(cards) != 1 or cards[0].locator(".controlling-badge").count():
@@ -102,7 +109,8 @@ class TakeoverMonitor:
         try:
             cards[0].locator(".func").click(timeout=3000)
             start.wait_for(timeout=3000)
-            if not self.active(token) or player_page(context, self.pad_id):
+            if (not self.active(token) or player_page(context, self.pad_id)
+                    or cards[0].locator(".controlling-badge").count()):
                 return False
             start.click(timeout=3000)
             return True
@@ -185,6 +193,8 @@ class TakeoverMonitor:
                         self.observe(token, video_time(player_page(context, self.pad_id)), time.monotonic())
                         context.pages[0].wait_for_timeout(500)
             except Exception as exc:
+                if self.token and self.token.startswith("paused"):
+                    self.next_check = min(self.next_check, time.monotonic() + 30)
                 # Repeated browser disconnects must count towards the loss timeout.
                 if self.token is not None and not self.token.startswith("paused"):
                     try:

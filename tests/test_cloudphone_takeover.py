@@ -98,7 +98,9 @@ class TakeoverTests(unittest.TestCase):
 
         base = "https://h5app.gc.com.cn/webapp/"
         player = base + "player-window?padId=123"
-        listing = f"""<div class="pad-item item"><span class="pad-name">m3</span>
+        listing = f"""<div class="daily-notice-modal" style="position:fixed;inset:0;z-index:10">
+            <button class="close-btn" onclick="this.parentElement.remove()">关闭公告</button></div>
+            <div class="pad-item item"><span class="pad-name">m3</span>
             <button class="func" onclick="document.querySelector('#start').hidden=false">Menu</button>
             </div><button hidden id="start" onclick="window.open('{player}')">开始控制</button>"""
         video = """<video muted autoplay></video><script>
