@@ -194,9 +194,64 @@ class LiveViewAuthTests(unittest.TestCase):
             self.assertTrue(live_view.handoff(control).startswith("running"))
             browser.close()
 
+    @unittest.skipUnless(os.getenv("VISTA_TEST_CHROME"), "requires a local Chromium executable")
+    def test_replay_uses_matching_frames_then_resumes_live(self):
+        from PIL import Image
+        from playwright.sync_api import sync_playwright
+
+        with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
+            root = Path(tmp)
+            evidence = root / "artifacts/evidence"
+            evidence.mkdir(parents=True)
+            state = self.handler.state = live_view.RunState(root, root / "control")
+            for i in range(14):
+                digest = f"{i:064x}"
+                Image.new("RGB", (100+i, 60)).save(evidence/digest, "WEBP")
+                obs = [{"kind": "current", "moment": f"decision-{i:04}-frame-0",
+                        "views": [{"width":100+i, "height":60, "sha256":digest, "mime_type":"image/webp"}]}]
+                if i:
+                    state._apply_event(dict(event="tool_started", ts=1700000000+i, tool="wait",
+                                            arguments={"ms": 3000}, call_id=str(i)))
+                state._apply_event(dict(event="evidence_event", environment=bool(i), observation=obs))
+                if i:
+                    state._apply_event(dict(event="tool_result", success=True, call_id=str(i), observation=obs))
+            self.assertEqual(self.request("GET", "/api/frame/" + "f"*64)[0], 404)
+            self.handler.capture_mode = "live"
+            self.handler.live = Mock()
+            self.handler.live.status.return_value = dict(fps=1, has_frame=True)
+            buf = io.BytesIO()
+            Image.new("RGB", (160, 90)).save(buf, "JPEG")
+            self.handler.live.latest.return_value = buf.getvalue(), time.time(), None
+            browser = pw.chromium.launch(executable_path=os.environ["VISTA_TEST_CHROME"])
+            page = browser.new_page(timezone_id="America/New_York")
+            page.set_default_timeout(5000)
+            frames = []
+            page.on("request", lambda r: frames.append(int(r.url.split("/")[-1], 16))
+                    if "/api/frame/" in r.url else None)
+            page.goto(f"http://127.0.0.1:{self.server.server_port}")
+            live = "document.querySelector('#stream').naturalWidth === 160"
+            page.wait_for_function(live)
+            page.click('[data-seq="2"]')
+            page.wait_for_function("document.querySelector('#stream').naturalWidth === 101")
+            self.assertIn("06:13:22", page.locator("#frameTime").inner_text())
+            page.click('[data-seq="13"]')
+            page.wait_for_function("document.querySelector('#stream').naturalWidth === 112")
+            page.keyboard.press("Escape")
+            page.wait_for_function(live)
+            frames.clear()
+            page.click('[data-seq="1"]')
+            page.wait_for_function("document.querySelector('#stream').naturalWidth === 100")
+            page.wait_for_function(live, timeout=20000)
+            self.assertEqual(frames, list(range(12)))
+            (evidence / f"{13:064x}").unlink()
+            page.click('[data-seq="13"]')
+            page.wait_for_function("document.querySelector('#stream').naturalWidth === 112")
+            page.wait_for_function(live)
+            browser.close()
+
     def test_all_console_routes_require_credentials(self) -> None:
         self.enable_auth()
-        for path in ("/", "/api/state?poll=1", "/api/command", "/live.jpg", "/stream.mjpg", "/latest.png"):
+        for path in ("/", "/api/state?poll=1", "/api/command", "/live.jpg", "/stream.mjpg", "/latest.png", "/api/frame/test"):
             with self.subTest(route=path):
                 status, headers, body = self.request("GET", path)
                 self.assertEqual(status, 401)

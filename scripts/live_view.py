@@ -9,6 +9,7 @@ import hmac
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -375,6 +376,8 @@ class RunState:
         self._action_seq = 0
         self._inflight_actions: dict[str, dict[str, Any]] = {}
         self._recent_actions: deque[dict[str, Any]] = deque(maxlen=MAX_RECENT_ACTIONS)
+        self._current_frame: str | None = None
+        self._frames: dict[str, str] = {}
         self._latest_image_dir_mtime: tuple[int, int] | None = None
         self._latest_image_path: Path | None = None
 
@@ -596,6 +599,8 @@ class RunState:
         self._action_seq = 0
         self._inflight_actions.clear()
         self._recent_actions.clear()
+        self._current_frame = None
+        self._frames.clear()
         self._sim_ts = self._anchor_start_ts(path)
         self._last_action_tool = "tap"
         self._last_tap_bucket = None
@@ -667,6 +672,37 @@ class RunState:
                 if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
                     self._screen_size = (w, h)
 
+    def _decision_frame(self, observations) -> str | None:
+        for obs in reversed(observations or []):
+            if not isinstance(obs, dict) or obs.get("kind") != "current":
+                continue
+            if not str(obs.get("moment", "")).startswith("decision-"):
+                continue
+            for view in obs.get("views") or []:
+                if not isinstance(view, dict):
+                    continue
+                digest = view.get("sha256")
+                mime = view.get("mime_type")
+                if (isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)
+                        and mime in ARTIFACT_IMAGE_MIME_TYPES.values()):
+                    self._frames[digest] = mime
+                    return digest
+        return None
+
+    def replay_frame(self, digest: str) -> tuple[bytes, str] | None:
+        # Only serve full decision screens indexed from this run, never arbitrary files.
+        with self._lock:
+            mime = self._frames.get(digest)
+        if not mime:
+            return None
+        path = self.root / "artifacts" / "evidence" / digest
+        try:
+            if not path.is_symlink() and path.is_file():
+                return path.read_bytes(), mime
+        except OSError:
+            pass
+        return None
+
     def _apply_event(self, event: dict[str, Any]) -> None:
         kind = event.get("event")
         raw_ts = event.get("ts")
@@ -675,6 +711,9 @@ class RunState:
 
         if kind == "evidence_event":
             self._update_screen_size(event.get("observation"))
+            frame = self._decision_frame(event.get("observation"))
+            if frame or event.get("environment") is True:
+                self._current_frame = frame
             if event.get("environment") is True:
                 self._decisions += 1
         elif kind == "model_input":
@@ -725,6 +764,7 @@ class RunState:
                     width, height = self._screen_size or (640, 360)
                     record = {
                         "seq": self._action_seq,
+                        "before": self._current_frame,
                         "call_id": call_id,
                         "tool": tool,
                         "arguments": args or {},
@@ -779,6 +819,7 @@ class RunState:
             call_id = event.get("call_id")
             if isinstance(call_id, str) and call_id in self._inflight_actions:
                 record = self._inflight_actions.pop(call_id)
+                record["after"] = self._decision_frame(event.get("observation"))
                 record["status"] = "completed"
                 record["success"] = event.get("success") is True
                 record["text"] = str(event.get("text") or "")
@@ -1304,6 +1345,13 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/stream.mjpg":
             self._stream_mjpeg()
             return
+        if parsed.path.startswith("/api/frame/"):
+            frame = self.state.replay_frame(parsed.path.removeprefix("/api/frame/"))
+            if frame is None:
+                self.send_error(HTTPStatus.NOT_FOUND)
+            else:
+                self._send_bytes(*frame)
+            return
         if parsed.path == "/latest.png":
             latest = self.state.latest_image()
             if latest is None:
@@ -1620,6 +1668,13 @@ INDEX_HTML = r'''<!doctype html>
     #recentStrip .chip:first-child { border-color:#98bbf8; background:#f1f6ff; }
     .chip>div { display:flex; align-items:center; justify-content:space-between; color:var(--muted); font-size:11px; font-variant-numeric:tabular-nums; }
     .chip small { font-size:11px; }
+    button.chip { text-align:left; font:inherit; color:var(--text); cursor:pointer; }
+    button.chip:disabled { cursor:default; }
+    #recentStrip button.chip:is(:enabled:hover,:focus-visible,[aria-current=true]) {
+      border-color:var(--accent); box-shadow:inset 0 0 0 1px var(--accent); background:#ebf3ff;
+    }
+    #returnLive { background:var(--accent); color:white; border:0; border-radius:6px; padding:5px 9px; cursor:pointer; }
+    #liveBadge.replay { background:#fff4dd; color:#894100; }
     .chip.failed small:last-child { color:var(--err); }
     .summary { display:block; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin:4px 0; }
     .gesture,.actionBadge { display:inline-flex; align-items:center; gap:5px; font-weight:650; font-size:12px; }
@@ -1775,6 +1830,7 @@ INDEX_HTML = r'''<!doctype html>
     <div class="panelHead">
       <h2>System 1 · 云手机直播</h2>
       <div class="headRight">
+        <button id="returnLive" type="button" hidden>返回直播</button>
         <span id="resolution"></span>
         <button id="toggleOverlay" class="ghost active" type="button">轨迹标注: 开</button>
       </div>
@@ -1792,7 +1848,7 @@ INDEX_HTML = r'''<!doctype html>
         <time id="frameTime"></time>
       </div>
     </div>
-    <div class="stripTitle">操作轨迹<small>北京时间 · 最新在左</small></div>
+    <div class="stripTitle">操作轨迹<small>点击回放 · 北京时间 · 最新在左</small></div>
     <div id="recentStrip"><span class="chip">暂无操作记录</span></div>
   </section>
 
@@ -2003,6 +2059,7 @@ let pbEditing = false;
 let pbDirty = false;
 let controlMode = 'nudge';
 let latestActions = [];
+let replay = null;
 let latestState = null;
 let screenSize = { width: 1280, height: 720 };
 let liveLoopTimer = null;
@@ -2242,7 +2299,7 @@ $('toggleOverlay').addEventListener('click', () => {
   showOverlay = !showOverlay;
   $('toggleOverlay').textContent = showOverlay ? '轨迹标注: 开' : '轨迹标注: 关';
   $('toggleOverlay').classList.toggle('active', showOverlay);
-  renderOverlay(latestActions);
+  renderOverlay(replay ? [replay.current] : latestActions);
 });
 
 const gestures = {
@@ -2286,31 +2343,128 @@ let actionSignature = '';
 function renderActionBar(actions, state) {
   const cur = actions.at(-1);
   if (!cur) return;
-  const signature = [cur.call_id, cur.status, state.no_change_streak].join('/');
+  const signature = [cur.call_id, cur.status, state.no_change_streak, replay?.current?.seq].join('/');
   if (signature === actionSignature) return;
   actionSignature = signature;
+  const shown = replay?.current || cur;
   const badge = $('actionBadge');
-  badge.className = 'actionBadge ' + cur.tool;
-  badge.innerHTML = gestureIcon(cur) + gestures[cur.tool][0];
-  $('actionDetail').textContent = formatAction(cur);
+  badge.className = 'actionBadge ' + shown.tool;
+  badge.innerHTML = gestureIcon(shown) + gestures[shown.tool][0];
+  $('actionDetail').textContent = formatAction(shown);
   $('actionDetail').title = $('actionDetail').textContent;
-  const status = cur.status === 'running' ? '执行中' : cur.success === false ? '未执行' : '完成';
-  $('actionMeta').textContent = '#' + cur.seq + ' · ' + status +
-    (state.no_change_streak >= 2 ? ' · 连续' + state.no_change_streak + '步无变化' : '');
+  const status = shown.status === 'running' ? '执行中' : shown.success === false ? '未执行' : '完成';
+  $('actionMeta').textContent = '#' + shown.seq + ' · ' + status +
+    (!replay && state.no_change_streak >= 2 ? ' · 连续' + state.no_change_streak + '步无变化' : '');
   $('recentStrip').innerHTML = actions.slice().reverse().map(act =>
-    `<div class="chip ${act.tool} ${act.success === false ? 'failed' : ''}" title="${esc(formatAction(act))}">
+    `<button type="button" data-seq="${act.seq}" aria-current="${act.seq === replay?.current?.seq}"
+       ${canReplay(act) ? '' : 'disabled'} class="chip ${act.tool} ${act.success === false ? 'failed' : ''}"
+       title="${canReplay(act) ? '回放此步和后续最多 10 步' : '暂无完整画面'} · ${esc(formatAction(act))}">
        <div><span class="gesture">${gestureIcon(act)}${gestures[act.tool][0]}</span><small>#${act.seq}</small></div>
        <span class="summary">${esc(formatAction(act))}</span>
        <div><time>${fmtTime(act.timestamp)}</time><small>${act.success === false ? '未执行' : act.status === 'running' ? '执行中' : '完成'}</small></div>
-     </div>`).join('');
+     </button>`).join('');
 }
+
+function canReplay(act) {
+  return act.before && act.after && act.timestamp && act.status === 'completed';
+}
+
+function returnLive() {
+  if (!replay) return;
+  replay.abort.abort();
+  replay = null;
+  $('returnLive').hidden = true;
+  $('stage').hidden = true;
+  $('stream').removeAttribute('src');
+  lastArtifactImage = null;
+  latestActions = latestState.recent_actions || [];
+  showLive(latestState);
+  updateStreamClock();
+  actionSignature = '';
+  renderActionBar(latestActions, latestState);
+  renderOverlay(latestActions);
+}
+
+async function playFrom(seq) {
+  const start = latestActions.findIndex(a => a.seq === seq);
+  if (start < 0 || !canReplay(latestActions[start])) return;
+  const steps = latestActions.slice(start, start + 11).filter(canReplay);
+  replay?.abort.abort();
+  const session = replay = {current:steps[0], after:false, abort:new AbortController()};
+  const img = $('stream');
+  ensureLiveLoop('replay', 1);
+  img.onload = img.onerror = null;
+  img.removeAttribute('src');
+  $('stage').hidden = true;
+  $('screenEmpty').hidden = false;
+  $('screenEmpty').textContent = '正在读取历史画面…';
+  $('returnLive').hidden = false;
+  $('liveBadge').className = 'pill replay';
+  $('liveBadge').textContent = '回放加载中';
+  drawnAction = '';
+  let previous;
+  async function frame(id) {
+    if (session !== replay) throw Error('cancelled');
+    if (previous === id) return;
+    const timer = setTimeout(() => session.abort.abort(), 8000);
+    try {
+      const response = await fetch('/api/frame/' + id, {signal:session.abort.signal});
+      if (!response.ok) throw Error('missing');
+      const blob = await response.blob();
+      if (session !== replay) throw Error('cancelled');
+      const url = URL.createObjectURL(blob);
+      try {
+        img.src = url;
+        await img.decode();
+      } finally { URL.revokeObjectURL(url); }
+      if (session !== replay) throw Error('cancelled');
+      previous = id;
+    } finally { clearTimeout(timer); }
+  }
+  try {
+    for (const [index, act] of steps.entries()) {
+      await frame(act.before);
+      if (session !== replay) return;
+      session.current = act;
+      session.after = false;
+      $('stage').hidden = false;
+      $('screenEmpty').hidden = true;
+      $('liveBadge').textContent = '回放 ' + (index + 1) + ' / ' + steps.length;
+      updateStreamClock();
+      renderActionBar(latestActions, latestState);
+      renderOverlay([act]);
+      $('recentStrip').querySelector('[aria-current=true]')?.scrollIntoView({block:'nearest',inline:'nearest'});
+      await new Promise(resolve => setTimeout(resolve, act.tool === 'wait' ? 550 : 1200));
+      if (session !== replay) return;
+      session.after = true;
+      renderOverlay([]);
+      await frame(act.after);
+      if (session !== replay) return;
+      $('actionMeta').textContent = '#' + act.seq + (act.success ? ' · 操作后' : ' · 未执行');
+      await new Promise(resolve => setTimeout(resolve, index === steps.length-1 ? 1000 : 450));
+    }
+  } catch (error) {
+    if (session === replay) showToast('历史画面不可用，已退出回放', true);
+  } finally {
+    if (session === replay) returnLive();
+  }
+}
+
+$('recentStrip').addEventListener('click', event => {
+  const chip = event.target.closest('button[data-seq]');
+  if (chip) playFrom(Number(chip.dataset.seq));
+});
+$('returnLive').addEventListener('click', returnLive);
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && replay) returnLive();
+});
 
 let drawnAction = '';
 function renderOverlay(actions) {
   const svg = $('overlay');
   const act = actions.at(-1);
   if (!showOverlay || !act || act.success === false || act.tool === 'wait' ||
-      !act.timestamp || Date.now()/1000 - act.timestamp > 3) {
+      (replay ? replay.after : !act.timestamp || Date.now()/1000 - act.timestamp > 3)) {
     drawnAction = '';
     svg.replaceChildren();
     return;
@@ -2609,7 +2763,8 @@ const streamTime = new Intl.DateTimeFormat('zh-CN', {
 });
 function updateStreamClock() {
   $('streamClock').textContent = streamTime.format(Date.now());
-  const when = liveMode === 'live' ? (latestState?.live?.updated * 1000 || Date.now()) : lastArtifactImage / 1e6;
+  const when = replay ? replay.current.timestamp * 1000 :
+    liveMode === 'live' ? (latestState?.live?.updated * 1000 || Date.now()) : lastArtifactImage / 1e6;
   $('frameTime').textContent = when ? '北京时间 ' + clockTime.format(when) : '';
 }
 updateStreamClock();
@@ -2812,6 +2967,21 @@ async function tick() {
       $('resolution').textContent = `${screenSize.width}×${screenSize.height}`;
     }
 
+    if (!replay) showLive(state);
+    if (!replay) latestActions = state.recent_actions || [];
+    updateStreamClock();
+    renderActionBar(latestActions, state);
+    if (!replay) renderOverlay(latestActions);
+    renderAnalytics(state);
+    renderDocuments(state);
+    renderTimeline(state.timeline || []);
+    renderCommands(state.commands || [], state.user_directives || []);
+  } catch (error) {
+    $('updated').textContent = '连接中断';
+  }
+}
+
+function showLive(state) {
     const liveInfo = state.live || {};
     const streaming = liveInfo.mode === 'live' || liveInfo.mode === 'mjpeg';
     const mode = !streaming ? 'artifacts' : liveInfo.has_frame ? 'live'
@@ -2856,17 +3026,6 @@ async function tick() {
       empty.hidden = false;
     }
 
-    latestActions = state.recent_actions || [];
-    updateStreamClock();
-    renderActionBar(latestActions, state);
-    renderOverlay(latestActions);
-    renderAnalytics(state);
-    renderDocuments(state);
-    renderTimeline(state.timeline || []);
-    renderCommands(state.commands || [], state.user_directives || []);
-  } catch (error) {
-    $('updated').textContent = '连接中断';
-  }
 }
 
 tick();
