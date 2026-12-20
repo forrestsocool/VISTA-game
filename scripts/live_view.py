@@ -1792,16 +1792,16 @@ INDEX_HTML = r'''<!doctype html>
     #right td:nth-child(2) { font-weight:650; }
     #right td:nth-child(3) { color:var(--muted); }
     #metrics tr { cursor:pointer; }
-    #metrics tr:hover,#metrics tr.active { background:#edf5ff; color:var(--accent); }
+    #metrics tr:hover { background:#edf5ff; }
+    #metrics button::before { content:""; display:inline-block; width:9px; height:9px; border-radius:3px; border:1px solid var(--series); margin-right:5px; vertical-align:middle; }
+    #metrics .active button::before { background:var(--series); }
+    #metrics .active button { color:var(--series); font-weight:600; }
     td button { color:inherit; padding:0; }
-    #metrics .active td:first-child { box-shadow:inset 3px 0 var(--accent); }
     #metricName { color:var(--accent); font-size:13px; }
     #plot { position:relative; cursor:crosshair; touch-action:pan-y; margin:4px 0; }
     #curve { display:block; font-size:11px; fill:var(--muted); }
     #cursor,#tip { position:absolute; pointer-events:none; }
     #cursor { top:8px; bottom:23px; border-left:1px dashed var(--accent); }
-    #marker { position:absolute; width:10px; height:10px; background:var(--accent); border:2px solid white; border-radius:50%; transform:translate(-55%,-50%); box-shadow:0 0 0 3px #2367d329; }
-    #marker::before { content:""; position:absolute; top:3px; left:-600px; width:1200px; border-top:1px dashed #4387db69; }
     #plot { overflow:hidden; }
     #tip { top:7px; background:#142f51ed; padding:6px 9px; border-radius:6px; color:white; font-size:11.5px; }
     #right summary { cursor:pointer; font-size:12.5px; }
@@ -1915,6 +1915,8 @@ INDEX_HTML = r'''<!doctype html>
   <div class="between"><h2 id="versionTitle">系统版本与更新日志</h2><form method="dialog"><button class="ghost">关闭</button></form></div>
   <small>按代码更新时间排列 · 北京时间</small>
   <!-- Newest version first. Keep the time and a short user-facing summary together. -->
+  <article><b>v26.12.20.4</b><time>2026-12-20 13:02</time>
+    <p>四项指标共用时间轴，左侧看百分比，右侧看耗时。点击指标可独立显示或隐藏，悬停可对比同一时段的读数。</p></article>
   <article><b>v26.12.20.3</b><time>2026-12-20 12:40</time>
     <p>运行变化支持按时间查看。指令、运行记录和文档各有独立入口。画面时钟移到右下角。</p></article>
   <article><b>543120a</b><time>2026-12-20 12:13</time>
@@ -1977,7 +1979,7 @@ INDEX_HTML = r'''<!doctype html>
       </section>
       <section>
         <div class="between"><h2>运行变化</h2><small id="compare"></small></div>
-        <table><thead><tr><th>选择指标查看走势</th><th>最近</th><th>此前</th><th>变化</th></tr></thead><tbody id="metrics"></tbody></table>
+        <table><thead><tr><th>点击显示或隐藏</th><th>最近</th><th>此前</th><th>变化</th></tr></thead><tbody id="metrics"></tbody></table>
         <div class="between" id="period">
           <b id="metricName"></b>
           <div class="choices">
@@ -1987,7 +1989,7 @@ INDEX_HTML = r'''<!doctype html>
         </div>
         <div id="plot" tabindex="0" role="group" aria-label="北京时间走势，左右方向键逐段查看">
           <svg id="curve" width="100%" height="144"></svg>
-          <div id="cursor" hidden><span id="marker" hidden></span></div><div id="tip" hidden></div>
+          <div id="cursor" hidden></div><div id="tip" hidden></div>
         </div>
         <div class="between"><small id="timeSpan"></small>
           <div class="choices"><button id="prev" aria-label="上一时段">‹</button><button id="now">最新</button><button id="next" aria-label="下一时段">›</button></div>
@@ -2586,9 +2588,10 @@ const measures = {
   dup_tap_rate:['同区域重复点击','%','taps'],
   wait_rate:['等待占比','%','steps']
 };
-let metric = 'avg_latency_s';
+const colors = {avg_latency_s:'#205fd0',change_rate:'#008165',dup_tap_rate:'#c15508',wait_rate:'#8740be'};
+const visibleMetrics = new Set(Object.keys(measures));
 let span = 3600, end = 0, trend = null, trendRequest = 0, refreshAt = 0;
-let pinned = null, plottedWidth = 0, chartHigh = 100;
+let pinned = null, plottedWidth = 0;
 const shortDate = new Intl.DateTimeFormat('zh-CN', {timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit'});
 const atDate = ts => shortDate.format(ts*1000);
 const timeLabel = ts => span===900 ? fmtTime(ts) : fmtTime(ts).slice(0,5);
@@ -2601,7 +2604,7 @@ function renderMetrics(state) {
     const cur = val(r), old = val(b);
     const diff = cur == null || old == null ? null : Number((cur-old).toFixed(2));
     const delta = diff == null ? '—' : (diff>0?'+':'') + diff + (unit==='%' ? ' 个百分点' : unit);
-    return `<tr data-key="${key}" class="${key===metric?'active':''}"><td><button aria-pressed="${metric===key}">${label}</button></td>
+    return `<tr data-key="${key}" style="--series:${colors[key]}" class="${visibleMetrics.has(key)?'active':''}"><td><button aria-pressed="${visibleMetrics.has(key)}">${label}</button></td>
       <td>${cur==null?'—':cur+unit}</td><td>${old==null?'—':old+unit}</td><td>${delta}</td></tr>`;
   }).join('');
   if ($('metrics').dataset.last !== html) {
@@ -2646,17 +2649,19 @@ $('now').onclick = () => { end = 0; loadTrend(true); };
 $('metrics').onclick = e => {
   const row = e.target.closest('[data-key]');
   if (!row) return;
-  metric = row.dataset.key;
+  const key = row.dataset.key;
+  if (visibleMetrics.has(key)) visibleMetrics.delete(key);
+  else visibleMetrics.add(key);
   renderMetrics(latestState);
+  document.querySelector('#metrics [data-key='+key+'] button').focus({preventScroll:true});
   drawTrend();
 };
 
-const leftPad = 44, rightPad = 10;
+const leftPad = 40, rightPad = 42;
 function drawTrend() {
   const w = plottedWidth = $('plot').clientWidth;
   if (!w) return;
-  const [name,unit] = measures[metric];
-  $('metricName').textContent = name;
+  $('metricName').textContent = '左轴 %　右轴 秒';
   $('prev').disabled = !trend?.points?.length || trend.start<=trend.first;
   $('next').disabled = !trend?.points?.length || !end || trend.end>=trend.latest;
   $('now').classList.toggle('active', !end);
@@ -2669,37 +2674,39 @@ function drawTrend() {
   const {interval,points,start} = trend;
   const duration = interval<60 ? interval+'秒' : interval/60+'分钟';
   $('timeSpan').textContent = atDate(start)+(atDate(start)!==atDate(trend.end)?' – '+atDate(trend.end):'')+' · 北京时间 · 每格 '+duration;
-  const values = points.map(p => p?.[metric]);
-  const high = chartHigh = unit==='%' ? 100 : Math.max(1,Math.ceil(Math.max(...values.filter(Number.isFinite))*1.08));
+  const seconds = points.map(p => p?.avg_latency_s).filter(Number.isFinite);
+  const high = Math.max(2, 2*Math.ceil(Math.max(...seconds)/2));
   const x = i => leftPad+(w-leftPad-rightPad)*i/points.length;
-  const y = v => 119-108*v/high;
   let svg = '';
   for (let i=0;i<=2;i++) {
-    const v = high*i/2;
-    svg += `<path d="M${leftPad} ${y(v)}H${w-rightPad}" stroke="#dce6f2" stroke-dasharray="3 3"/>
-      <text x="${leftPad-6}" y="${y(v)+4}" text-anchor="end">${v}${unit==='%'?'%':'s'}</text>`;
+    const y = 119-54*i;
+    svg += `<path d="M${leftPad} ${y}H${w-rightPad}" stroke="#dce6f2" stroke-dasharray="3 3"/>
+      <text x="${leftPad-6}" y="${y+4}" text-anchor="end">${50*i}%</text>
+      <text x="${w-rightPad+6}" y="${y+4}" fill="${colors.avg_latency_s}">${high*i/2}s</text>`;
   }
   const ticks = w<420?3:5;
   for (let i=0;i<ticks;i++) {
     const f = i/(ticks-1);
     svg += `<text x="${x(f*points.length)}" y="139" text-anchor="${i===0?'start':i===ticks-1?'end':'middle'}">${timeLabel(start+span*f)}</text>`;
   }
-  let path='', dots='', fill='', segmentStart=0;
-  values.forEach((v,i) => {
-    if (!Number.isFinite(v)) return;
-    const px=x(i+.5), py=y(v);
-    const first = !Number.isFinite(values[i-1]);
-    if (first) segmentStart = px;
-    path += (first?'M':'L')+px+' '+py;
-    fill += (first?'M'+px+' 119':'')+'L'+px+' '+py;
-    if (!Number.isFinite(values[i+1])) fill += 'L'+px+' 119L'+segmentStart+' 119Z';
-    if (!Number.isFinite(values[i+1]) || !Number.isFinite(values[i-1]))
-      dots += `<circle cx="${px}" cy="${py}" r="2.8" fill="var(--accent)"/>`;
-  });
-  $('curve').innerHTML = svg + (path ? `<defs><linearGradient id="shade" x2="0" y2="1">
-    <stop stop-color="#3584ea" stop-opacity=".18"/><stop offset="1" stop-color="#3584ea" stop-opacity=".015"/>
-    </linearGradient></defs><path fill="url(#shade)" d="${fill}"/><path d="${path}" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round"/>${dots}`
-    : '<text x="54%" y="54%" text-anchor="middle">这段时间没有可用样本</text>');
+  let lines = '';
+  for (const key of visibleMetrics) {
+    const max = key==='avg_latency_s' ? high : 100;
+    const values = points.map(p=>p?.[key]);
+    let path='', dots='';
+    values.forEach((v,i)=>{
+      if (!Number.isFinite(v)) return;
+      const px=x(i+.5), py=119-108*v/max;
+      const first=!Number.isFinite(values[i-1]);
+      path += (first?'M':'L')+px+' '+py;
+      if (first || !Number.isFinite(values[i+1]))
+        dots += `<circle cx="${px}" cy="${py}" r="2.4"/>`;
+    });
+    if (path) lines += `<g data-series="${key}" fill="${colors[key]}">
+      <path d="${path}" fill="none" stroke="${colors[key]}" stroke-width="2" stroke-linejoin="round"/>${dots}</g>`;
+  }
+  $('curve').innerHTML = svg + (lines || '<text x="50%" y="55%" text-anchor="middle">'+
+    (visibleMetrics.size?'这段时间没有可用样本':'点击上方指标显示曲线')+'</text>');
   if (pinned!=null) inspectPoint(pinned);
 }
 function inspectPoint(i) {
@@ -2707,15 +2714,16 @@ function inspectPoint(i) {
   const {points,interval,start} = trend;
   const p=points[i], t=start+interval*i;
   const x=leftPad+(plottedWidth-leftPad-rightPad)*(i+.5)/points.length;
-  const [name,unit,count] = measures[metric];
-  const value = p?.[metric];
-  const sample = p ? ' · '+p[count]+(count==='taps'?' 次点击':' 步') : '';
+  if (!visibleMetrics.size) return;
   $('cursor').hidden = $('tip').hidden = false;
   $('cursor').style.left = x+'px';
-  $('marker').hidden = !Number.isFinite(value);
-  if (Number.isFinite(value)) $('marker').style.top = (111-108*value/chartHigh)+'px';
-  $('tip').style.top = value>chartHigh/2 ? '66px' : '7px';
-  $('tip').innerHTML = `${atDate(t)} ${fmtTime(t)} – ${fmtTime(t+interval)}<br>${name}　<b>${value==null?'无数据':value+unit}</b>${sample}`;
+  $('tip').innerHTML = `${atDate(t)} ${fmtTime(t)} – ${fmtTime(t+interval)}`+
+    [...visibleMetrics].map(key=>{
+      const [label, unit, count] = measures[key];
+      const value = p?.[key];
+      const sample = p ? ' · '+p[count]+(count==='taps'?' 次':' 步') : '';
+      return `<br>${label}　<b>${value==null?'无数据':value+unit}</b>${sample}`;
+    }).join('');
   $('tip').style.left = Math.max(0,Math.min(plottedWidth-$('tip').offsetWidth, x>plottedWidth/2?x-$('tip').offsetWidth-8:x+8))+'px';
 }
 function indexAt(e) {
