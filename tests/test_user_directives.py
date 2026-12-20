@@ -183,6 +183,42 @@ class GenericOptimizationTests(unittest.TestCase):
         self.assertNotIn("ACTIVE_USER_DIRECTIVES", seen_texts[2])
         self.assertEqual(UserDirectiveLedger(control_dir).active(), [])
 
+    def test_only_latest_order_reaches_both_systems_after_legacy_and_trimmed_history(self):
+        runtime = self.make_runtime(turns=2)
+        run = self.root / "active"
+        state = live_view.RunState(run, run / "control")
+        state.controls.append("focus_goal", "old focus", focus="old focus")
+        for i in range(52):
+            state.submit_order("nudge", f"superseded task {i}", {})
+        latest = state.submit_order("focus_set", "current request", {})["directive"]
+        texts = []
+
+        class Backend:
+            def set_reasoning_effort(self, effort):
+                pass
+
+            def run(self, task_input):
+                blocks = ordered_content(task_input, "codex")
+                texts.append("\n".join(b["text"] for b in blocks if b["type"] == "text"))
+                texts.append(auditor._read_goal(run))
+                runtime.begin_turn(task_input)
+                if len(texts) == 2:
+                    runtime.context.user_directives.update(
+                        latest["id"], "verified", evidence="Observed the requested result on screen"
+                    )
+                cid = f"act-{len(texts)}"
+                runtime.execute("wait", {}, cid)
+                runtime.acknowledge(cid)
+                return BackendResult(0, "", "sess", "decision_complete")
+
+        play_loop(runtime.session, runtime, Backend(), control_dir=run / "control")
+        self.assertEqual(len(texts), 4)
+        for index, text in enumerate(texts):
+            self.assertNotIn("old focus", text)
+            self.assertNotIn("superseded task", text)
+            self.assertEqual("current request" in text, index < 2)
+        self.assertEqual(state.charter()["focus_goal"], "")
+
     def test_compaction_recovery_preserves_active_user_directives(self) -> None:
         runtime = self.make_runtime(turns=2)
         control_dir = self.root / "active/control"
@@ -355,6 +391,23 @@ class GenericOptimizationTests(unittest.TestCase):
         snap2 = state.snapshot()
         self.assertEqual(snap2["user_directives"][0]["status"], "cancelled")
         self.assertNotIn("Craft stronger armor", snap2["charter"]["effective_goal"])
+        [first] = post({"action": "focus_set", "text": "先去交易所"})
+        [second] = post({"action": "nudge", "text": "先清背包"})
+        ledger = UserDirectiveLedger(run_dir / "control")
+        self.assertEqual([d["text"] for d in ledger.active()], ["先清背包"])
+        self.assertEqual(state.charter()["focus_goal"], "")
+        ledger.update(first["directive"]["id"], "verified", evidence="late confirmation from previous action")
+        self.assertEqual(ledger.read()[-2]["status"], "cancelled")
+        [third] = post({"text": "/goal 领取每日奖励"})
+        self.assertEqual(state.charter()["focus_goal"], "领取每日奖励")
+        post({"action": "directive_cancel", "directive_id": second["directive"]["id"]})
+        self.assertEqual([d["id"] for d in ledger.active()], [third["directive"]["id"]])
+        ledger.update(third["directive"]["id"], "verified", evidence="reward confirmation was visible")
+        self.assertFalse(ledger.active())
+        self.assertEqual(state.charter()["focus_goal"], "")
+        post({"action": "focus_set", "text": "整理材料"})
+        post({"action": "focus_clear"})
+        self.assertFalse(UserDirectiveLedger(run_dir / "control").active())
 
     def test_decimal_measurements_supported_while_rejecting_grouped_commas(self) -> None:
         parsed = measurements("event 3383 -> event 3387 exp_percent=2.9290->3.1354 source=farm")

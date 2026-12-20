@@ -22,7 +22,7 @@ from vista.core.profiles import Phase
 from vista.core.runtime import BudgetExhausted, TaskRuntime
 from vista.core.user_directives import UserDirectiveLedger, format_user_directives
 
-from .auditor import compose_effective_goal, parse_focus_goal_text
+from .auditor import parse_focus_goal_text
 from .liveness import handoff, set_paused
 from .environment import (
     DEFAULT_FRAME_INTERVAL_MS,
@@ -135,8 +135,6 @@ def play_loop(
                 directive_ledger.carry_over_from(Path(previous_run) / "control")
             except (OSError, TimeoutError):
                 pass
-    base_goal = session.goal
-    focus_goal = ""
     remind_interval = _todo_remind_interval()
     last_todo_check = 0
     next_schedule_check = 0
@@ -146,7 +144,12 @@ def play_loop(
     step_started = time.monotonic()
     try:
         while not session.finished and not runtime.terminal:
+            if control_dir is not None and control_dir.is_dir():
+                while handoff(control_dir).startswith("paused"):
+                    time.sleep(0.25)
+                    step_started = time.monotonic()
             control_redirects: list[str] = []
+            user_cancelled = False
             recall_sources: list[str] = []
             playbook_redirect = ""
             fresh_user_directive = False
@@ -156,6 +159,13 @@ def play_loop(
                     kind = str(control.get("kind") or "").strip().lower()
                     text = str(control.get("text", "")).strip()
                     source = str(control.get("source") or "").strip().lower()
+                    if kind == "instruction" and control.get("ledger_managed"):
+                        # The UI has already committed this order. Never recreate it
+                        # from a notification after cancellation or history expiry.
+                        seen_controls.add(key)
+                        runtime.artifacts.record("user_control", control)
+                        fresh_user_directive = True
+                        continue
                     if kind == "strategic_audit":
                         seen_controls.add(key)
                         runtime.artifacts.record("user_control", control)
@@ -165,6 +175,7 @@ def play_loop(
                     if kind == "directive_cancel":
                         if directive_ledger is not None:
                             try:
+                                user_cancelled = True
                                 directive_ledger.cancel(
                                     control.get("directive_id"),
                                     reason=text or "Cancelled by user",
@@ -215,25 +226,32 @@ def play_loop(
                             )
                         )
                         continue
-                    if kind == "focus_clear":
-                        seen_controls.add(key)
-                        runtime.artifacts.record("user_control", control)
-                        focus_goal = ""
-                        session.goal = base_goal
-                        control_redirects.append(
-                            "Human cleared the temporary focus goal; resume the top-level goal."
-                        )
-                        continue
+                    # Legacy stage commands also use the one completion ledger.
+                    focus = parse_focus_goal_text(text)
                     if kind == "focus_goal":
+                        focus = (False, str(control.get("focus") or text).strip())
+                    elif kind == "focus_clear":
+                        focus = (True, "")
+                    if focus is not None and directive_ledger is not None:
+                        clear, value = focus
+                        try:
+                            if clear:
+                                for item in directive_ledger.active():
+                                    if item["id"].startswith("focus-") and (
+                                        not control.get("created_at") or item["created_at"] <= control["created_at"]
+                                    ):
+                                        directive_ledger.cancel(item["id"], reason="用户清除阶段目标")
+                                        user_cancelled = True
+                            elif value:
+                                directive_ledger.add(
+                                    "阶段目标：" + value, directive_id="focus-" + key,
+                                    created_at=control.get("created_at"),
+                                )
+                                fresh_user_directive = True
+                        except (OSError, TimeoutError):
+                            continue
                         seen_controls.add(key)
                         runtime.artifacts.record("user_control", control)
-                        new_focus = str(control.get("focus") or text).strip()
-                        if new_focus:
-                            focus_goal = new_focus
-                            session.goal = compose_effective_goal(base_goal, focus_goal)
-                            control_redirects.append(
-                                f"Human set active focus goal: {focus_goal}"
-                            )
                         continue
                     if kind == "stop":
                         seen_controls.add(key)
@@ -244,25 +262,10 @@ def play_loop(
                         seen_controls.add(key)
                         continue
                     lower = text.lower()
-                    if lower == "/goal" or lower.startswith("/goal "):
+                    if lower == "/goal":
                         seen_controls.add(key)
-                        runtime.artifacts.record("user_control", control)
-                        parsed_focus = parse_focus_goal_text(text)
-                        if parsed_focus is not None:
-                            is_clear, new_focus = parsed_focus
-                            if is_clear:
-                                focus_goal = ""
-                                session.goal = base_goal
-                                control_redirects.append(
-                                    "Human cleared the temporary focus goal; resume the top-level goal."
-                                )
-                            elif new_focus:
-                                focus_goal = new_focus
-                                session.goal = compose_effective_goal(base_goal, focus_goal)
-                                control_redirects.append(
-                                    f"Human set active focus goal: {focus_goal}"
-                                )
-                    elif lower == "/stop":
+                        continue
+                    if lower == "/stop":
                         seen_controls.add(key)
                         runtime.artifacts.record("user_control", control)
                         stop_requested = True
@@ -296,6 +299,8 @@ def play_loop(
             )
             if inject_directive_exclusive:
                 control_redirects.insert(0, format_user_directives(active_directive_items))
+            elif user_cancelled and not active_directive_items and turns:
+                control_redirects.append("The human cancelled the prior order. Resume the base goal.")
             if not turns and ledger is not None and (memory := getattr(runtime.context, "game_memory", None)):
                 memory.agenda.reconcile(ledger, promote=True)
             periodic_due = bool(remind_after_wait or turns - last_todo_check >= remind_interval)
@@ -328,7 +333,7 @@ def play_loop(
                     control_redirects.insert(0, format_user_directives(active_directive_items))
                 last_todo_check = turns
                 remind_after_wait = False
-            if (not control_redirects and not focus_goal and not active_directive_items
+            if (not control_redirects and not active_directive_items
                     and turns >= next_schedule_check
                     and (memory := getattr(runtime.context, "game_memory", None))):
                 next_schedule_check = turns + 12
@@ -382,10 +387,6 @@ def play_loop(
                 public_text=redirect,
                 blocks=blocks,
             )
-            if control_dir is not None and control_dir.is_dir():
-                while handoff(control_dir).startswith("paused"):
-                    time.sleep(0.25)
-                    step_started = time.monotonic()
             result = backend.run(task_input)
             if injected_directives_this_turn:
                 if directive_ledger is not None and result.returncode == 0 and session.decisions > before:

@@ -75,7 +75,7 @@ UPDATE_USER_DIRECTIVE_TOOL = {
 
 
 def active_directives(items: Sequence[UserDirective]) -> list[UserDirective]:
-    return [item for item in items if item.get("status") == ACTIVE_STATUS]
+    return [item for item in items[-1:] if item.get("status") == ACTIVE_STATUS]
 
 
 def format_user_directives(items: Sequence[UserDirective]) -> str:
@@ -91,7 +91,7 @@ def format_user_directives(items: Sequence[UserDirective]) -> str:
     for idx, item in enumerate(active, 1):
         lines.append(f"{idx}. [{item['id']}] {item['text']}")
     lines.append(
-        "Prioritize these active human directives now. When completed on screen or genuinely "
+        "This order supersedes all previous human orders. Prioritize it now. When completed on screen or genuinely "
         "blocked by a verified obstacle, call update_user_directive(directive_id=..., "
         "status='verified'|'blocked', evidence=...) with concrete live evidence."
     )
@@ -180,6 +180,11 @@ class UserDirectiveLedger:
                 normalized = _normalize_item(entry)
                 if normalized is not None:
                     items.append(normalized)
+        # Old ledgers could contain several active rows. A closed newest
+        # directive must never uncover a previous order.
+        for item in items[:-1]:
+            if item["status"] == ACTIVE_STATUS:
+                item.update(status="cancelled", evidence="已被后续指令替代")
         return items
 
     def _write_unlocked(self, items: Sequence[UserDirective]) -> None:
@@ -218,12 +223,12 @@ class UserDirectiveLedger:
             for existing in items:
                 if existing["id"] == did:
                     return existing
-            # Deduplicate identical active directive text to avoid duplicate noise.
+            # Never replay an older inbox notification, even after history trimming.
+            if items and created_at is not None and now < items[-1]["created_at"]:
+                return items[-1]
             for existing in items:
-                if existing["status"] == ACTIVE_STATUS and existing["text"] == cleaned:
-                    existing["updated_at"] = now
-                    self._write_unlocked(items)
-                    return existing
+                if existing["status"] == ACTIVE_STATUS:
+                    existing.update(status="cancelled", updated_at=now, evidence="已被新指令替代")
             item: UserDirective = {
                 "id": did,
                 "text": cleaned,
@@ -259,6 +264,8 @@ class UserDirectiveLedger:
             items = self._read_unlocked()
             for item in items:
                 if item["id"] == target:
+                    if item["status"] != ACTIVE_STATUS:
+                        return item
                     item["status"] = norm_status
                     item["updated_at"] = now
                     if cleaned_evidence:
@@ -323,11 +330,9 @@ class UserDirectiveLedger:
         carried: list[UserDirective] = []
         with self._locked():
             items = self._read_unlocked()
-            existing_ids = {item["id"] for item in items}
-            existing_active_texts = {item["text"] for item in items if item["status"] == ACTIVE_STATUS}
+            if items:
+                return []
             for old in prior_active:
-                if old["id"] in existing_ids or old["text"] in existing_active_texts:
-                    continue
                 copied: UserDirective = {
                     **old,
                     "carried_from": previous_control_dir.parent.name,

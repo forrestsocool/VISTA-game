@@ -1036,7 +1036,9 @@ class PlaybookTests(unittest.TestCase):
 
         play_loop(runtime.session, runtime, GoalAwareBackend(), control_dir=run_dir / "control")
         self.assertIn(GOAL, goals_seen[0])
-        self.assertIn("测试阶段侧重", goals_seen[0])
+        self.assertNotIn("测试阶段侧重", goals_seen[0])
+        self.assertEqual([d["text"] for d in live_view.UserDirectiveLedger(run_dir / "control").active()],
+                         ["先关弹窗"])
         self.assertEqual(goals_seen[1], GOAL)
 
         # 4. Verify documents & time-series evolution analytics populate in snapshot

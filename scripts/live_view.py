@@ -30,6 +30,7 @@ from vista.benchmarks.cloudphone.takeover import TakeoverMonitor
 from vista.benchmarks.cloudphone.auditor import (  # noqa: E402
     compose_effective_goal,
     parse_focus_goal_text,
+    pending_focus,
 )
 from vista.core.playbook import (  # noqa: E402
     MAX_PLAYBOOK_CHARS,
@@ -366,6 +367,7 @@ class RunState:
         self.input_dir = run_dir.resolve()
         self.control_dir = control_dir.resolve()
         self.controls = ControlStore(self.control_dir)
+        self._order_lock = threading.Lock()
         self._lock = threading.Lock()
         self._segment_cache: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
         self._events_path: Path | None = None
@@ -916,25 +918,53 @@ class RunState:
         return {"start": start, "end": end, "first": first, "latest": latest,
                 "interval": interval, "points": points}
 
+    def submit_order(self, action: str, text: str, payload: dict[str, Any]) -> dict[str, Any]:
+        # One shared ledger gives both kinds the same completion and cancellation
+        # semantics. Inbox notifications wake the player using the same ID.
+        ledger = UserDirectiveLedger(self.control_dir)
+        with self._order_lock:
+            if action in ("focus_set", "nudge"):
+                if self._legacy_focus():
+                    self.controls.append("focus_clear", "新指令替代旧阶段目标")
+                focus = action == "focus_set"
+                did = ("focus-" if focus else "cmd-") + str(time.time_ns())
+                directive = ledger.add(("阶段目标：" if focus else "") + text, directive_id=did)
+                record = self.controls.append(
+                    "instruction", "/instruct " + directive["text"], id=did,
+                    created_at=directive["created_at"], ledger_managed=True,
+                )
+                return {"ok": True, "message": "已收到，只有此条指令生效。", "record": record,
+                        "directive": directive}
+
+            target = str(payload.get("directive_id") or "").strip()
+            if action == "focus_clear" and self._legacy_focus():
+                self.controls.append("focus_clear", "清除旧阶段目标")
+            reason = str(payload.get("reason") or "用户取消").strip()
+            cancelled = []
+            for item in ledger.active():
+                if target and item["id"] != target:
+                    continue
+                if action == "focus_clear" and not item["id"].startswith("focus-"):
+                    continue
+                cancelled.extend(ledger.cancel(item["id"], reason=reason))
+            record = None
+            for item in cancelled:
+                record = self.controls.append("directive_cancel", reason, directive_id=item["id"])
+            return {"ok": True, "message": "已取消" if cancelled else "当前没有匹配的指令",
+                    "record": record, "cancelled": cancelled}
+
+    def _legacy_focus(self) -> str:
+        return pending_focus(self.controls.list(), UserDirectiveLedger(self.control_dir).read())
+
     def charter(self) -> dict[str, str]:
         result = _read_dict(self.root / "result.json") or {}
         manifest = _read_dict(self.root / "manifest.json") or {}
         base_goal = str(result.get("goal") or manifest.get("goal") or "").strip()
-        focus_goal = ""
-        for command in self.controls.list():
-            kind = str(command.get("kind") or "").lower()
-            if kind == "focus_clear":
-                focus_goal = ""
-            elif kind == "focus_goal":
-                focus_goal = str(command.get("focus") or command.get("text") or "").strip()
-            else:
-                text = str(command.get("text") or "")
-                parsed = parse_focus_goal_text(text)
-                if parsed is not None:
-                    is_clear, val = parsed
-                    focus_goal = "" if is_clear else val
-        active_directives = UserDirectiveLedger(self.control_dir).active()
+        focus_goal = self._legacy_focus()
+        active_directives = [] if focus_goal else UserDirectiveLedger(self.control_dir).active()
         effective = compose_effective_goal(base_goal, focus_goal, active_directives)
+        if active_directives and active_directives[-1]["id"].startswith("focus-"):
+            focus_goal = active_directives[-1]["text"].removeprefix("阶段目标：")
         return {
             "base_goal": base_goal,
             "focus_goal": focus_goal,
@@ -1486,70 +1516,13 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "message": "输入内容过长"}, HTTPStatus.BAD_REQUEST)
             return True
 
-        if action == "nudge":
-            text = str(payload.get("text") or "").strip()
-            if not text:
+        if action in ("nudge", "focus_set", "focus_clear", "directive_cancel"):
+            text = str(payload.get("text") or payload.get("focus") or "").strip()
+            if action in ("focus_set", "nudge") and not text:
                 self._send_json({"ok": False, "message": "请输入指令内容"}, HTTPStatus.BAD_REQUEST)
                 return True
-            record = self.state.controls.append("instruction", text)
-            directive = UserDirectiveLedger(self.state.control_dir).add(
-                text,
-                directive_id=str(record.get("id") or "") or None,
-                created_at=record.get("created_at"),
-            )
-            self._send_json(
-                {
-                    "ok": True,
-                    "message": "已收到指令，可在「我的指令」查看进度。",
-                    "record": record,
-                    "directive": directive,
-                }
-            )
-            return True
-
-        if action == "directive_cancel":
-            directive_id = str(payload.get("directive_id") or "").strip() or None
-            reason = str(payload.get("reason") or "用户从控制台取消").strip()
-            cancelled = UserDirectiveLedger(self.state.control_dir).cancel(directive_id, reason=reason)
-            record = self.state.controls.append(
-                "directive_cancel",
-                reason,
-                directive_id=directive_id or "",
-            )
-            self._send_json(
-                {
-                    "ok": True,
-                    "message": f"已取消 {len(cancelled)} 条活跃指令。" if cancelled else "当前没有匹配的活跃指令。",
-                    "cancelled": cancelled,
-                    "record": record,
-                }
-            )
-            return True
-
-        if action == "focus_set":
-            focus = str(payload.get("text") or payload.get("focus") or "").strip()
-            if not focus:
-                self._send_json({"ok": False, "message": "请输入阶段侧重目标内容"}, HTTPStatus.BAD_REQUEST)
-                return True
-            record = self.state.controls.append("focus_goal", f"阶段侧重：{focus}", focus=focus)
-            self._send_json(
-                {
-                    "ok": True,
-                    "message": "已保存阶段目标。",
-                    "record": record,
-                }
-            )
-            return True
-
-        if action == "focus_clear":
-            record = self.state.controls.append("focus_clear", "清除阶段侧重，恢复默认安全总纲")
-            self._send_json(
-                {
-                    "ok": True,
-                    "message": "已清除阶段目标。",
-                    "record": record,
-                }
-            )
+            response = self.state.submit_order(action, text, payload)
+            self._send_json(response)
             return True
 
         if action in ("pause", "resume"):
@@ -1616,12 +1589,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "message": "请在阶段侧重中输入具体内容"}, HTTPStatus.BAD_REQUEST)
                 return
             is_clear, focus_val = parsed_focus
-            if is_clear:
-                record = self.state.controls.append("focus_clear", text)
-                self._send_json({"ok": True, "message": "已清除阶段侧重，恢复默认安全总纲。", "record": record})
-            else:
-                record = self.state.controls.append("focus_goal", text, focus=focus_val)
-                self._send_json({"ok": True, "message": "暂态阶段侧重已排队（不覆盖顶层安全总纲）。", "record": record})
+            self._handle_structured_action("focus_clear" if is_clear else "focus_set", {"text": focus_val}, length)
             return
         if lower == "/stop":
             record = self.state.controls.append("stop", text)
@@ -1629,8 +1597,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if lower.startswith("/instruct "):
             text = text[10:].strip()
-        record = self.state.controls.append("instruction", text)
-        self._send_json({"ok": True, "message": "临时提示已排队（单轮暂态生效，不覆盖安全总纲）。", "record": record})
+        self._handle_structured_action("nudge", {"text": text}, length)
 
     def _stream_mjpeg(self) -> None:
         if self.live is None:
@@ -1791,19 +1758,27 @@ INDEX_HTML = r'''<!doctype html>
     #right :is(th,td):first-child { text-align:left; }
     #right td:nth-child(2) { font-weight:650; }
     #right td:nth-child(3) { color:var(--muted); }
-    #metrics tr { cursor:pointer; }
-    #metrics tr:hover { background:#edf5ff; }
-    #metrics button::before { content:""; display:inline-block; width:9px; height:9px; border-radius:3px; border:1px solid var(--series); margin-right:5px; vertical-align:middle; }
-    #metrics .active button::before { background:var(--series); }
-    #metrics .active button { color:var(--series); font-weight:600; }
-    td button { color:inherit; padding:0; }
-    #metricName { color:var(--accent); font-size:13px; }
+    #pane-trends .trendBlock { padding:7px 14px; }
+    #metrics { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:4px; margin:4px 0; }
+    #metrics button { background:#f4f7fb; border:0; border-radius:5px; padding:4px 0; color:var(--muted); cursor:pointer; font-size:12px; }
+    #metrics button[aria-pressed=true] { color:var(--series); background:color-mix(in srgb,var(--series) 7%,white); }
+    #metrics button::before { content:""; display:inline-block; width:7px; height:7px; border-radius:50%; border:1px solid currentColor; margin-right:4px; }
+    #metrics button[aria-pressed=true]::before { background:currentColor; }
+    #metrics b { margin-left:4px; }
+    #period .choices button,.trendBlock .choices button { padding:2px 6px; }
+    #comparison summary { color:var(--accent); }
+    #comparison[open] { width:100%; }
+    @container(max-width:540px) {
+      #metrics b { display:block; margin:2px 0 0; }
+      #metrics button { font-size:11px; }
+      #pane-trends .trendBlock { padding:6px 8px; }
+    }
     #plot { position:relative; cursor:crosshair; touch-action:pan-y; margin:4px 0; }
     #curve { display:block; font-size:11px; fill:var(--muted); }
     #cursor,#tip { position:absolute; pointer-events:none; }
     #cursor { top:8px; bottom:23px; border-left:1px dashed var(--accent); }
     #plot { overflow:hidden; }
-    #tip { top:7px; background:#142f51ed; padding:6px 9px; border-radius:6px; color:white; font-size:11.5px; }
+    #tip { top:4px; background:#142f51ed; padding:5px 8px; border-radius:6px; color:white; font-size:11.5px; line-height:1.45; white-space:nowrap; }
     #right summary { cursor:pointer; font-size:12.5px; }
     .explain, .logDetail { color:var(--muted); font-size:12px; }
     #filters,.modeGroup { margin:9px 0; }
@@ -1915,6 +1890,8 @@ INDEX_HTML = r'''<!doctype html>
   <div class="between"><h2 id="versionTitle">系统版本与更新日志</h2><form method="dialog"><button class="ghost">关闭</button></form></div>
   <small>按代码更新时间排列 · 北京时间</small>
   <!-- Newest version first. Keep the time and a short user-facing summary together. -->
+  <article><b>v26.12.20.5</b><time>2026-12-20 13:16</time>
+    <p>趋势图改用紧凑图例，点击对比可展开明细。阶段目标和临时指令共用一个位置，新指令自动取消旧指令。</p></article>
   <article><b>v26.12.20.4</b><time>2026-12-20 13:02</time>
     <p>四项指标共用时间轴，左侧看百分比，右侧看耗时。点击指标可独立显示或隐藏，悬停可对比同一时段的读数。</p></article>
   <article><b>v26.12.20.3</b><time>2026-12-20 12:40</time>
@@ -1977,21 +1954,23 @@ INDEX_HTML = r'''<!doctype html>
           <b id="streak"></b><button class="link" id="checkSteps">查看操作 ›</button>
         </div></div>
       </section>
-      <section>
-        <div class="between"><h2>运行变化</h2><small id="compare"></small></div>
-        <table><thead><tr><th>点击显示或隐藏</th><th>最近</th><th>此前</th><th>变化</th></tr></thead><tbody id="metrics"></tbody></table>
+      <section class="trendBlock">
         <div class="between" id="period">
-          <b id="metricName"></b>
+          <h2>运行变化</h2>
           <div class="choices">
             <button data-span="900">15 分钟</button><button data-span="3600" class="active">1 小时</button>
             <button data-span="21600">6 小时</button><button data-span="86400">24 小时</button>
           </div>
         </div>
+        <div id="metrics"></div>
         <div id="plot" tabindex="0" role="group" aria-label="北京时间走势，左右方向键逐段查看">
-          <svg id="curve" width="100%" height="144"></svg>
+          <svg id="curve" width="100%" height="116"></svg>
           <div id="cursor" hidden></div><div id="tip" hidden></div>
         </div>
-        <div class="between"><small id="timeSpan"></small>
+        <div class="between"><details id="comparison"><summary>对比明细</summary>
+          <small id="compare"></small>
+          <table><thead><tr><th>指标</th><th>最近</th><th>此前</th><th>变化</th></tr></thead><tbody id="metricRows"></tbody></table>
+        </details><small id="timeSpan"></small>
           <div class="choices"><button id="prev" aria-label="上一时段">‹</button><button id="now">最新</button><button id="next" aria-label="下一时段">›</button></div>
         </div>
       </section>
@@ -2013,10 +1992,10 @@ INDEX_HTML = r'''<!doctype html>
       <section>
         <div class="modeGroup">
           <button class="modePill active" data-mode="nudge">临时指令</button>
-          <button class="modePill" data-mode="focus">修改阶段目标</button>
+          <button class="modePill" data-mode="focus">阶段目标</button>
         </div>
         <textarea id="composerInput" rows="2" aria-label="指令内容" placeholder="希望它接下来做什么？例如，先整理背包。"></textarea>
-        <div class="composerFoot"><small id="modeSafetyHint">持续提醒，直到完成、受阻或你取消。</small>
+        <div class="composerFoot"><small id="modeSafetyHint">发送后替换当前目标或指令，完成、受阻或取消后结束。</small>
           <button id="sendBtn" class="primary">发送指令</button></div>
       </section>
       <section id="commands"></section>
@@ -2300,7 +2279,7 @@ document.querySelectorAll('.modePill').forEach(btn => {
     document.querySelectorAll('.modePill').forEach(b => b.classList.toggle('active', b === btn));
     input.value = drafts[controlMode];
     input.placeholder = focus ? '接下来优先做什么？' : '希望它接下来做什么？例如，先整理背包。';
-    $('modeSafetyHint').textContent = focus ? '持续影响任务优先级，直到更改或清除。' : '持续提醒，直到完成、受阻或你取消。';
+    $('modeSafetyHint').textContent = focus ? '阶段目标和临时指令只保留最新一条。' : '发送后替换当前目标或指令，完成、受阻或取消后结束。';
     $('sendBtn').textContent = focus ? '保存目标' : '发送指令';
     input.focus();
   };
@@ -2308,7 +2287,7 @@ document.querySelectorAll('.modePill').forEach(btn => {
 
 async function clearFocus() {
   try {
-    const res = await postAction({ action: 'focus_clear' });
+    const res = await postAction({ action: 'focus_clear', directive_id: $('clearFocusBtn').dataset.id });
     showToast(res.message, !res.ok);
     await tick();
   } catch (e) { showToast('操作失败：' + e, true); }
@@ -2599,17 +2578,26 @@ const timeLabel = ts => span===900 ? fmtTime(ts) : fmtTime(ts).slice(0,5);
 function renderMetrics(state) {
   const a = state.analytics || {}, r = a.recent, b = a.baseline;
   $('compare').textContent = '最近 ' + (r?.steps || 0) + ' 步' + (b ? ' 对比此前 ' + b.steps + ' 步' : ' · 此前样本不足');
+  const names = ['耗时','画面变化','重复点击','等待'];
+  const buttons = Object.entries(measures).map(([key,[label,unit,count]],i) => {
+    const value = r?.[count] ? r[key]+unit.trim() : '—';
+    return `<button data-key="${key}" style="--series:${colors[key]}" title="${label} · 最近 ${r?.steps||0} 步 · 点击切换" aria-pressed="${visibleMetrics.has(key)}">${names[i]}<b>${value}</b></button>`;
+  }).join('');
+  if ($('metrics').dataset.last !== buttons) {
+    $('metrics').innerHTML = buttons;
+    $('metrics').dataset.last = buttons;
+  }
   const html = Object.entries(measures).map(([key,[label,unit,count]]) => {
     const val = w => w?.[count] ? w[key] : null;
     const cur = val(r), old = val(b);
     const diff = cur == null || old == null ? null : Number((cur-old).toFixed(2));
     const delta = diff == null ? '—' : (diff>0?'+':'') + diff + (unit==='%' ? ' 个百分点' : unit);
-    return `<tr data-key="${key}" style="--series:${colors[key]}" class="${visibleMetrics.has(key)?'active':''}"><td><button aria-pressed="${visibleMetrics.has(key)}">${label}</button></td>
+    return `<tr><td>${label}</td>
       <td>${cur==null?'—':cur+unit}</td><td>${old==null?'—':old+unit}</td><td>${delta}</td></tr>`;
   }).join('');
-  if ($('metrics').dataset.last !== html) {
-    $('metrics').innerHTML = html;
-    $('metrics').dataset.last = html;
+  if ($('metricRows').dataset.last !== html) {
+    $('metricRows').innerHTML = html;
+    $('metricRows').dataset.last = html;
   }
   $('technical').textContent = `最近 ${r?.steps || 0} 步 · 平均输入 ${r?.avg_input_tokens ?? '—'} tokens · 缓存命中 ${r?.cache_hit_rate ?? '—'}% · 巡检 ${a.counts?.audits ?? 0} 次 · 待办 ${a.counts?.todos_active ?? 0} 项`;
   if (Date.now() >= refreshAt && (!end || !trend)) loadTrend();
@@ -2653,7 +2641,7 @@ $('metrics').onclick = e => {
   if (visibleMetrics.has(key)) visibleMetrics.delete(key);
   else visibleMetrics.add(key);
   renderMetrics(latestState);
-  document.querySelector('#metrics [data-key='+key+'] button').focus({preventScroll:true});
+  document.querySelector('#metrics [data-key='+key+']').focus({preventScroll:true});
   drawTrend();
 };
 
@@ -2661,7 +2649,7 @@ const leftPad = 40, rightPad = 42;
 function drawTrend() {
   const w = plottedWidth = $('plot').clientWidth;
   if (!w) return;
-  $('metricName').textContent = '左轴 %　右轴 秒';
+
   $('prev').disabled = !trend?.points?.length || trend.start<=trend.first;
   $('next').disabled = !trend?.points?.length || !end || trend.end>=trend.latest;
   $('now').classList.toggle('active', !end);
@@ -2673,13 +2661,13 @@ function drawTrend() {
   }
   const {interval,points,start} = trend;
   const duration = interval<60 ? interval+'秒' : interval/60+'分钟';
-  $('timeSpan').textContent = atDate(start)+(atDate(start)!==atDate(trend.end)?' – '+atDate(trend.end):'')+' · 北京时间 · 每格 '+duration;
+  $('timeSpan').textContent = atDate(start)+(atDate(start)!==atDate(trend.end)?' – '+atDate(trend.end):'')+' · '+duration+'/格';
   const seconds = points.map(p => p?.avg_latency_s).filter(Number.isFinite);
   const high = Math.max(2, 2*Math.ceil(Math.max(...seconds)/2));
   const x = i => leftPad+(w-leftPad-rightPad)*i/points.length;
   let svg = '';
   for (let i=0;i<=2;i++) {
-    const y = 119-54*i;
+    const y = 92-40*i;
     svg += `<path d="M${leftPad} ${y}H${w-rightPad}" stroke="#dce6f2" stroke-dasharray="3 3"/>
       <text x="${leftPad-6}" y="${y+4}" text-anchor="end">${50*i}%</text>
       <text x="${w-rightPad+6}" y="${y+4}" fill="${colors.avg_latency_s}">${high*i/2}s</text>`;
@@ -2687,7 +2675,7 @@ function drawTrend() {
   const ticks = w<420?3:5;
   for (let i=0;i<ticks;i++) {
     const f = i/(ticks-1);
-    svg += `<text x="${x(f*points.length)}" y="139" text-anchor="${i===0?'start':i===ticks-1?'end':'middle'}">${timeLabel(start+span*f)}</text>`;
+    svg += `<text x="${x(f*points.length)}" y="111" text-anchor="${i===0?'start':i===ticks-1?'end':'middle'}">${timeLabel(start+span*f)}</text>`;
   }
   let lines = '';
   for (const key of visibleMetrics) {
@@ -2696,7 +2684,7 @@ function drawTrend() {
     let path='', dots='';
     values.forEach((v,i)=>{
       if (!Number.isFinite(v)) return;
-      const px=x(i+.5), py=119-108*v/max;
+      const px=x(i+.5), py=92-80*v/max;
       const first=!Number.isFinite(values[i-1]);
       path += (first?'M':'L')+px+' '+py;
       if (first || !Number.isFinite(values[i+1]))
@@ -2937,7 +2925,8 @@ function renderWorkspace(state) {
   const focus = state.charter?.focus_goal || state.documents?.charter?.focus_goal;
   if (activeTab==='orders') {
     $('activeFocusText').textContent=focus || '暂未设置，按默认目标运行。';
-    $('clearFocusBtn').hidden=!focus;
+    $('clearFocusBtn').dataset.id = directives.find(d=>d.status==='active' && d.id.startsWith('focus-'))?.id || '';
+    $('clearFocusBtn').closest('section').hidden = !focus || !!$('clearFocusBtn').dataset.id;
     renderCommands(state.commands || [],directives);
   } else if (activeTab==='docs') {
     const sig = JSON.stringify(state.documents || [state.guide,state.working,state.playbook]);

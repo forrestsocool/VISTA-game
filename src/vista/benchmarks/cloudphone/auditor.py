@@ -1225,13 +1225,16 @@ def _read_active_user_directives(control_dir: Path) -> list[dict[str, Any]]:
             target = str(control.get("directive_id") or "").strip()
             fallback = [d for d in fallback if target and d.get("id") != target] if target else []
             continue
+        if kind == "focus_goal" or (kind in ("instruction", "goal", "") and
+                                    parse_focus_goal_text(str(control.get("text") or ""))):
+            fallback = []
+            continue
         if kind == "instruction" and source != "system2_auditor":
             text = str(control.get("text") or "").strip()
             if text and not text.lower().startswith(("/stop", "/goal", "/playbook")):
                 did = str(control.get("id") or f"inbox-{len(fallback)+1}")
-                fallback = [d for d in fallback if d.get("text") != text]
-                fallback.append({"id": did, "text": text, "status": "active"})
-    return fallback[-5:]
+                fallback = [{"id": did, "text": text, "status": "active"}]
+    return fallback
 
 
 def parse_focus_goal_text(text: str) -> tuple[bool, str] | None:
@@ -1250,6 +1253,31 @@ def parse_focus_goal_text(text: str) -> tuple[bool, str] | None:
     return False, body
 
 
+def pending_focus(controls, directives) -> str:
+    """Only a legacy goal not yet imported into the shared ledger needs a separate display."""
+    focus = ""
+    for control in controls:
+        kind = control.get("kind")
+        if kind == "focus_clear":
+            focus = ""
+        elif kind == "focus_goal":
+            focus = str(control.get("focus") or control.get("text") or "").strip()
+        elif kind in ("instruction", "goal", "", None) and control.get("source") != "system2_auditor":
+            parsed = parse_focus_goal_text(str(control.get("text") or ""))
+            if parsed:
+                focus = parsed[1]
+            elif kind == "instruction":
+                focus = ""
+        else:
+            continue
+        if focus and directives:
+            if any(d["id"] == "focus-" + str(control.get("id")) for d in directives):
+                focus = ""
+            elif control.get("created_at") and directives[-1]["created_at"] > control["created_at"]:
+                focus = ""
+    return focus
+
+
 def _read_goal(run_dir: Path) -> str:
     base_goal = ""
     for path in (run_dir / "run/manifest.json", run_dir / "manifest.json"):
@@ -1260,24 +1288,10 @@ def _read_goal(run_dir: Path) -> str:
         if isinstance(manifest, dict) and isinstance(manifest.get("goal"), str):
             base_goal = manifest["goal"]
             break
-    focus_goal = ""
-    for control in _jsonl(run_dir / "control/inbox.jsonl"):
-        kind = control.get("kind")
-        if kind == "focus_clear":
-            focus_goal = ""
-            continue
-        if kind == "focus_goal":
-            val = str(control.get("focus") or control.get("text") or "").strip()
-            focus_goal = val
-            continue
-        text = control.get("text")
-        if isinstance(text, str):
-            parsed = parse_focus_goal_text(text)
-            if parsed is not None:
-                is_clear, val = parsed
-                focus_goal = "" if is_clear else val
+    focus_goal = pending_focus(_jsonl(run_dir / "control/inbox.jsonl"),
+                               UserDirectiveLedger(run_dir / "control").read())
     active_directives = _read_active_user_directives(run_dir / "control")
-    return compose_effective_goal(base_goal, focus_goal, active_directives)
+    return compose_effective_goal(base_goal, focus_goal, [] if focus_goal else active_directives)
 
 
 def run_audit_once(
