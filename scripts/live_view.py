@@ -25,6 +25,11 @@ from urllib.parse import parse_qs, urlparse
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+if __package__:
+    from .wentian import Wentian
+else:
+    from wentian import Wentian
+
 from vista.benchmarks.cloudphone.liveness import handoff
 from vista.benchmarks.cloudphone.takeover import TakeoverMonitor
 from vista.benchmarks.cloudphone.auditor import (  # noqa: E402
@@ -368,6 +373,7 @@ class RunState:
         self.control_dir = control_dir.resolve()
         self.controls = ControlStore(self.control_dir)
         self._order_lock = threading.Lock()
+        self.wentian = Wentian(self.run_container)
         self._lock = threading.Lock()
         self._segment_cache: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
         self._events_path: Path | None = None
@@ -1404,6 +1410,13 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path != "/healthz" and not self._require_auth():
             return
+        if re.fullmatch(r"/api/wentian/frame/[0-9a-f]{32}", parsed.path):
+            image = self.state.wentian.image(parsed.path.rsplit("/", 1)[-1])
+            if image is None:
+                self.send_error(HTTPStatus.NOT_FOUND)
+            else:
+                self._send_bytes(*image)
+            return
         if parsed.path == "/api/handoff":
             token = handoff(self.state.control_dir)
             paused = token.startswith("paused")
@@ -1540,10 +1553,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
-        if parsed.path != "/api/command":
+        if parsed.path not in ("/api/command", "/api/wentian"):
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         if not self._require_auth():
+            return
+        if parsed.path == "/api/wentian" and self.headers.get("X-Wentian") != "1":
+            self.send_error(HTTPStatus.FORBIDDEN)
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -1561,6 +1577,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "message": "请求格式无效"}, HTTPStatus.BAD_REQUEST)
             return
 
+        if parsed.path == "/api/wentian":
+            status, response = self.state.wentian.request(payload)
+            self._send_json(response, HTTPStatus(status))
+            return
         action = str(payload.get("action") or "").strip().lower()
         if action and self._handle_structured_action(action, payload, length):
             return
@@ -1758,7 +1778,37 @@ INDEX_HTML = r'''<!doctype html>
     #right small, #changes small, .muted { color:var(--muted); font-size:12px; }
     .between,.docToolbar,.logRow,.mainTabs,.choices { display:flex; gap:8px; align-items:center; }
     .between,.docToolbar { justify-content:space-between; flex-wrap:wrap; }
-    .mainTabs { padding:0 12px; gap:12px; border-bottom:1px solid var(--line); }
+    .mainTabs { padding:0 12px; gap:clamp(4px,1.6cqw,12px); border-bottom:1px solid var(--line); white-space:nowrap; }
+    #pane-ask.active { display:flex; flex-direction:column; background:#f8fafd; }
+    #askTop,#askForm { background:white; padding:10px 14px; }
+    #askTop { border-bottom:1px solid var(--line); }
+    #askThread { flex:1; min-height:0; overflow:auto; padding:16px; }
+    #askWelcome { margin:7% auto 0; max-width:420px; }
+    #askWelcome h3 { font-size:18px; margin:8px 0; }
+    #askWelcome p { color:var(--muted); font-size:13px; margin:0 0 16px; }
+    #askWelcome button { display:block; text-align:left; width:100%; margin:7px 0; color:#254d83; background:white; cursor:pointer; font:inherit; border:1px solid var(--line); padding:9px 12px; border-radius:9px; }
+    #askWelcome button { display:flex; justify-content:space-between; align-items:center; gap:6px; }
+    #askWelcome button::after { content:'↗'; color:var(--accent); }
+    #askWelcome button:hover,.citation:hover { border-color:var(--accent); }
+    .question { width:fit-content; max-width:92%; background:#e3efff; border-radius:12px 12px 2px; padding:8px 12px; margin:0 0 12px auto; white-space:pre-wrap; }
+    .answer { background:white; border:1px solid var(--line); border-radius:2px 12px 12px; padding:12px; margin-bottom:18px; line-height:1.7; }
+    .answer p { white-space:pre-wrap; margin:6px 0; }
+    .citation { display:inline-flex; align-items:center; gap:5px; font:inherit; font-size:12px; cursor:pointer; margin:5px 6px 0 0; background:#f0f6ff; color:var(--accent); border:1px solid #c9dcfa; padding:4px 7px; border-radius:6px; }
+    #askForm { border-top:1px solid var(--line); }
+    #askInput { display:block; width:100%; padding:9px 10px; resize:vertical; min-height:48px; max-height:130px; border:1px solid var(--line2); border-radius:9px; font:inherit; margin:7px 0; }
+    #askInput:focus { outline:2px solid #cbe0ff; }
+    #askSpan { color:var(--accent); background:white; font:inherit; border:1px solid var(--line); border-radius:6px; padding:3px; }
+    #askError { color:var(--err); font-size:12px; }
+    #evidence { width:min(94vw,1000px); border:0; border-radius:14px; padding:12px; color:var(--text); }
+    #evidence::backdrop { background:#0d2036b8; }
+    #proofImage { width:100%; object-fit:contain; max-height:70vh; background:#13223a; border-radius:6px; display:block; margin:10px 0; }
+    #proofImage[hidden] { display:none; }
+    @container (max-width:550px) { .docsLabel { display:none; } }
+    @container (max-width:380px) {
+      #right .mainTabs { gap:4px; padding:0 4px; justify-content:space-between; }
+      #right #newOrder { display:none; }
+      #right .tabBtn { padding-inline:3px; }
+    }
     .tabBtn,.choices button,.link,.subBtn,td button {
       border:0; cursor:pointer; font:inherit; font-size:13px; color:var(--muted); background:transparent; padding:4px 7px;
     }
@@ -1960,6 +2010,8 @@ INDEX_HTML = r'''<!doctype html>
   <div class="between"><h2 id="versionTitle">系统版本与更新日志</h2><form method="dialog"><button class="ghost">关闭</button></form></div>
   <small>按代码更新时间排列 · 北京时间</small>
   <!-- Newest version first. Keep the time and a short user-facing summary together. -->
+  <article><b>v26.12.20.9</b><time>2026-12-20 14:56</time>
+    <p>新增「问天」。选择时间范围，分析操作记录和巡检结果，连续追问并点击证据回看画面。</p></article>
   <article><b>v26.12.20.8</b><time>2026-12-20 14:05</time>
     <p>控制台更名为天衍 TIANVISTA。点击左上角标志可查看六个模块的名称和职责。</p></article>
   <article><b>v26.12.20.7</b><time>2026-12-20 13:53</time>
@@ -2019,9 +2071,35 @@ INDEX_HTML = r'''<!doctype html>
       <button class="tabBtn" data-tab="orders">我的指令<span class="tabCount" id="orderCount" hidden></span></button>
       <button class="tabBtn" data-tab="stream">运行记录</button>
       <button class="tabBtn" data-tab="docs">藏经<span class="docsLabel"> · 文档</span></button>
+      <button class="tabBtn" data-tab="ask" title="问天 · 只读运行分析">问天</button>
       <button class="primary" id="newOrder">＋ 发指令</button>
     </nav>
     <div id="toast" role="status"></div>
+    <div id="pane-ask" class="tabPane">
+      <div id="askTop" class="between">
+        <h2>问天 · 运行分析</h2><button id="newChat" class="ghost">＋ 新对话</button>
+      </div>
+      <div id="askThread" role="log" aria-live="polite">
+        <div id="askWelcome">
+          <span class="type">DSH · 只读</span>
+          <h3>想复盘哪段操作？</h3>
+          <p>问天会查阅本分身的操作、抽样截图和巡检记录。可以接着追问，不会向游戏发送指令。</p>
+          <button>刚才为什么回城？有画面依据吗？</button>
+          <button>最近有没有反复点击却没进展的情况？</button>
+          <button>最近一次巡检发现了什么？后面做了哪些操作？</button>
+        </div>
+        <div id="askMessages"></div>
+      </div>
+      <form id="askForm">
+        <div class="between"><label>查阅范围 <select id="askSpan">
+          <option value="900">近 15 分钟</option><option value="3600" selected>近 1 小时</option>
+          <option value="21600">近 6 小时</option><option value="86400">近 24 小时</option>
+        </select></label><small>北京时间 · 只读</small></div>
+        <textarea id="askInput" aria-label="向问天提问" rows="2" maxlength="800" placeholder="输入问题，Enter 发送，Shift + Enter 换行"></textarea>
+        <div id="askError" role="alert"></div>
+        <div class="between"><small>保留最近 12 轮 · 闲置 1 小时后清空</small><button class="primary" id="askSend">提问</button></div>
+      </form>
+    </div>
     <div class="tabPane active" id="pane-trends">
       <section class="intro">
         <div class="between"><h2 id="currentAction">等待操作</h2><button class="link" data-open="orders">查看指令 ›</button></div>
@@ -2159,6 +2237,13 @@ INDEX_HTML = r'''<!doctype html>
     </div>
   </section>
 </main>
+<dialog id="evidence" aria-label="画面证据">
+  <div class="between"><b id="proofTitle"></b><form method="dialog"><button class="ghost">关闭</button></form></div>
+  <img id="proofImage" alt="历史操作截图">
+  <div class="between"><div class="choices"><button id="proofBefore">操作前</button><button id="proofAfter">操作后</button></div>
+    <small id="proofInfo"></small><div class="choices"><button id="proofPlay">▶ 回放这一步</button><button id="proofPrev">‹ 上一条</button><button id="proofNext">下一条 ›</button></div>
+  </div>
+</dialog>
 
 <!-- Legacy API compatibility note: backend also accepts /playbook for automated tests -->
 <script>
@@ -2238,7 +2323,8 @@ function openTab(name) {
   activeTab = name;
   document.querySelectorAll('.tabBtn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
   document.querySelectorAll('.tabPane').forEach(p => p.classList.toggle('active', p.id === 'pane-' + name));
-  $('newOrder').hidden = name === 'orders';
+  $('newOrder').hidden = name === 'orders' || name === 'ask';
+  if (name === 'ask') openAsk();
   if (latestState) renderWorkspace(latestState);
 }
 document.querySelectorAll('[data-tab],[data-open]').forEach(btn => {
@@ -3020,6 +3106,7 @@ function renderWorkspace(state) {
   const count = directives.filter(d=>d.status==='active').length;
   $('orderCount').hidden=!count;
   $('orderCount').textContent=String(count);
+  if (activeTab==='ask') return;
   const focus = state.charter?.focus_goal || state.documents?.charter?.focus_goal;
   if (activeTab==='orders') {
     $('activeFocusText').textContent=focus || '暂未设置，按默认目标运行。';
@@ -3232,6 +3319,130 @@ function showLive(state) {
 
 }
 
+// Wentian stays independent of the player, its stream and control commands.
+let askSession, askTimer, askTurns = [], askBusy = false, askLoaded = false;
+const sessionKey = 'wentian:' + location.pathname;
+function changeSession() {
+  askSession = Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join('');
+  try { sessionStorage.setItem(sessionKey,askSession); } catch {}
+}
+function openAsk() {
+  if (askLoaded) return;
+  askLoaded = true;
+  try { askSession = sessionStorage.getItem(sessionKey); } catch {}
+  if (!askSession) changeSession();
+  queryAsk({});
+}
+function setAsking(busy) {
+  askBusy = busy;
+  $('askSend').disabled = $('askSpan').disabled = $('newChat').disabled = busy;
+  $('askSend').textContent = busy ? '分析中…' : askTurns.length ? '追问' : '提问';
+}
+function actionText(c) {
+  return Object.hasOwn(gestures,c.tool) ? gestures[c.tool][0] : '操作';
+}
+function drawAsk(data) {
+  askTurns = data.turns || [];
+  if (data.span) $('askSpan').value = String(data.span);
+  $('askWelcome').hidden = !!(askTurns.length || data.pending);
+  $('askMessages').innerHTML = askTurns.map((t,i)=>{
+    const range = [...$('askSpan').options].find(o=>Number(o.value)===t.span)?.textContent || '';
+    const links = t.clips.map((c,j)=>`<button class="citation" data-turn="${i}" data-clip="${j}">▶ ${fmtTime(c.ts)} · ${esc(actionText(c))}${c.phase==='before'?'前':'后'}</button>`).join('');
+    return `<div class="question">${esc(t.question)}</div>
+      <div class="answer"><div class="between"><b class="moduleName">问天</b><small>${range} · ${streamTime.format(t.at*1000)}</small></div>
+      <p>${esc(t.answer)}</p>${links || '<small>本轮没有可核对的画面引用</small>'}</div>`;
+  }).join('') + (data.pending ? `<div class="question">${esc(data.pending)}</div><div class="answer"><b id="askProgress"></b><br><small>可以切换到其他标签，分析会继续。</small></div>` : '');
+  $('askThread').scrollTop = $('askThread').scrollHeight;
+}
+async function queryAsk(payload, polling=false) {
+  clearTimeout(askTimer);
+  setAsking(true);
+  $('askError').textContent = '';
+  try {
+    const response = await fetch('/api/wentian',{method:'POST', headers:{'Content-Type':'application/json','X-Wentian':'1'},
+      body:JSON.stringify({session:askSession,...payload})});
+    const data = await response.json();
+    if (!response.ok) throw Error(data.error || '请求失败');
+    if (payload.reset) changeSession();
+    if (payload.question || payload.reset) $('askInput').value='';
+    if (!polling || !data.pending) drawAsk(data);
+    if (data.error) {
+      $('askError').textContent = data.error;
+      if (!$('askInput').value) $('askInput').value = data.retry || '';
+    }
+    if (data.pending) {
+      $('askProgress').textContent = data.waiting ? '天机正在巡检，结束后自动分析…' : '正在核对操作记录和画面…';
+      askTimer = setTimeout(()=>queryAsk({},true),1800);
+      return;
+    }
+  } catch (err) {
+    $('askError').textContent = '问天暂不可用。'+err.message;
+    if (polling) {
+      askTimer = setTimeout(()=>queryAsk({},true),5000);
+      return;
+    }
+  }
+  setAsking(false);
+}
+$('askWelcome').onclick = e=>{
+  if (e.target.tagName==='BUTTON') {
+    $('askInput').value = e.target.textContent;
+    $('askInput').focus();
+  }
+};
+$('newChat').onclick = ()=>queryAsk({reset:true});
+$('askForm').onsubmit = e=>{
+  e.preventDefault();
+  const question = $('askInput').value.trim();
+  if (!question || askBusy) return;
+  queryAsk({question,span:Number($('askSpan').value)});
+};
+$('askInput').onkeydown = e=>{
+  if (e.key==='Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    $('askForm').requestSubmit();
+  }
+};
+let proofTurn, proofIndex, proofTimer;
+function showProof(i, side, play=false) {
+  clearTimeout(proofTimer);
+  const clips = askTurns[proofTurn].clips;
+  const clip = clips[i];
+  if (!clip) return;
+  proofIndex = i;
+  side = side || clip.phase;
+  $('proofTitle').textContent = streamTime.format(clip.ts*1000)+' · '+actionText(clip)+' · 北京时间';
+  $('proofPrev').disabled = !i;
+  $('proofNext').disabled = i===clips.length-1;
+  $('proofBefore').disabled = !clip.pair.before;
+  $('proofAfter').disabled = !clip.pair.after;
+  $('proofPlay').disabled = !clip.pair.before || !clip.pair.after;
+  $('proofBefore').classList.toggle('active',side==='before');
+  $('proofAfter').classList.toggle('active',side==='after');
+  const img = $('proofImage');
+  img.hidden = true;
+  $('proofInfo').textContent = '读取画面…';
+  img.onload = ()=>{
+    img.hidden = false;
+    $('proofInfo').textContent = '证据 '+(i+1)+' / '+clips.length+' · '+(side==='before'?'操作前':'操作后');
+    if (play && $('evidence').open) proofTimer = setTimeout(()=>showProof(i,'after'),1200);
+  };
+  img.onerror = ()=>{ $('proofInfo').textContent='画面已过期或不可用'; };
+  img.src = '/api/wentian/frame/'+clip.pair[side];
+  if (!$('evidence').open) $('evidence').showModal();
+}
+$('askMessages').onclick = e=>{
+  const btn = e.target.closest('button[data-turn]');
+  if (!btn) return;
+  proofTurn = +btn.dataset.turn;
+  showProof(+btn.dataset.clip);
+};
+$('proofPrev').onclick = ()=>showProof(proofIndex-1);
+$('proofNext').onclick = ()=>showProof(proofIndex+1);
+$('proofBefore').onclick = ()=>showProof(proofIndex,'before');
+$('proofAfter').onclick = ()=>showProof(proofIndex,'after');
+$('proofPlay').onclick = ()=>showProof(proofIndex,'before',true);
+$('evidence').onclose = ()=>{ clearTimeout(proofTimer); $('proofImage').removeAttribute('src'); };
 tick();
 setInterval(tick, 1000);
 </script>

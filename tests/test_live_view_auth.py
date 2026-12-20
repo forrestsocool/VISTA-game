@@ -378,7 +378,7 @@ class LiveViewAuthTests(unittest.TestCase):
     def test_all_console_routes_require_credentials(self) -> None:
         self.enable_auth()
         for path in ("/", "/api/state?poll=1", "/api/trend", "/api/command", "/live.jpg", "/stream.mjpg",
-                     "/latest.png", "/api/frame/test"):
+                     "/latest.png", "/api/frame/test", "/api/wentian/frame/" + "a"*32):
             with self.subTest(route=path):
                 status, headers, body = self.request("GET", path)
                 self.assertEqual(status, 401)
@@ -387,6 +387,7 @@ class LiveViewAuthTests(unittest.TestCase):
                 self.assertEqual(body, b"")
         # A command must be rejected before it can reach the control store.
         self.assertEqual(self.request("POST", "/api/command", body='{"action":"stop"}')[0], 401)
+        self.assertEqual(self.request("POST", "/api/wentian", body="{}")[0], 401)
         self.handler.state.controls.append.assert_not_called()
         self.handler.state.snapshot.assert_not_called()
         self.handler.state.latest_image.assert_not_called()
