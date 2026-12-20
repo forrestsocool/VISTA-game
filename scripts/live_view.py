@@ -1802,6 +1802,12 @@ INDEX_HTML = r'''<!doctype html>
     .type[data-kind="系统"],.type[data-kind="已取消"] { color:var(--muted); background:#f0f3f8; }
     .type[data-kind="已完成"] { color:var(--ok); background:#e6f8f0; }
     .type[data-kind="受阻"] { color:var(--warn); background:#fff1da; }
+    .type[data-kind="阶段目标"] { color:#7042bd; background:#f1ebff; }
+    .type[data-kind="临时指令"] { color:#126577; background:#e6f6fa; }
+    .orderTags { display:inline-flex; gap:5px; align-items:center; }
+    @container(max-width:490px) {
+      .orderTags { flex-direction:column; align-items:stretch; text-align:center; gap:3px; }
+    }
     #commands h2:not(:first-child) { margin-top:16px; }
     #commands small { display:block; }
     #pane-docs.active { display:grid; grid-template-columns:128px minmax(0,1fr); align-items:start; }
@@ -1901,6 +1907,8 @@ INDEX_HTML = r'''<!doctype html>
   <div class="between"><h2 id="versionTitle">系统版本与更新日志</h2><form method="dialog"><button class="ghost">关闭</button></form></div>
   <small>按代码更新时间排列 · 北京时间</small>
   <!-- Newest version first. Keep the time and a short user-facing summary together. -->
+  <article><b>v26.12.20.7</b><time>2026-12-20 13:53</time>
+    <p>进行中和已结束的记录分别标注「临时指令」或「阶段目标」，同时显示处理状态。</p></article>
   <article><b>v26.12.20.6</b><time>2026-12-20 13:45</time>
     <p>顶部徽标明确显示 AI 是否在操作。自动暂停时展示已确认的暂停原因。</p></article>
   <article><b>v26.12.20.5</b><time>2026-12-20 13:16</time>
@@ -2920,7 +2928,9 @@ function renderCommands(commands, directives) {
   const record = d => {
     const active = d.status==='active';
     const evidence = d.evidence || (active ? d.injected_count ? '已带入 '+d.injected_count+' 次决策，尚未确认完成' : '已收到，等待处理' : '');
-    return `<div class="logRow">${badge(status[d.status]||'未知')}<div>${esc(d.text)}
+    const focus = d.id.startsWith('focus-');
+    const text = focus ? d.text.replace(/^阶段目标：/, '') : d.text;
+    return `<div class="logRow"><span class="orderTags">${badge(focus?'阶段目标':'临时指令')}${badge(status[d.status]||'未知')}</span><div>${esc(text)}
       <small>${d.updated_at?streamTime.format(d.updated_at*1000):''}　${esc(evidence)}</small></div>
       ${active?'<button class="link" data-cancel="'+esc(d.id)+'">取消</button>':''}</div>`;
   };
