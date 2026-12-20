@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 from collections import Counter, deque
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -39,7 +39,8 @@ from vista.core.user_directives import UserDirectiveLedger  # noqa: E402
 ACTION_TOOLS = frozenset(
     {"tap", "long_press", "long_press_drag", "tap_sequence", "swipe", "key", "text", "wait", "reload"}
 )
-MAX_RECENT_ACTIONS = 8
+BEIJING = timezone(timedelta(hours=8))
+MAX_RECENT_ACTIONS = 16
 MAX_TIMELINE_ITEMS = 120
 MAX_UPDATE_EVENTS = 160
 VIEWER_IDLE_TIMEOUT_SECONDS = 10.0
@@ -654,7 +655,7 @@ class RunState:
         if not isinstance(observations, list):
             return
         for obs in observations:
-            if not isinstance(obs, dict):
+            if not isinstance(obs, dict) or obs.get("kind") not in (None, "current"):
                 continue
             views = obs.get("views")
             if not isinstance(views, list):
@@ -732,7 +733,7 @@ class RunState:
                         "status": "running",
                         "success": None,
                         "text": "",
-                        "timestamp": time.time(),
+                        "timestamp": raw_ts if isinstance(raw_ts, (int, float)) else None,
                     }
                     self._inflight_actions[call_id] = record
                     self._recent_actions.append(record)
@@ -924,7 +925,7 @@ class RunState:
                     {
                         "file": path.name,
                         "ts": round(mtime, 1),
-                        "time_label": datetime.fromtimestamp(mtime).strftime("%H:%M:%S") if mtime else "",
+                        "time_label": datetime.fromtimestamp(mtime, BEIJING).strftime("%H:%M:%S") if mtime else "",
                         "model": data.get("model") or "",
                         "harness": data.get("harness") or usage.get("harness") or "api",
                         "latency_s": usage.get("latency_s"),
@@ -991,7 +992,7 @@ class RunState:
                 c_compacts = sum(1 for u in updates if u["kind"] == "compact" and t0 <= u["ts"] <= t1)
                 series.append(
                     {
-                        "label": datetime.fromtimestamp(t1).strftime("%H:%M") if t1 > 1_000_000 else f"#{chunk[-1]['decision']}",
+                        "label": datetime.fromtimestamp(t1, BEIJING).strftime("%H:%M") if t1 > 1_000_000 else f"#{chunk[-1]['decision']}",
                         "range": f"#{chunk[0]['decision']}–#{chunk[-1]['decision']}",
                         "steps": w["steps"],
                         "change_rate": w["change_rate"],
@@ -1078,7 +1079,7 @@ class RunState:
             evolution_feed.append(
                 {
                     "ts": ts_val,
-                    "time_label": datetime.fromtimestamp(ts_val).strftime("%H:%M:%S") if ts_val > 1_000_000 else f"#{u.get('decision', 0)}",
+                    "time_label": datetime.fromtimestamp(ts_val, BEIJING).strftime("%H:%M:%S") if ts_val > 1_000_000 else f"#{u.get('decision', 0)}",
                     "kind": u["kind"],
                     "label": u["label"],
                     "detail": u["detail"],
@@ -1565,73 +1566,92 @@ INDEX_HTML = r'''<!doctype html>
   <title>VISTA 智能托管控制台</title>
   <style>
     :root {
-      color-scheme: dark;
-      --bg:#0a0f15; --panel:#111923; --panel2:#16202c; --panel3:#1c2938;
-      --line:#243447; --line2:#2f445c; --text:#e6edf3; --muted:#8ba0b6;
-      --accent:#38bdf8; --accent2:#0284c7; --thought:#bae6fd; --action:#fbbf24;
-      --ok:#34d399; --warn:#f59e0b; --err:#f87171; --tap:#fb7185; --purple:#a78bfa;
+      color-scheme: light;
+      --bg:#f2f6fb; --panel:#ffffff; --panel2:#f4f7fb; --panel3:#eaf2ff;
+      --line:#dce4ee; --line2:#bdcde0; --text:#192d48; --muted:#53667e;
+      --accent:#1d61cc; --accent2:#1d61cc; --thought:#205598; --action:#975000;
+      --ok:#04765b; --warn:#975000; --err:#c13251; --tap:#c13251; --purple:#7042bd;
     }
     * { box-sizing:border-box; }
     body { margin:0; background:var(--bg); color:var(--text); font:13.5px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
-    header { position:sticky; top:0; z-index:10; display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:9px 16px; background:rgba(10,15,21,.96); border-bottom:1px solid var(--line); backdrop-filter:blur(8px); }
+    header { position:sticky; top:0; z-index:10; display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:9px 16px; background:rgba(255,255,255,.97); border-bottom:1px solid var(--line); backdrop-filter:blur(8px); }
     header h1 { margin:0 4px 0 0; font-size:16px; font-weight:700; letter-spacing:.02em; display:flex; align-items:center; gap:7px; }
     .dot { width:8px; height:8px; border-radius:50%; background:var(--ok); box-shadow:0 0 8px var(--ok); }
     .pill { padding:3px 10px; border:1px solid var(--line); border-radius:999px; color:var(--muted); font-size:12px; max-width:34vw; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; background:var(--panel); }
-    .pill.running { color:var(--accent); border-color:#1e4e68; background:#0d2231; }
-    .pill.completed { color:var(--ok); border-color:#1f5742; }
-    .pill.failed { color:var(--err); border-color:#682828; }
-    .pill.live { color:#6ee7b7; border-color:#1f5f43; background:#0d281d; }
-    .pill.verdict-optimizing { color:#6ee7b7; border-color:#1f6346; background:#0e2a1e; }
-    .pill.verdict-steady, .pill.verdict-warming { color:#93c5fd; border-color:#1e4770; background:#0f2136; }
-    .pill.verdict-watch { color:#fcd34d; border-color:#6b4e16; background:#2b200b; }
-    .pill.verdict-degrading { color:#fca5a5; border-color:#782828; background:#311113; }
+    .pill.running { color:var(--accent); border-color:#b3cff5; background:#eaf2ff; }
+    .pill.completed { color:var(--ok); border-color:#a9decc; }
+    .pill.failed { color:var(--err); border-color:#efb3bd; }
+    .pill.live { color:#04765b; border-color:#a9decc; background:#e7f8f1; }
+    .pill.verdict-optimizing { color:#04765b; border-color:#a9decc; background:#e7f8f1; }
+    .pill.verdict-steady, .pill.verdict-warming { color:#205598; border-color:#b3cff5; background:#eaf2ff; }
+    .pill.verdict-watch { color:#975000; border-color:#edd29c; background:#fff4dd; }
+    .pill.verdict-degrading { color:#c13251; border-color:#efb3bd; background:#fff0f2; }
     .spacer { flex:1; }
 
     main { display:grid; grid-template-columns:minmax(360px, 48%) minmax(420px, 1fr); gap:12px; padding:12px; height:calc(100vh - 54px); }
     .panel { min-height:0; background:var(--panel); border:1px solid var(--line); border-radius:12px; overflow:hidden; display:flex; flex-direction:column; }
-    .panelHead { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 12px; border-bottom:1px solid var(--line); background:#0e151e; }
+    .panelHead { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 12px; border-bottom:1px solid var(--line); background:#ffffff; }
     .panelHead h2 { margin:0; font-size:12px; font-weight:600; letter-spacing:.06em; color:var(--muted); }
     .headRight { display:flex; gap:6px; align-items:center; font-size:11.5px; color:var(--muted); }
 
     /* Left screen pane */
-    #actionBar { display:flex; align-items:center; gap:10px; padding:8px 12px; background:#0e1620; border-bottom:1px solid var(--line); min-height:38px; }
-    .actionBadge { padding:3px 9px; border-radius:6px; font-weight:700; font-size:11.5px; letter-spacing:.04em; background:#233244; color:var(--action); white-space:nowrap; }
-    .actionBadge.running { background:#4b2d0a; color:#ffd166; animation:pulseBadge 1.1s ease-in-out infinite; }
-    .actionBadge.tap { background:#4c1727; color:#ff758f; }
-    .actionBadge.long_press, .actionBadge.long_press_drag { background:#4f2a10; color:#ffb703; }
-    .actionBadge.swipe { background:#183a4a; color:#38bdf8; }
-    .actionBadge.text, .actionBadge.key { background:#2b234d; color:#c8b6ff; }
-    .actionBadge.wait { background:#232c36; color:#9eb2c7; }
+    #actionBar { display:flex; align-items:center; gap:10px; padding:8px 12px; background:#ffffff; border-bottom:1px solid var(--line); min-height:38px; }
+    .actionBadge { padding:3px 9px; border-radius:6px; font-weight:700; font-size:11.5px; letter-spacing:.04em; background:#f4f7fb; color:var(--action); white-space:nowrap; }
+    .actionBadge.running { background:#fff4dd; color:#975000; animation:pulseBadge 1.1s ease-in-out infinite; }
+    .actionBadge.tap { background:#fff0f2; color:#c13251; }
+    .actionBadge.long_press, .actionBadge.long_press_drag { background:#fff4dd; color:#975000; }
+    .actionBadge.swipe { background:#eaf2ff; color:#1d61cc; }
+    .actionBadge.text, .actionBadge.key { background:#f2edff; color:#7042bd; }
+    .actionBadge.wait { background:#f4f7fb; color:#53667e; }
     .actionDetail { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12px; color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
     .actionMeta { font-size:11px; color:var(--muted); white-space:nowrap; }
     @keyframes pulseBadge { 0%,100% { opacity:1; } 50% { opacity:.55; } }
-    #screenWrap { position:relative; flex:1; min-height:0; display:flex; align-items:center; justify-content:center; padding:10px; background:#06090d; overflow:hidden; }
-    #stage:not([hidden]) { position:relative; display:inline-flex; max-width:100%; max-height:100%; align-items:center; justify-content:center; }
-    #stream { display:block; max-width:100%; max-height:calc(100vh - 210px); width:auto; height:auto; border-radius:6px; background:#000; box-shadow:0 8px 28px rgba(0,0,0,.55); }
-    #overlay { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; overflow:visible; }
-    #actionHud { position:absolute; left:50%; bottom:16px; transform:translateX(-50%); padding:6px 14px; border-radius:999px; background:rgba(10,15,21,.88); border:1.5px solid var(--action); color:#fff; font-weight:600; font-size:12.5px; box-shadow:0 6px 20px rgba(0,0,0,.6); pointer-events:none; backdrop-filter:blur(6px); white-space:nowrap; max-width:92%; overflow:hidden; text-overflow:ellipsis; }
-    #recentStrip { display:flex; gap:6px; padding:7px 10px; overflow-x:auto; border-top:1px solid var(--line); background:#0d141c; }
-    .chip { padding:3px 8px; border-radius:6px; font-size:11px; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; background:#16202c; border:1px solid var(--line); color:var(--muted); white-space:nowrap; }
-    .chip.latest { color:#fff; border-color:var(--tap); background:#311621; }
-    .chip.failed { border-color:var(--err); color:var(--err); }
-    .tapPulse { transform-box:fill-box; transform-origin:center; animation:tapRipple 1.4s ease-out infinite; }
-    @keyframes tapRipple { 0% { transform:scale(.75); opacity:.95; } 100% { transform:scale(2.1); opacity:0; } }
+    #screenWrap { position:relative; flex:1; min-height:0; display:flex; align-items:center; justify-content:center; padding:10px; background:#e6edf5; overflow:hidden; }
+    #screenWrap { container-type:size; }
+    #stage:not([hidden]) { position:relative; max-width:100%; display:flex; }
+    #stream { display:block; max-width:100%; max-height:100cqh; width:auto; height:auto; border-radius:6px; box-shadow:0 3px 12px #1a334326; }
+    #overlay { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; filter:drop-shadow(0 1px 2px #11203399); }
+    #frameTime { position:absolute; top:5px; left:50%; transform:translateX(-50%); padding:2px 7px; color:white; background:#152642bd; font:11px/1.5 system-ui; font-variant-numeric:tabular-nums; border-radius:5px; white-space:nowrap; pointer-events:none; }
+    .panel { box-shadow:0 2px 8px #2a486508; }
+    .stripTitle { padding:9px 12px 0; font-weight:650; display:flex; align-items:center; justify-content:space-between; }
+    .stripTitle small { color:var(--muted); font-weight:400; }
+    #recentStrip { display:flex; gap:8px; padding:8px 12px 12px; overflow-x:auto; flex-shrink:0; scrollbar-width:thin; }
+    #recentStrip .chip { flex:0 0 138px; min-width:0; padding:8px 10px; border-radius:9px; background:var(--panel2); border:1px solid var(--line); white-space:normal; }
+    #recentStrip .chip:first-child { border-color:#98bbf8; background:#f1f6ff; }
+    .chip>div { display:flex; align-items:center; justify-content:space-between; color:var(--muted); font-size:11px; font-variant-numeric:tabular-nums; }
+    .chip small { font-size:11px; }
+    .chip.failed small:last-child { color:var(--err); }
+    .summary { display:block; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin:4px 0; }
+    .gesture,.actionBadge { display:inline-flex; align-items:center; gap:5px; font-weight:650; font-size:12px; }
+    .gesture { color:var(--accent); }
+    .tap .gesture,.tap_sequence .gesture { color:var(--tap); }
+    .wait .gesture { color:var(--muted); }
+    .long_press .gesture,.long_press_drag .gesture { color:var(--action); }
+    .key .gesture,.text .gesture { color:var(--purple); }
+    .holdRing { stroke-dasharray:100; animation:hold 1s ease-out; }
+    @keyframes hold { from { stroke-dashoffset:100; } }
+    @keyframes pressStep { from { opacity:0; } to { opacity:1; } }
+    .dynamicToolCall summary { cursor:pointer; color:var(--muted); font-size:12px; }
+    .tapPulse { transform-box:fill-box; transform-origin:center; animation:tapRipple 1s ease-out 2; }
+    @keyframes tapRipple { from { transform:scale(.75); opacity:.95; } to { transform:scale(2.1); opacity:0; } }
+    @media(max-width:980px) { #screenWrap { container-type:normal; } #stream { max-height:62vh; } }
+    @media(max-width:600px) { header { position:static; } .panelHead { flex-wrap:wrap; } #resolution { display:none; } #actionMeta { max-width:35%; overflow:hidden; text-overflow:ellipsis; } }
 
     /* Right workspace tabs */
     #right { display:flex; flex-direction:column; }
-    .mainTabs { display:flex; gap:4px; padding:7px 10px; background:#0d141c; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+    .mainTabs { display:flex; gap:4px; padding:7px 10px; background:#ffffff; border-bottom:1px solid var(--line); flex-wrap:wrap; }
     .tabBtn { background:transparent; color:var(--muted); border:1px solid transparent; border-radius:8px; padding:5px 11px; font-size:12.5px; font-weight:600; cursor:pointer; display:inline-flex; align-items:center; gap:6px; transition:all .14s; }
     .tabBtn:hover { color:var(--text); background:var(--panel2); }
-    .tabBtn.active { color:#fff; background:var(--panel3); border-color:var(--line2); box-shadow:inset 0 -2px 0 var(--accent); }
-    .tabCount { font-size:10.5px; padding:1px 6px; border-radius:999px; background:#233346; color:#9cc5e8; font-weight:600; }
+    .tabBtn.active { color:var(--text); background:var(--panel3); border-color:var(--line2); box-shadow:inset 0 -2px 0 var(--accent); }
+    .tabCount { font-size:10.5px; padding:1px 6px; border-radius:999px; background:#f4f7fb; color:#205598; font-weight:600; }
     .tabPane { flex:1; min-height:0; overflow:auto; padding:12px; display:none; }
     .tabPane.active { display:block; }
 
     /* Analytics & Evolution Tab */
     .verdictBox { padding:11px 13px; border-radius:10px; border:1px solid var(--line2); background:var(--panel2); margin-bottom:11px; }
-    .verdictBox.optimizing { border-color:#1f6346; background:linear-gradient(135deg,#0d261c,#14202c); }
-    .verdictBox.watch { border-color:#705116; background:linear-gradient(135deg,#281e0b,#14202c); }
-    .verdictBox.degrading { border-color:#782828; background:linear-gradient(135deg,#2e1215,#14202c); }
+    .verdictBox.optimizing { border-color:#a9decc; background:linear-gradient(135deg,#e7f8f1,#f4f7fb); }
+    .verdictBox.watch { border-color:#edd29c; background:linear-gradient(135deg,#fff4dd,#f4f7fb); }
+    .verdictBox.degrading { border-color:#efb3bd; background:linear-gradient(135deg,#fff0f2,#f4f7fb); }
     .verdictTitle { font-weight:700; font-size:13.5px; margin-bottom:4px; display:flex; align-items:center; justify-content:space-between; gap:8px; }
     .verdictReasons { margin:0; padding-left:18px; color:var(--muted); font-size:12px; }
     .kpiGrid { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:8px; margin-bottom:12px; }
@@ -1640,9 +1660,9 @@ INDEX_HTML = r'''<!doctype html>
     .kpiVal { font-size:18px; font-weight:700; margin:3px 0 2px; font-variant-numeric:tabular-nums; }
     .kpiSub { font-size:11px; color:var(--muted); display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
     .delta { font-size:11px; font-weight:600; padding:1px 5px; border-radius:4px; }
-    .delta.good { color:#6ee7b7; background:#0e2e21; }
-    .delta.bad { color:#fca5a5; background:#361518; }
-    .delta.flat { color:var(--muted); background:#1c2735; }
+    .delta.good { color:#04765b; background:#e7f8f1; }
+    .delta.bad { color:#c13251; background:#fff0f2; }
+    .delta.flat { color:var(--muted); background:#f4f7fb; }
 
     .chartCard { background:var(--panel2); border:1px solid var(--line); border-radius:10px; padding:10px 12px; margin-bottom:12px; }
     .chartHead { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px; }
@@ -1660,41 +1680,41 @@ INDEX_HTML = r'''<!doctype html>
     .evoItem.compact { border-left-color:#64748b; }
     .evoHead { display:flex; justify-content:space-between; gap:8px; font-size:11.5px; font-weight:600; margin-bottom:3px; }
     .evoTime { color:var(--muted); font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:11px; font-weight:400; }
-    .evoDetail { font-size:12px; color:#cbd5e1; white-space:pre-wrap; overflow-wrap:anywhere; }
+    .evoDetail { font-size:12px; color:#344863; white-space:pre-wrap; overflow-wrap:anywhere; }
     .evoList { margin:5px 0 0; padding-left:18px; font-size:11.5px; color:var(--muted); }
 
     /* Documents Tab */
     .docSubTabs { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:10px; padding-bottom:8px; border-bottom:1px solid var(--line); }
     .subBtn { background:var(--panel2); color:var(--muted); border:1px solid var(--line); border-radius:7px; padding:5px 10px; font-size:12px; cursor:pointer; font-weight:600; }
-    .subBtn.active { color:#fff; border-color:var(--accent); background:#112a3d; }
+    .subBtn.active { color:var(--text); border-color:var(--accent); background:#eaf2ff; }
     .noticeBanner { padding:9px 12px; border-radius:9px; font-size:12px; margin-bottom:10px; line-height:1.5; }
-    .noticeBanner.amber { background:#271d0b; border:1px solid #6e4f16; color:#fde68a; }
-    .noticeBanner.blue { background:#0e2235; border:1px solid #1e4d78; color:#bae6fd; }
+    .noticeBanner.amber { background:#fff4dd; border:1px solid #edd29c; color:#975000; }
+    .noticeBanner.blue { background:#eaf2ff; border:1px solid #b3cff5; color:#205598; }
     .docToolbar { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px; font-size:11.5px; color:var(--muted); }
-    .mdBody { background:#0c1219; border:1px solid var(--line); border-radius:10px; padding:13px 15px; overflow:auto; font-size:13px; line-height:1.65; color:#dbe6f0; }
-    .mdBody h1, .mdBody h2, .mdBody h3 { color:#fff; margin:14px 0 6px; line-height:1.35; }
+    .mdBody { background:#f4f7fb; border:1px solid var(--line); border-radius:10px; padding:13px 15px; overflow:auto; font-size:13px; line-height:1.65; color:#344863; }
+    .mdBody h1, .mdBody h2, .mdBody h3 { color:var(--text); margin:14px 0 6px; line-height:1.35; }
     .mdBody h1 { font-size:16px; border-bottom:1px solid var(--line); padding-bottom:5px; margin-top:2px; }
-    .mdBody h2 { font-size:14.5px; color:#7dd3fc; }
-    .mdBody h3 { font-size:13.5px; color:#fcd34d; }
+    .mdBody h2 { font-size:14.5px; color:#1d61cc; }
+    .mdBody h3 { font-size:13.5px; color:#975000; }
     .mdBody p { margin:6px 0; }
     .mdBody ul, .mdBody ol { margin:5px 0 8px; padding-left:20px; }
     .mdBody li { margin:3px 0; }
-    .mdBody code { background:#192534; padding:1px 5px; border-radius:4px; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12px; color:#fde68a; }
-    .mdBody strong { color:#fff; }
-    .rawPre { background:#0c1219; border:1px solid var(--line); border-radius:10px; padding:12px; white-space:pre-wrap; overflow-wrap:anywhere; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12px; color:#cbd5e1; margin:0; }
+    .mdBody code { background:#f4f7fb; padding:1px 5px; border-radius:4px; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12px; color:#975000; }
+    .mdBody strong { color:var(--text); }
+    .rawPre { background:#f4f7fb; border:1px solid var(--line); border-radius:10px; padding:12px; white-space:pre-wrap; overflow-wrap:anywhere; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12px; color:#344863; margin:0; }
 
-    .pbEditor { width:100%; min-height:280px; resize:vertical; background:#0b1017; color:var(--text); border:1px solid var(--line2); border-radius:10px; padding:12px; font:13px/1.6 ui-monospace,SFMono-Regular,Consolas,"Microsoft YaHei",monospace; outline:none; }
+    .pbEditor { width:100%; min-height:280px; resize:vertical; background:#ffffff; color:var(--text); border:1px solid var(--line2); border-radius:10px; padding:12px; font:13px/1.6 ui-monospace,SFMono-Regular,Consolas,"Microsoft YaHei",monospace; outline:none; }
     .pbEditor:focus { border-color:var(--accent); box-shadow:0 0 0 2px rgba(56,189,248,.16); }
     .btnRow { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:9px; }
 
     .todoCard { background:var(--panel2); border:1px solid var(--line); border-radius:9px; padding:9px 11px; margin-bottom:7px; }
     .todoHead { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:4px; font-size:12px; }
     .statusTag { padding:2px 7px; border-radius:999px; font-size:11px; font-weight:700; }
-    .statusTag.verified { background:#0e3324; color:#6ee7b7; }
-    .statusTag.open, .statusTag.in_progress { background:#112b42; color:#7dd3fc; }
-    .statusTag.deferred { background:#33250c; color:#fcd34d; }
-    .statusTag.blocked { background:#381518; color:#fca5a5; }
-    .statusTag.superseded { background:#1e2631; color:#94a3b8; }
+    .statusTag.verified { background:#e7f8f1; color:#04765b; }
+    .statusTag.open, .statusTag.in_progress { background:#eaf2ff; color:#1d61cc; }
+    .statusTag.deferred { background:#fff4dd; color:#975000; }
+    .statusTag.blocked { background:#fff0f2; color:#c13251; }
+    .statusTag.superseded { background:#f4f7fb; color:#53667e; }
 
     /* Timeline items */
     .item { margin:0 0 9px; padding:9px 11px; background:var(--panel2); border:1px solid var(--line); border-radius:9px; }
@@ -1707,13 +1727,13 @@ INDEX_HTML = r'''<!doctype html>
     .empty { color:var(--muted); padding:22px; text-align:center; font-size:12.5px; }
 
     /* Safe Pure-UI Transient Control Bar */
-    #controlDock { border-top:1px solid var(--line); padding:10px 12px; background:#0d141d; }
+    #controlDock { border-top:1px solid var(--line); padding:10px 12px; background:#ffffff; }
     .modeBar { display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap; margin-bottom:8px; }
     .modeGroup { display:flex; gap:5px; flex-wrap:wrap; }
     .modePill { background:var(--panel2); color:var(--muted); border:1px solid var(--line); border-radius:7px; padding:4px 10px; font-size:12px; font-weight:600; cursor:pointer; }
-    .modePill.active { color:#fff; background:#123047; border-color:var(--accent); }
-    .focusStrip { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 10px; border-radius:7px; background:#102538; border:1px solid #1e4b6e; font-size:11.5px; color:#bae6fd; margin-bottom:7px; }
-    #composerInput { width:100%; min-height:42px; max-height:120px; resize:vertical; background:#090e14; color:var(--text); border:1px solid var(--line2); border-radius:8px; padding:8px 10px; font:inherit; outline:none; }
+    .modePill.active { color:var(--text); background:#eaf2ff; border-color:var(--accent); }
+    .focusStrip { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 10px; border-radius:7px; background:#eaf2ff; border:1px solid #b3cff5; font-size:11.5px; color:#205598; margin-bottom:7px; }
+    #composerInput { width:100%; min-height:42px; max-height:120px; resize:vertical; background:#f4f7fb; color:var(--text); border:1px solid var(--line2); border-radius:8px; padding:8px 10px; font:inherit; outline:none; }
     #composerInput:focus { border-color:var(--accent); box-shadow:0 0 0 2px rgba(56,189,248,.16); }
     .composerFoot { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:7px; flex-wrap:wrap; }
     .safeTag { font-size:11px; color:var(--muted); display:flex; align-items:center; gap:5px; }
@@ -1721,8 +1741,8 @@ INDEX_HTML = r'''<!doctype html>
     button.primary:hover { background:#0369a1; }
     button.secondary { background:var(--panel3); color:var(--text); border:1px solid var(--line2); border-radius:8px; padding:6px 12px; cursor:pointer; font:inherit; font-size:12px; }
     button.ghost { background:var(--panel2); border:1px solid var(--line); color:var(--muted); border-radius:7px; padding:4px 9px; font-size:11.5px; cursor:pointer; }
-    button.ghost.active { color:var(--accent); border-color:#2b6b84; }
-    button.danger { background:#3b1419; border:1px solid #7f1d1d; color:#fca5a5; border-radius:7px; padding:4px 10px; font-size:11.5px; cursor:pointer; }
+    button.ghost.active { color:var(--accent); border-color:#b3cff5; }
+    button.danger { background:#fff0f2; border:1px solid #efb3bd; color:#c13251; border-radius:7px; padding:4px 10px; font-size:11.5px; cursor:pointer; }
     button.danger.confirming { background:#b91c1c; color:#fff; font-weight:700; }
     button:disabled { opacity:.45; cursor:default; }
     #toast { font-size:11.5px; color:var(--ok); min-height:17px; margin-top:4px; }
@@ -1730,7 +1750,7 @@ INDEX_HTML = r'''<!doctype html>
 
     @media (max-width: 980px) {
       main { grid-template-columns:1fr; height:auto; }
-      #screenWrap { min-height:300px; }
+      #screenWrap { flex:auto; min-height:180px; }
       .tabPane { max-height:62vh; }
       .kpiGrid { grid-template-columns:repeat(2, minmax(0, 1fr)); }
     }
@@ -1753,14 +1773,14 @@ INDEX_HTML = r'''<!doctype html>
   <!-- Left: Real-time game stream & overlay -->
   <section class="panel">
     <div class="panelHead">
-      <h2>实时云手机画面 &amp; 动作轨迹</h2>
+      <h2>System 1 · 云手机直播</h2>
       <div class="headRight">
         <span id="resolution"></span>
         <button id="toggleOverlay" class="ghost active" type="button">轨迹标注: 开</button>
       </div>
     </div>
     <div id="actionBar">
-      <span id="actionBadge" class="actionBadge">IDLE</span>
+      <span id="actionBadge" class="actionBadge">待命</span>
       <span id="actionDetail" class="actionDetail">等待模型操作…</span>
       <span id="actionMeta" class="actionMeta"></span>
     </div>
@@ -1769,9 +1789,10 @@ INDEX_HTML = r'''<!doctype html>
       <div id="stage" hidden>
         <img id="stream" alt="VISTA screen">
         <svg id="overlay" preserveAspectRatio="none"></svg>
-        <div id="actionHud" hidden></div>
+        <time id="frameTime"></time>
       </div>
     </div>
+    <div class="stripTitle">操作轨迹<small>北京时间 · 最新在左</small></div>
     <div id="recentStrip"><span class="chip">暂无操作记录</span></div>
   </section>
 
@@ -1830,10 +1851,10 @@ INDEX_HTML = r'''<!doctype html>
         <div class="chartHead">
           <span class="chartTitle">行为质量随时间演进（观察优化/劣化趋势与系统更新锚点）</span>
           <div class="legend">
-            <span><i class="swatch" style="background:#34d399"></i>有效推进%</span>
-            <span><i class="swatch" style="background:#fb7185"></i>重复点击%</span>
-            <span><i class="swatch" style="background:#94a3b8"></i>空等%</span>
-            <span><i class="swatch" style="background:#a78bfa;border-radius:50%"></i>S2巡检 / 知识更新</span>
+            <span><i class="swatch" style="background:#04765b"></i>有效推进%</span>
+            <span><i class="swatch" style="background:#c13251"></i>重复点击%</span>
+            <span><i class="swatch" style="background:#53667e"></i>空等%</span>
+            <span><i class="swatch" style="background:#7042bd;border-radius:50%"></i>S2巡检 / 知识更新</span>
           </div>
         </div>
         <svg id="qualityChart" class="chartSvg" viewBox="0 0 620 145"></svg>
@@ -1843,8 +1864,8 @@ INDEX_HTML = r'''<!doctype html>
         <div class="chartHead">
           <span class="chartTitle">单步响应耗时 (秒) &amp; 连续无变化峰值</span>
           <div class="legend">
-            <span><i class="swatch" style="background:#38bdf8"></i>平均单步耗时(s)</span>
-            <span><i class="swatch" style="background:#f59e0b"></i>窗口最大连卡步数</span>
+            <span><i class="swatch" style="background:#1d61cc"></i>平均单步耗时(s)</span>
+            <span><i class="swatch" style="background:#975000"></i>窗口最大连卡步数</span>
           </div>
         </div>
         <svg id="latencyChart" class="chartSvg" viewBox="0 0 620 125"></svg>
@@ -1941,7 +1962,7 @@ INDEX_HTML = r'''<!doctype html>
 
     <!-- Tab 3: Live Thought & Action Stream -->
     <div id="pane-stream" class="tabPane">
-      <div class="secTitle" style="position:sticky;top:0;background:#0d141d;z-index:1"><span>北京时间</span><time id="streamClock"></time></div>
+      <div class="secTitle" style="position:sticky;top:0;background:#ffffff;z-index:1"><span>北京时间</span><time id="streamClock"></time></div>
       <div id="timeline"><div class="empty">等待模型事件…</div></div>
       <div class="secTitle"><span>近期控制台交互记录</span></div>
       <div id="commands"><div class="empty">暂无人工交互记录</div></div>
@@ -1995,7 +2016,7 @@ function esc(value) {
 
 function fmtTime(epochSec) {
   if (!epochSec) return '—';
-  return new Date(epochSec * 1000).toLocaleTimeString();
+  return clockTime.format(epochSec * 1000);
 }
 
 function renderMarkdown(md) {
@@ -2224,130 +2245,115 @@ $('toggleOverlay').addEventListener('click', () => {
   renderOverlay(latestActions);
 });
 
-function formatAction(action) {
-  const tool = action.tool || '';
-  const a = action.arguments || {};
-  if (tool === 'tap') return `TAP (${a.x}, ${a.y})${a.duration_ms ? ` · ${a.duration_ms}ms` : ''}`;
-  if (tool === 'long_press') return `LONG_PRESS (${a.x}, ${a.y}) · ${a.duration_ms ?? 900}ms`;
-  if (tool === 'long_press_drag') return `HOLD_DRAG (${a.x1},${a.y1}) ${a.hold_ms ?? 500}ms → (${a.x2},${a.y2})`;
-  if (tool === 'swipe') return `SWIPE (${a.x1},${a.y1}) → (${a.x2},${a.y2})`;
-  if (tool === 'key') return `KEY ${a.key || ''}`;
-  if (tool === 'text') return `TEXT "${a.text || ''}"${a.press_enter ? ' ↵' : ''}`;
-  if (tool === 'wait') return `WAIT ${a.ms ?? 1000}ms`;
-  return `${tool.toUpperCase()} ${JSON.stringify(a)}`;
+const gestures = {
+  tap: ['点击', 'M10 9a5 5 0 1 1 7 0 M12 17V7a1.5 1.5 0 0 1 3 0v6l5 1v4l-2 4h-7l-5-7 2-1 4 3'],
+  long_press: ['长按', 'M12 2a10 10 0 1 1-8 4 M12 7v5l4 2'],
+  tap_sequence: ['连点', 'M8 6a6 6 0 1 0 .1 12A6 6 0 0 0 8 6 M16 6a6 6 0 1 1 0 12 M6 12h4 M8 10v4'],
+  swipe: ['滑动', 'M3 12h18m-6-6 6 6-6 6'],
+  long_press_drag: ['长按拖动', 'M9 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0 M10 12h11m-5-5 5 5-5 5'],
+  key: ['按键', 'M2 5h20v14H2z M6 10h1m4 0h1m4 0h1M8 15h8'],
+  text: ['输入', 'M4 8V4h16v4M12 4v16m-4 0h8'],
+  wait: ['等待', 'M12 2a10 10 0 1 1-.01 0 M9 9v6m6-6v6'],
+  reload: ['刷新', 'M20 10a8 8 0 1 0-2 8 M20 4v6h-6']
+};
+function gestureIcon(act) {
+  const a = act.arguments || {};
+  const angle = ['swipe','long_press_drag'].includes(act.tool)
+    ? Math.atan2(a.y2-a.y1,a.x2-a.x1)*180/Math.PI : 0;
+  return `<svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path transform="rotate(${angle || 0} 12 12)" d="${gestures[act.tool][1]}"/></svg>`;
 }
-
-function renderActionBar(actions, state) {
-  const badge = $('actionBadge');
-  const detail = $('actionDetail');
-  const meta = $('actionMeta');
-  const strip = $('recentStrip');
-  if (!actions || !actions.length) {
-    badge.textContent = 'IDLE';
-    badge.className = 'actionBadge';
-    detail.textContent = '等待模型操作…';
-    meta.textContent = '';
-    strip.innerHTML = '<span class="chip">暂无操作记录</span>';
-    return;
+function formatAction({tool, arguments:a}) {
+  const seconds = ms => Number((Number(ms)/1000).toFixed(2)) + ' 秒';
+  const pos = (x,y) => '(' + x + ', ' + y + ')';
+  const direction = ['向右','右下','向下','左下','向左','左上','向上','右上'][
+    (Math.round(Math.atan2(a.y2-a.y1,a.x2-a.x1)*4/Math.PI)+8)%8];
+  switch(tool) {
+    case 'tap': return [a.topic, pos(a.x,a.y)].filter(Boolean).join(' · ');
+    case 'long_press': return seconds(a.duration_ms ?? 900) + ' · ' + pos(a.x,a.y);
+    case 'tap_sequence': return (a.steps || []).length + ' 次';
+    case 'long_press_drag':
+    case 'swipe': return (tool === 'swipe' ? '' : seconds(a.hold_ms ?? 500) + ' · ') +
+      direction + ' ' + pos(a.x1,a.y1) + ' → ' + pos(a.x2,a.y2);
+    case 'key': return ({Back:'返回',Home:'主页',Enter:'确认'})[a.key] || a.key;
+    case 'text': return (a.text || '').length + ' 个字符' + (a.press_enter ? ' · 回车' : '');
+    case 'wait': return '请求 ' + seconds(a.ms ?? 1000);
+    case 'reload': return '重新加载画面';
+    default: return tool;
   }
-  const cur = actions[actions.length - 1];
-  const isRunning = cur.status === 'running';
-  badge.textContent = `#${cur.seq} ${(cur.tool || '').toUpperCase()}${isRunning ? ' · 执行中' : ''}`;
-  badge.className = `actionBadge ${cur.tool || ''} ${isRunning ? 'running' : ''}`;
-  detail.textContent = formatAction(cur);
-  const parts = [];
-  if (cur.status === 'completed') parts.push(cur.success === false ? '✗ 失败' : '✓ 完成');
-  if (state.no_change_streak >= 2) parts.push(`⚠ 连续${state.no_change_streak}步无变化`);
-  meta.textContent = parts.join(' · ');
-
-  strip.innerHTML = actions.slice(-6).reverse().map((act, idx) => {
-    const cls = ['chip', idx === 0 ? 'latest' : '', act.success === false ? 'failed' : ''].filter(Boolean).join(' ');
-    return `<span class="${cls}">#${act.seq} ${esc(formatAction(act))}</span>`;
-  }).join('');
 }
 
+let actionSignature = '';
+function renderActionBar(actions, state) {
+  const cur = actions.at(-1);
+  if (!cur) return;
+  const signature = [cur.call_id, cur.status, state.no_change_streak].join('/');
+  if (signature === actionSignature) return;
+  actionSignature = signature;
+  const badge = $('actionBadge');
+  badge.className = 'actionBadge ' + cur.tool;
+  badge.innerHTML = gestureIcon(cur) + gestures[cur.tool][0];
+  $('actionDetail').textContent = formatAction(cur);
+  $('actionDetail').title = $('actionDetail').textContent;
+  const status = cur.status === 'running' ? '执行中' : cur.success === false ? '未执行' : '完成';
+  $('actionMeta').textContent = '#' + cur.seq + ' · ' + status +
+    (state.no_change_streak >= 2 ? ' · 连续' + state.no_change_streak + '步无变化' : '');
+  $('recentStrip').innerHTML = actions.slice().reverse().map(act =>
+    `<div class="chip ${act.tool} ${act.success === false ? 'failed' : ''}" title="${esc(formatAction(act))}">
+       <div><span class="gesture">${gestureIcon(act)}${gestures[act.tool][0]}</span><small>#${act.seq}</small></div>
+       <span class="summary">${esc(formatAction(act))}</span>
+       <div><time>${fmtTime(act.timestamp)}</time><small>${act.success === false ? '未执行' : act.status === 'running' ? '执行中' : '完成'}</small></div>
+     </div>`).join('');
+}
+
+let drawnAction = '';
 function renderOverlay(actions) {
   const svg = $('overlay');
-  const hud = $('actionHud');
-  if (!showOverlay || !actions || !actions.length) {
-    svg.innerHTML = '';
-    hud.hidden = true;
+  const act = actions.at(-1);
+  if (!showOverlay || !act || act.success === false || act.tool === 'wait' ||
+      !act.timestamp || Date.now()/1000 - act.timestamp > 3) {
+    drawnAction = '';
+    svg.replaceChildren();
     return;
   }
-  const latest = actions[actions.length - 1];
-  const w = latest.width || screenSize.width || 1280;
-  const h = latest.height || screenSize.height || 720;
-  svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
-
-  const parts = [
-    `<defs>
-      <marker id="arrowHead" markerWidth="10" markerHeight="10" refX="7" refY="3.5" orient="auto">
-        <polygon points="0 0, 8 3.5, 0 7" fill="#38bdf8"></polygon>
-      </marker>
-      <filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
-        <feGaussianBlur stdDeviation="2.5" result="blur"></feGaussianBlur>
-        <feMerge><feMergeNode in="blur"></feMergeNode><feMergeNode in="SourceGraphic"></feMergeNode></feMerge>
-      </filter>
-    </defs>`
-  ];
-
-  const history = actions.slice(-4, -1);
-  let prevPt = null;
-  for (let i = 0; i < history.length; i++) {
-    const act = history[i];
-    const a = act.arguments || {};
-    const opacity = 0.28 + i * 0.14;
-    if ((act.tool === 'tap' || act.tool === 'long_press') && typeof a.x === 'number' && typeof a.y === 'number') {
-      const sx = a.x * (w / (act.width || w));
-      const sy = a.y * (h / (act.height || h));
-      if (prevPt) {
-        parts.push(`<line x1="${prevPt[0]}" y1="${prevPt[1]}" x2="${sx}" y2="${sy}" stroke="#fbbf24" stroke-opacity="${opacity * 0.7}" stroke-width="1.5" stroke-dasharray="4 4"></line>`);
-      }
-      parts.push(`<circle cx="${sx}" cy="${sy}" r="8" fill="rgba(251,191,36,0.18)" stroke="#fbbf24" stroke-opacity="${opacity}" stroke-width="1.5"></circle>`);
-      parts.push(`<text x="${sx + 10}" y="${sy - 6}" fill="#fbbf24" fill-opacity="${opacity}" font-size="11" font-family="monospace">#${act.seq}</text>`);
-      prevPt = [sx, sy];
-    }
+  if (drawnAction === act.call_id) return;
+  drawnAction = act.call_id;
+  const {width:w, height:h, arguments:a, tool} = act;
+  svg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
+  const size = Math.min(w,h)/600;
+  const parts = [];
+  function point(x,y,hold=false,number='') {
+    if (![x,y].every(Number.isFinite)) return;
+    const tone = hold ? '#ffbd38' : '#ff4268';
+    parts.push(`<g transform="translate(${x} ${y}) scale(${size})">
+      <circle class="tapPulse" r="19" fill="none" stroke="${tone}" stroke-width="4"/>
+      <circle r="15" fill="${tone}" stroke="white" stroke-width="3"/>
+      ${hold ? '<circle class="holdRing" r="24" pathLength="100" transform="rotate(-90)" fill="none" stroke="#ffbd38" stroke-width="5"/>' : ''}
+      ${number ? '<text y="6" text-anchor="middle" fill="white" font-size="18" font-weight="700">'+number+'</text>' :
+         '<circle r="5" fill="white"/>'}</g>`);
   }
-
-  const a = latest.arguments || {};
-  const isRunning = latest.status === 'running';
-  if ((latest.tool === 'tap' || latest.tool === 'long_press') && typeof a.x === 'number' && typeof a.y === 'number') {
-    const x = a.x;
-    const y = a.y;
-    const isLong = latest.tool === 'long_press';
-    const color = isRunning ? '#fbbf24' : (isLong ? '#ffb703' : '#fb7185');
-    if (prevPt) {
-      parts.push(`<line x1="${prevPt[0]}" y1="${prevPt[1]}" x2="${x}" y2="${y}" stroke="${color}" stroke-opacity="0.55" stroke-width="2" stroke-dasharray="5 4"></line>`);
-    }
-    parts.push(`<circle class="tapPulse" cx="${x}" cy="${y}" r="${isLong ? 22 : 18}" fill="none" stroke="${color}" stroke-width="3"></circle>`);
-    parts.push(`<circle cx="${x}" cy="${y}" r="${isLong ? 17 : 14}" fill="${isLong ? 'rgba(255,183,3,0.24)' : 'rgba(251,113,133,0.22)'}" stroke="${color}" stroke-width="2.5" filter="url(#glow)"></circle>`);
-    parts.push(`<line x1="${x - 20}" y1="${y}" x2="${x - 7}" y2="${y}" stroke="#fff" stroke-width="2"></line>`);
-    parts.push(`<line x1="${x + 7}" y1="${y}" x2="${x + 20}" y2="${y}" stroke="#fff" stroke-width="2"></line>`);
-    parts.push(`<line x1="${x}" y1="${y - 20}" x2="${x}" y2="${y - 7}" stroke="#fff" stroke-width="2"></line>`);
-    parts.push(`<line x1="${x}" y1="${y + 7}" x2="${x}" y2="${y + 20}" stroke="#fff" stroke-width="2"></line>`);
-    parts.push(`<circle cx="${x}" cy="${y}" r="3.5" fill="#fff"></circle>`);
-    const label = isLong ? `#${latest.seq} HOLD (${x},${y}) ${a.duration_ms ?? 900}ms` : `#${latest.seq} TAP (${x},${y})`;
-    const boxW = Math.max(106, label.length * 7.4 + 14);
-    const lx = x + 18 + boxW > w ? Math.max(4, x - 18 - boxW) : x + 18;
-    const ly = y - 28 < 4 ? Math.min(h - 24, y + 12) : y - 28;
-    parts.push(`<rect x="${lx}" y="${ly}" width="${boxW}" height="22" rx="5" fill="rgba(10,15,21,0.9)" stroke="${color}" stroke-width="1.5"></rect>`);
-    parts.push(`<text x="${lx + 7}" y="${ly + 15}" fill="#fff" font-size="12" font-weight="700" font-family="monospace">${esc(label)}</text>`);
-    hud.hidden = true;
-  } else if ((latest.tool === 'swipe' || latest.tool === 'long_press_drag') && typeof a.x1 === 'number' && typeof a.y1 === 'number' && typeof a.x2 === 'number' && typeof a.y2 === 'number') {
-    const isHoldDrag = latest.tool === 'long_press_drag';
-    parts.push(`<line x1="${a.x1}" y1="${a.y1}" x2="${a.x2}" y2="${a.y2}" stroke="${isHoldDrag ? '#ffb703' : '#38bdf8'}" stroke-width="4" marker-end="url(#arrowHead)" filter="url(#glow)"></line>`);
-    if (isHoldDrag) {
-      parts.push(`<circle class="tapPulse" cx="${a.x1}" cy="${a.y1}" r="18" fill="none" stroke="#ffb703" stroke-width="2.5"></circle>`);
-    }
-    parts.push(`<circle cx="${a.x1}" cy="${a.y1}" r="${isHoldDrag ? 10 : 7}" fill="${isHoldDrag ? 'rgba(255,183,3,0.4)' : '#fbbf24'}" stroke="#fff" stroke-width="2"></circle>`);
-    parts.push(`<circle cx="${a.x2}" cy="${a.y2}" r="9" fill="rgba(56,189,248,0.35)" stroke="#38bdf8" stroke-width="2.5"></circle>`);
-    hud.textContent = `#${latest.seq} ${formatAction(latest)}`;
-    hud.hidden = false;
-  } else {
-    hud.textContent = `#${latest.seq} ${formatAction(latest)}${isRunning ? ' · 执行中' : ''}`;
-    hud.hidden = false;
+  if (tool === 'tap' || tool === 'long_press') point(a.x,a.y,tool === 'long_press');
+  if (tool === 'tap_sequence' && Array.isArray(a.steps)) {
+    a.steps.forEach((s,i) => {
+      if (!s) return;
+      parts.push(`<g style="animation:pressStep .3s ${i*.32}s backwards">`);
+      point(s.x,s.y,false,i+1);
+      parts.push('</g>');
+    });
+  }
+  if (['swipe','long_press_drag'].includes(tool) && [a.x1,a.y1,a.x2,a.y2].every(Number.isFinite)) {
+    const dx = a.x2-a.x1, dy = a.y2-a.y1;
+    const len = Math.hypot(dx,dy)/size;
+    const angle = Math.atan2(dy,dx)*180/Math.PI;
+    parts.push(`<g transform="translate(${a.x1} ${a.y1}) rotate(${angle}) scale(${size})">
+      <path d="M0 0H${len}" stroke="white" stroke-width="9"/>
+      <path d="M0 0H${len}" stroke="#009eee" stroke-width="5"/>
+      <path d="M-18 -12L0 0 -18 12" transform="translate(${len} 0)" fill="none" stroke="#00caff" stroke-width="7" stroke-linejoin="round"/>
+      <circle r="8" fill="white" stroke="#007abb" stroke-width="3"><animate attributeName="cx" from="0" to="${len}" dur="1s" repeatCount="2"/></circle></g>`);
+    point(a.x1,a.y1,tool === 'long_press_drag');
   }
   svg.innerHTML = parts.join('');
+  const ring = svg.querySelector('.holdRing');
+  if (ring) ring.style.animationDuration = Math.min(2500, Number(a.hold_ms ?? a.duration_ms ?? 900)) + 'ms';
 }
 
 /* SVG Trend Charts & Analytics */
@@ -2370,7 +2376,7 @@ function setDeltaBadge(el, val, higherIsBetter, suffix = '%') {
 function renderQualityChart(series) {
   const svg = $('qualityChart');
   if (!series || !series.length) {
-    svg.innerHTML = '<text x="310" y="76" text-anchor="middle" fill="#8ba0b6" font-size="12">等待产生步骤数据后绘制趋势曲线…</text>';
+    svg.innerHTML = '<text x="310" y="76" text-anchor="middle" fill="#53667e" font-size="12">等待产生步骤数据后绘制趋势曲线…</text>';
     return;
   }
   const W = 620, H = 145, padL = 34, padR = 14, padT = 18, padB = 24;
@@ -2382,7 +2388,7 @@ function renderQualityChart(series) {
   for (const g of [0, 50, 100]) {
     const y = yAt(g);
     out.push(`<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#223142" stroke-dasharray="${g === 50 ? '3 3' : ''}" stroke-width="1"></line>`);
-    out.push(`<text x="${padL - 6}" y="${y + 4}" text-anchor="end" fill="#6f859c" font-size="10">${g}%</text>`);
+    out.push(`<text x="${padL - 6}" y="${y + 4}" text-anchor="end" fill="#53667e" font-size="10">${g}%</text>`);
   }
 
   const drawLine = (key, color, width = 2.2) => {
@@ -2395,21 +2401,21 @@ function renderQualityChart(series) {
     });
   };
 
-  drawLine('wait_rate', '#94a3b8', 1.6);
-  drawLine('dup_tap_rate', '#fb7185', 2.0);
-  drawLine('change_rate', '#34d399', 2.4);
+  drawLine('wait_rate', '#53667e', 1.6);
+  drawLine('dup_tap_rate', '#c13251', 2.0);
+  drawLine('change_rate', '#04765b', 2.4);
 
   const labelStep = Math.max(1, Math.ceil(series.length / 7));
   series.forEach((s, i) => {
     const x = xAt(i);
     if (i % labelStep === 0 || i === series.length - 1) {
-      out.push(`<text x="${x.toFixed(1)}" y="${H - 6}" text-anchor="middle" fill="#7c93ab" font-size="10">${esc(s.label)}</text>`);
+      out.push(`<text x="${x.toFixed(1)}" y="${H - 6}" text-anchor="middle" fill="#53667e" font-size="10">${esc(s.label)}</text>`);
     }
     if (s.audits > 0 || s.updates > 0) {
       const tag = s.audits > 0 ? `S2×${s.audits}` : `更新`;
-      out.push(`<line x1="${x.toFixed(1)}" y1="${padT}" x2="${x.toFixed(1)}" y2="${padT + plotH}" stroke="#a78bfa" stroke-opacity="0.35" stroke-dasharray="2 3"></line>`);
-      out.push(`<circle cx="${x.toFixed(1)}" cy="${padT - 6}" r="4.5" fill="#a78bfa"><title>${esc(s.label)} 触发战略巡检 ${s.audits} 次 / 知识更新 ${s.updates} 次</title></circle>`);
-      out.push(`<text x="${x.toFixed(1)}" y="${padT - 11}" text-anchor="middle" fill="#c4b5fd" font-size="9">${esc(tag)}</text>`);
+      out.push(`<line x1="${x.toFixed(1)}" y1="${padT}" x2="${x.toFixed(1)}" y2="${padT + plotH}" stroke="#7042bd" stroke-opacity="0.35" stroke-dasharray="2 3"></line>`);
+      out.push(`<circle cx="${x.toFixed(1)}" cy="${padT - 6}" r="4.5" fill="#7042bd"><title>${esc(s.label)} 触发战略巡检 ${s.audits} 次 / 知识更新 ${s.updates} 次</title></circle>`);
+      out.push(`<text x="${x.toFixed(1)}" y="${padT - 11}" text-anchor="middle" fill="#7042bd" font-size="9">${esc(tag)}</text>`);
     }
   });
   svg.innerHTML = out.join('');
@@ -2418,7 +2424,7 @@ function renderQualityChart(series) {
 function renderLatencyChart(series) {
   const svg = $('latencyChart');
   if (!series || !series.length) {
-    svg.innerHTML = '<text x="310" y="66" text-anchor="middle" fill="#8ba0b6" font-size="12">等待耗时数据…</text>';
+    svg.innerHTML = '<text x="310" y="66" text-anchor="middle" fill="#53667e" font-size="12">等待耗时数据…</text>';
     return;
   }
   const W = 620, H = 125, padL = 34, padR = 26, padT = 14, padB = 22;
@@ -2433,7 +2439,7 @@ function renderLatencyChart(series) {
     const y = padT + plotH - frac * plotH;
     const val = (frac * maxLat).toFixed(0);
     out.push(`<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#223142" stroke-width="1"></line>`);
-    out.push(`<text x="${padL - 5}" y="${y + 4}" text-anchor="end" fill="#6f859c" font-size="10">${val}s</text>`);
+    out.push(`<text x="${padL - 5}" y="${y + 4}" text-anchor="end" fill="#53667e" font-size="10">${val}s</text>`);
   }
 
   const streakPts = [];
@@ -2442,22 +2448,22 @@ function renderLatencyChart(series) {
     const cx = padL + (i + 0.5) * slotW;
     const bh = Math.max(2, ((s.avg_latency_s || 0) / maxLat) * plotH);
     const by = padT + plotH - bh;
-    out.push(`<rect x="${(cx - barW / 2).toFixed(1)}" y="${by.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="3" fill="#0284c7" fill-opacity="0.72"><title>${esc(s.label)}: 均耗时 ${s.avg_latency_s}s · ${s.steps}步</title></rect>`);
+    out.push(`<rect x="${(cx - barW / 2).toFixed(1)}" y="${by.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="3" fill="#1d61cc" fill-opacity="0.72"><title>${esc(s.label)}: 均耗时 ${s.avg_latency_s}s · ${s.steps}步</title></rect>`);
     const sy = padT + plotH - ((s.max_streak || 0) / maxStreak) * plotH;
     streakPts.push(`${cx.toFixed(1)},${sy.toFixed(1)}`);
     if (i % labelStep === 0 || i === series.length - 1) {
-      out.push(`<text x="${cx.toFixed(1)}" y="${H - 5}" text-anchor="middle" fill="#7c93ab" font-size="10">${esc(s.label)}</text>`);
+      out.push(`<text x="${cx.toFixed(1)}" y="${H - 5}" text-anchor="middle" fill="#53667e" font-size="10">${esc(s.label)}</text>`);
     }
   });
   if (streakPts.length > 1) {
-    out.push(`<polyline fill="none" stroke="#f59e0b" stroke-width="2" points="${streakPts.join(' ')}"></polyline>`);
+    out.push(`<polyline fill="none" stroke="#975000" stroke-width="2" points="${streakPts.join(' ')}"></polyline>`);
   }
   series.forEach((s, i) => {
     const cx = padL + (i + 0.5) * slotW;
     const sy = padT + plotH - ((s.max_streak || 0) / maxStreak) * plotH;
-    out.push(`<circle cx="${cx.toFixed(1)}" cy="${sy.toFixed(1)}" r="2.8" fill="#f59e0b"><title>${esc(s.label)}: 最大连续无变化 ${s.max_streak} 步</title></circle>`);
+    out.push(`<circle cx="${cx.toFixed(1)}" cy="${sy.toFixed(1)}" r="2.8" fill="#975000"><title>${esc(s.label)}: 最大连续无变化 ${s.max_streak} 步</title></circle>`);
   });
-  out.push(`<text x="${W - 4}" y="${padT + 8}" text-anchor="end" fill="#f59e0b" font-size="9.5">连卡≤${maxStreak}</text>`);
+  out.push(`<text x="${W - 4}" y="${padT + 8}" text-anchor="end" fill="#975000" font-size="9.5">连卡≤${maxStreak}</text>`);
   svg.innerHTML = out.join('');
 }
 
@@ -2573,7 +2579,7 @@ function renderDocuments(state) {
     };
     $('todosBody').innerHTML = todos.map((t) => {
       const st = t.status || 'open';
-      const ev = t.evidence ? `<div style="margin-top:5px;font-size:11.5px;color:#93c5fd;">回执证据：${esc(t.evidence)}</div>` : '';
+      const ev = t.evidence ? `<div style="margin-top:5px;font-size:11.5px;color:#205598;">回执证据：${esc(t.evidence)}</div>` : '';
       const def = t.defer_count ? ` · 延期 ${t.defer_count}/${t.max_defers ?? 3}` : '';
       return `<div class="todoCard">
         <div class="todoHead">
@@ -2594,12 +2600,17 @@ function renderDocuments(state) {
   if (fg) $('activeFocusText').textContent = `🎯 当前暂态阶段侧重：${fg}`;
 }
 
+const clockTime = new Intl.DateTimeFormat('zh-CN', {
+  timeZone:'Asia/Shanghai', hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23'
+});
 const streamTime = new Intl.DateTimeFormat('zh-CN', {
   timeZone:'Asia/Shanghai', month:'2-digit', day:'2-digit',
   hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23'
 });
 function updateStreamClock() {
   $('streamClock').textContent = streamTime.format(Date.now());
+  const when = liveMode === 'live' ? (latestState?.live?.updated * 1000 || Date.now()) : lastArtifactImage / 1e6;
+  $('frameTime').textContent = when ? '北京时间 ' + clockTime.format(when) : '';
 }
 updateStreamClock();
 setInterval(updateStreamClock, 1000);
@@ -2614,6 +2625,12 @@ function renderTimeline(items) {
     const ts = item.logged_at || item.segment_time;
     const stamp = ts ? `<time title="${item.logged_at ? '事件记录时间' : '历史日志段修改时间，非精确动作时间'}">${item.logged_at ? '' : '约 '}${streamTime.format(ts * 1000)}</time> ` : '';
     if (item.kind === 'dynamicToolCall') {
+      if (Object.hasOwn(gestures, item.tool) && item.arguments && typeof item.arguments === 'object') {
+        const outcome = item.success === false ? '未执行' : item.status === 'completed' ? '完成' : '执行中';
+        return `<article class="item dynamicToolCall ${item.tool}"><div class="meta"><span>${stamp}System 1</span><span>${outcome}</span></div>
+          <div class="gesture">${gestureIcon(item)}${gestures[item.tool][0]}</div> ${esc(formatAction(item))}
+          <details><summary>操作参数</summary><div class="tool">${esc(JSON.stringify(item.arguments))}</div></details></article>`;
+      }
       const args = item.arguments == null ? '' : ' ' + JSON.stringify(item.arguments);
       const status = item.status ? ` · ${item.status}` : '';
       const success = item.success === false ? ' · failed' : '';
@@ -2630,25 +2647,25 @@ function renderCommands(commands, directives = []) {
   const activeDirs = (directives || []).filter((d) => d.status === 'active');
   const recentDirs = (directives || []).slice(-10).reverse();
   const statusMap = {
-    active: ['进行中', '#f59e0b'],
-    verified: ['已完成', '#22c55e'],
+    active: ['进行中', '#975000'],
+    verified: ['已完成', '#04765b'],
     blocked: ['受阻', '#ef4444'],
     cancelled: ['已取消', '#64748b'],
   };
   let html = '';
   if (recentDirs.length) {
-    html += `<div style="margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid #243447;">`
+    html += `<div style="margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid #dce4ee;">`
       + `<div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;margin-bottom:4px;">`
-      + `<b style="color:#f59e0b;">持久用户指令（活跃 ${activeDirs.length}）</b>`
+      + `<b style="color:#975000;">持久用户指令（活跃 ${activeDirs.length}）</b>`
       + (activeDirs.length ? `<button type="button" onclick="cancelUserDirective('')" style="font-size:11px;padding:2px 6px;">全部取消</button>` : '')
       + `</div>`
       + recentDirs.map((d) => {
-        const [stLabel, stColor] = statusMap[d.status] || [d.status || '未知', '#94a3b8'];
-        const ev = d.evidence ? `<div style="font-size:11px;color:#94a3b8;margin-top:2px;">回执：${esc(String(d.evidence).slice(0, 140))}</div>` : '';
+        const [stLabel, stColor] = statusMap[d.status] || [d.status || '未知', '#53667e'];
+        const ev = d.evidence ? `<div style="font-size:11px;color:#53667e;margin-top:2px;">回执：${esc(String(d.evidence).slice(0, 140))}</div>` : '';
         const cancelBtn = d.status === 'active'
           ? ` <button type="button" onclick="cancelUserDirective('${esc(d.id)}')" style="font-size:11px;padding:1px 5px;margin-left:4px;">取消</button>`
           : '';
-        return `<div style="font-size:12px;padding:4px 0;border-bottom:1px dashed #1e293b;">`
+        return `<div style="font-size:12px;padding:4px 0;border-bottom:1px dashed #dce4ee;">`
           + `<span style="color:${stColor};font-weight:600;">[${esc(stLabel)}]</span> `
           + `${esc(String(d.text || '').slice(0, 140))}`
           + ` <span style="font-size:11px;color:#64748b;">(注入 ${Number(d.injected_count || 0)} 次)</span>`
@@ -2670,7 +2687,7 @@ function renderCommands(commands, directives = []) {
   html += commands.slice(-25).reverse().map((c) => {
     const label = kindMap[c.kind] || c.kind || '提示';
     const preview = String(c.text || '').replace(/\s+/g, ' ').slice(0, 140);
-    return `<div style="font-size:12px;color:var(--muted);padding:4px 0;border-bottom:1px solid #182330;"><b style="color:var(--accent);">${esc(label)}</b> · ${esc(preview)}</div>`;
+    return `<div style="font-size:12px;color:var(--muted);padding:4px 0;border-bottom:1px solid #f4f7fb;"><b style="color:var(--accent);">${esc(label)}</b> · ${esc(preview)}</div>`;
   }).join('');
   el.innerHTML = html;
 }
@@ -2781,14 +2798,14 @@ async function tick() {
   try {
     const state = await (await fetch('/api/state', { cache: 'no-store' })).json();
     latestState = state;
-    $('status').textContent = state.status;
+    $('status').textContent = ({running:'运行中',waiting:'等待中',completed:'已完成',finished:'已结束',failed:'异常'})[state.status] || state.status;
     $('status').className = 'pill ' + state.status;
     const effortTag = state.effort_reason === 'no_change_streak'
       ? `${state.effort} (卡滞诊断)`
       : (state.effort || '');
     $('model').textContent = [state.model, effortTag].filter(Boolean).join(' · ') || 'model';
     $('decisions').textContent = `${state.decisions ?? 0} 步`;
-    $('updated').textContent = '实时 · ' + new Date().toLocaleTimeString();
+    $('updated').textContent = '北京时间 ' + clockTime.format(Date.now());
 
     if (state.screen_size) {
       screenSize = state.screen_size;
@@ -2840,6 +2857,7 @@ async function tick() {
     }
 
     latestActions = state.recent_actions || [];
+    updateStreamClock();
     renderActionBar(latestActions, state);
     renderOverlay(latestActions);
     renderAnalytics(state);

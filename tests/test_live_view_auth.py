@@ -17,6 +17,44 @@ from scripts import live_view
 
 
 class LiveViewAuthTests(unittest.TestCase):
+    def test_action_uses_recorded_time_and_full_screen_after_inspection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = live_view.RunState(Path(tmp), Path(tmp) / "control")
+            for kind, width in [("current", 1280), ("derived", 240)]:
+                state._apply_event({"event": "tool_result", "observation": [
+                    {"kind": kind, "views": [{"width": width, "height": 720}]}
+                ]})
+            state._apply_event({"event": "tool_started", "ts": 1700000000,
+                                "call_id": "id", "tool": "tap", "arguments": {"x": 630, "y": 321}})
+            action = state._recent_actions[-1]
+            self.assertEqual((action["width"], action["timestamp"]), (1280, 1700000000))
+
+    @unittest.skipUnless(os.getenv("VISTA_TEST_CHROME"), "requires a local Chromium executable")
+    def test_light_console_renders_all_gestures_and_beijing_clock(self):
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=os.environ["VISTA_TEST_CHROME"])
+            page = browser.new_page(timezone_id="America/New_York")
+            page.goto(f"http://127.0.0.1:{self.server.server_port}", wait_until="domcontentloaded")
+            self.assertEqual(page.evaluate("fmtTime(1700000000)"), "06:13:20")
+            self.assertEqual(page.evaluate("getComputedStyle(document.documentElement).colorScheme"), "light")
+            for tool in sorted(live_view.ACTION_TOOLS):
+                data = page.evaluate("""tool => {
+                    const a = {tool, call_id:tool, seq:1, timestamp:Date.now()/1000,
+                        width:1280, height:720, arguments:{x:40,y:90,x1:20,y1:30,x2:120,y2:60,
+                        steps:[{x:20,y:90},{x:80,y:90}],key:'Back'}};
+                    renderActionBar([a], {});
+                    renderOverlay([a]);
+                    return [document.querySelectorAll('#recentStrip svg').length,
+                        $('overlay').childElementCount, $('actionBadge').textContent];
+                }""", tool)
+                self.assertEqual(data[0], 1)
+                self.assertEqual(bool(data[1]), tool in {
+                    "tap", "tap_sequence", "long_press", "swipe", "long_press_drag"})
+                self.assertTrue(data[2])
+            browser.close()
+
     def test_timeline_preserves_event_time_and_marks_old_segments(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "segment_001.stdout.jsonl"
