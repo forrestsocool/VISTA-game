@@ -33,7 +33,8 @@ class LiveViewAuthTests(unittest.TestCase):
     def test_light_console_renders_all_gestures_and_beijing_clock(self):
         from playwright.sync_api import sync_playwright
 
-        with sync_playwright() as pw:
+        with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
+            self.handler.state = live_view.RunState(Path(tmp), Path(tmp) / "control")
             browser = pw.chromium.launch(executable_path=os.environ["VISTA_TEST_CHROME"])
             page = browser.new_page(timezone_id="America/New_York")
             page.goto(f"http://127.0.0.1:{self.server.server_port}", wait_until="domcontentloaded")
@@ -53,6 +54,94 @@ class LiveViewAuthTests(unittest.TestCase):
                 self.assertEqual(bool(data[1]), tool in {
                     "tap", "tap_sequence", "long_press", "swipe", "long_press_drag"})
                 self.assertTrue(data[2])
+            browser.close()
+
+    def test_chart_uses_recorded_time_and_leaves_missing_intervals_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = self.handler.state = live_view.RunState(root, root / "control")
+            base = 1700000100
+            self.assertEqual(state.trend(900)["points"], [])
+            for i, (offset, changed) in enumerate([(30, True), (0, None), (44, False), (-1, False)]):
+                state._apply_event(dict(event="tool_started", tool="tap", arguments={"x": 25, "y": 43},
+                                        call_id=str(i), ts=base+offset))
+                state._apply_event(dict(event="cloudphone_step", ts=base+offset,
+                                        latency_s=i+1, changed=changed))
+            state._apply_event(dict(event="cloudphone_step", latency_s=1, changed=True))
+            status, _, body = self.request("GET", f"/api/trend?span=900&end={base+45}")
+            self.assertEqual(status, 200)
+            data = json.loads(body)
+            self.assertEqual((data["interval"], len(data["points"])), (15, 60))
+            first, unknown, missing, pair = data["points"][-4:]
+            self.assertEqual(first["change_rate"], 0)
+            self.assertIsNone(unknown["change_rate"])
+            self.assertIsNone(missing)
+            self.assertEqual((pair["steps"], pair["change_rate"], pair["dup_tap_rate"],
+                              pair["avg_latency_s"]), (2, 50, 50, 2))
+            self.assertEqual(state.trend(900, base)["points"][-1], first)
+            self.assertEqual(self.request("GET", "/api/trend?span=-1")[0], 400)
+            self.assertEqual(self.request("GET", "/api/trend?end=invalid")[0], 400)
+            self.assertEqual(state._window_stats(state._step_metrics)["observed"], 4)
+            state._reset_event_state(root)
+            self.assertEqual(state.trend(900)["points"], [])
+
+    @unittest.skipUnless(os.getenv("VISTA_TEST_CHROME"), "requires a local Chromium executable")
+    def test_workspace_chart_orders_documents_and_changelog(self):
+        from playwright.sync_api import sync_playwright
+
+        with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
+            root = Path(tmp)
+            state = self.handler.state = live_view.RunState(root, root / "control")
+            for offset in (0, 3600, 3900):
+                state._apply_event(dict(event="cloudphone_step", ts=1700000100+offset,
+                                        latency_s=2, changed=False))
+            browser = pw.chromium.launch(executable_path=os.environ["VISTA_TEST_CHROME"])
+            page = browser.new_page(timezone_id="America/New_York")
+            page.set_default_timeout(4500)
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.goto(f"http://127.0.0.1:{self.server.server_port}")
+            page.wait_for_function("trend?.interval===60")
+            page.click('[data-span="900"]')
+            page.wait_for_function("trend?.interval===15")
+            page.click('[data-key="change_rate"]')
+            page.locator("#plot").press("ArrowRight")
+            self.assertIn("画面变化率", page.inner_text("#tip"))
+            self.assertIn("07:20:00", page.inner_text("#tip"))
+            page.click("#prev")
+            page.wait_for_function("trend && trend.end < trend.latest")
+            page.click("#now")
+            page.wait_for_function("trend && trend.end === trend.latest")
+            page.click("#version")
+            self.assertIn("北京时间", page.inner_text("#changes"))
+            page.keyboard.press("Escape")
+            page.click("#newOrder")
+            page.fill("#composerInput", "先整理背包")
+            page.click("#sendBtn")
+            page.wait_for_selector("#commands [data-cancel]")
+            page.click("#commands [data-cancel]")
+            page.wait_for_selector("#commands [data-kind=已取消]")
+            page.click("[data-tab=stream]")
+            self.assertNotIn("先整理背包", page.inner_text("#timeline"))
+            page.click("[data-tab=docs]")
+            page.click("#pbModeEdit")
+            page.fill("#pbTextarea", "经验一")
+            page.click("#pbReplaceBtn")
+            page.wait_for_function("$('playbookBody').textContent.includes('经验一')")
+            page.click("#pbModeAppend")
+            self.assertEqual(page.input_value("#pbTextarea"), "")
+            page.fill("#pbTextarea", "经验二")
+            page.click("#pbAppendBtn")
+            page.wait_for_function("$('playbookBody').textContent.includes('经验二')")
+            self.assertEqual(page.inner_text("#playbookBody").count("经验一"), 1)
+            for doc in ["guide", "working", "charter", "todos"]:
+                page.click(f"[data-doc={doc}]")
+                self.assertFalse(page.is_visible("#pbModeEdit"))
+                self.assertFalse(page.is_visible("#pbTextarea"))
+            page.set_viewport_size({"width": 375, "height": 810})
+            page.click("[data-tab=trends]")
+            self.assertTrue(page.evaluate("$('pane-trends').scrollWidth <= $('pane-trends').clientWidth"))
+            self.assertFalse(errors)
             browser.close()
 
     def test_timeline_preserves_event_time_and_marks_old_segments(self):
@@ -234,6 +323,11 @@ class LiveViewAuthTests(unittest.TestCase):
             page.click('[data-seq="2"]')
             page.wait_for_function("document.querySelector('#stream').naturalWidth === 101")
             self.assertIn("06:13:22", page.locator("#frameTime").inner_text())
+            self.assertTrue(page.evaluate("""() => {
+                const style = getComputedStyle($('frameTime'));
+                return style.bottom !== 'auto' && style.right !== 'auto'
+                    && style.backgroundColor.startsWith('rgba') && style.pointerEvents === 'none';
+            }"""))
             page.click('[data-seq="13"]')
             page.wait_for_function("document.querySelector('#stream').naturalWidth === 112")
             page.keyboard.press("Escape")
@@ -251,7 +345,8 @@ class LiveViewAuthTests(unittest.TestCase):
 
     def test_all_console_routes_require_credentials(self) -> None:
         self.enable_auth()
-        for path in ("/", "/api/state?poll=1", "/api/command", "/live.jpg", "/stream.mjpg", "/latest.png", "/api/frame/test"):
+        for path in ("/", "/api/state?poll=1", "/api/trend", "/api/command", "/live.jpg", "/stream.mjpg",
+                     "/latest.png", "/api/frame/test"):
             with self.subTest(route=path):
                 status, headers, body = self.request("GET", path)
                 self.assertEqual(status, 401)
