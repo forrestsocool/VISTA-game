@@ -1363,6 +1363,7 @@ class RunState:
 
 
 class Handler(BaseHTTPRequestHandler):
+    monitor: TakeoverMonitor | None = None
     state: RunState
     live: LiveCapture | None
     capture_mode: str
@@ -1405,7 +1406,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/handoff":
             token = handoff(self.state.control_dir)
-            self._send_json({"paused": token.startswith("paused")})
+            paused = token.startswith("paused")
+            stamp, reason = self.monitor.pause_detail if self.monitor else ("", "")
+            self._send_json({"paused": paused, "reason": reason if paused and stamp == token else ""})
             return
         if parsed.path == "/api/trend":
             params = parse_qs(parsed.query)
@@ -1667,6 +1670,10 @@ INDEX_HTML = r'''<!doctype html>
     .pill.completed { color:var(--ok); border-color:#a9decc; }
     .pill.failed { color:var(--err); border-color:#efb3bd; }
     .pill.live { color:#04765b; border-color:#a9decc; background:#e7f8f1; }
+    #handoffStatus { display:inline-flex; align-items:center; gap:5px; }
+    #handoffStatus.paused { color:#87430c; border-color:#f5cf93; background:#fff6e6; }
+    #handoffStatus svg { flex:none; }
+    #handoffLabel { overflow:hidden; text-overflow:ellipsis; }
     .spacer { flex:1; }
     main { display:grid; grid-template-columns:minmax(360px, 48%) minmax(420px, 1fr); gap:12px; padding:12px; height:calc(100vh - 54px); }
     .panel { min-height:0; background:var(--panel); border:1px solid var(--line); border-radius:12px; overflow:hidden; display:flex; flex-direction:column; }
@@ -1876,8 +1883,12 @@ INDEX_HTML = r'''<!doctype html>
 <body>
 <header>
   <h1><span class="dot"></span>VISTA 控制台</h1>
-  <span id="handoffStatus" role="status">读取状态中</span>
-  <span id="status" class="pill">waiting</span>
+  <span id="handoffStatus" class="pill" role="status">
+    <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+      <rect x="4" y="7" width="16" height="13" rx="4"/><path d="M12 7V3m-2 0h4M2 12v3m20-3v3M9 12v2m6-2v2M10 17h4"/>
+    </svg><span id="handoffLabel">正在确认控制状态</span>
+  </span>
+  <span id="status" class="pill" hidden></span>
   <span id="liveBadge" class="pill">artifacts</span>
   <button id="version" class="ghost" aria-haspopup="dialog">版本与更新</button>
   <span id="model" class="pill">model</span>
@@ -1890,6 +1901,8 @@ INDEX_HTML = r'''<!doctype html>
   <div class="between"><h2 id="versionTitle">系统版本与更新日志</h2><form method="dialog"><button class="ghost">关闭</button></form></div>
   <small>按代码更新时间排列 · 北京时间</small>
   <!-- Newest version first. Keep the time and a short user-facing summary together. -->
+  <article><b>v26.12.20.6</b><time>2026-12-20 13:45</time>
+    <p>顶部徽标明确显示 AI 是否在操作。自动暂停时展示已确认的暂停原因。</p></article>
   <article><b>v26.12.20.5</b><time>2026-12-20 13:16</time>
     <p>趋势图改用紧凑图例，点击对比可展开明细。阶段目标和临时指令共用一个位置，新指令自动取消旧指令。</p></article>
   <article><b>v26.12.20.4</b><time>2026-12-20 13:02</time>
@@ -2297,6 +2310,20 @@ $('clearFocusBtn').addEventListener('click', clearFocus);
 
 const handoffStatus = $('handoffStatus');
 let lastPaused;
+let pauseReason = '', handoffKnown = false, stateKnown = false;
+function renderHandoff() {
+  const running = latestState?.status === 'running';
+  const active = stateKnown && handoffKnown && running && !lastPaused;
+  const paused = handoffKnown && lastPaused;
+  const reason = {'other client':'其他客户端占用','player unavailable':'播放器不可用'}[pauseReason];
+  const label = paused ? 'AI 已暂停' + (reason ? ' · '+reason : '')
+    : active ? 'AI 自动操作中' : stateKnown && !running ? 'AI 未运行' : '控制状态未知';
+  if ($('handoffLabel').textContent !== label) $('handoffLabel').textContent = label;
+  handoffStatus.className = 'pill' + (active ? ' running' : paused ? ' paused' : '');
+  handoffStatus.title = paused ? label+'。每 5 分钟检查，画面恢复后自动继续。'
+    : active ? '当前由 AI 控制云手机，包括操作之间的等待时间。' : label;
+  $('status').hidden = !stateKnown || running;
+}
 let handoffVersion = 0;
 async function updateHandoff() {
   const version = ++handoffVersion;
@@ -2304,14 +2331,16 @@ async function updateHandoff() {
     const data = await (await fetch('/api/handoff', {cache:'no-store'})).json();
     if (version !== handoffVersion) return;
     if (typeof data.paused !== 'boolean') throw Error('无法确认状态');
-    handoffStatus.textContent = data.paused ? '自动暂停 · 每5分钟检查，画面稳定后恢复' : '自动接管中';
+    pauseReason = data.reason || '';
+    handoffKnown = true;
     if (lastPaused !== undefined && lastPaused !== data.paused && liveMode === 'live') {
       if (liveFps > 2) startMjpegStream();
       else refreshLiveFrame();
     }
     lastPaused = data.paused;
+    renderHandoff();
   } catch (e) {
-    if (version === handoffVersion) handoffStatus.textContent = '状态未知';
+    if (version === handoffVersion) { handoffKnown = false; renderHandoff(); }
   }
 }
 updateHandoff();
@@ -3055,6 +3084,8 @@ async function tick() {
   try {
     const state = await (await fetch('/api/state', { cache: 'no-store' })).json();
     latestState = state;
+    stateKnown = !!state.status;
+    renderHandoff();
     $('status').textContent = ({running:'运行中',waiting:'等待中',completed:'已完成',finished:'已结束',failed:'异常'})[state.status] || state.status;
     $('status').className = 'pill ' + state.status;
     const effortTag = state.effort_reason === 'no_change_streak'
@@ -3076,6 +3107,8 @@ async function tick() {
     if (!replay) renderOverlay(latestActions);
     renderWorkspace(state);
   } catch (error) {
+    stateKnown = false;
+    renderHandoff();
     $('updated').textContent = '连接中断';
   }
 }
@@ -3190,6 +3223,7 @@ def main() -> int:
     pad_id = args.page_url_match.removeprefix("padId=")
     if live and args.pad_name.lower() == "m3" and args.page_url_match.startswith("padId=") and pad_id.isdigit():
         monitor = TakeoverMonitor(control_dir, pad_id, confirm_stream=live.confirm_stream)
+        Handler.monitor = monitor
         threading.Thread(target=monitor.run, args=(args.cdp_url,), daemon=True).start()
     print(
         f"VISTA Live Console running on http://{args.host}:{args.port} "

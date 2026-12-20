@@ -42,6 +42,7 @@ class TakeoverMonitor:
         self.next_check = 0.0
         self.token = None
         self.last_sample = None
+        self.pause_detail = ("", "")
 
     def observe(self, token, sample, now):
         if sample == "busy":
@@ -56,7 +57,8 @@ class TakeoverMonitor:
             self.last_sample = sample
             self.lost_since = None
             return
-        set_paused(self.directory, True, expected=token)
+        if set_paused(self.directory, True, expected=token):
+            self.pause_detail = (handoff(self.directory), reason)
         print(f"[m3] auto pause: {reason}", flush=True)
 
     def check_due(self, token, now):

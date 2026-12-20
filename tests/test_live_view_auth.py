@@ -249,6 +249,7 @@ class LiveViewAuthTests(unittest.TestCase):
             root = Path(tmp)
             self.handler.state = live_view.RunState(root, root / "control")
             visuals = root / "artifacts/context/visuals"
+            (root / "transport").mkdir(exist_ok=True)
             visuals.mkdir(parents=True)
             Image.new("RGB", (80, 40)).save(visuals / "old.png")
             browser = pw.chromium.launch(executable_path=os.environ["VISTA_TEST_CHROME"])
@@ -263,14 +264,15 @@ class LiveViewAuthTests(unittest.TestCase):
             from vista.benchmarks.cloudphone.liveness import set_paused
             control = root / "control"
             self.assertEqual(page.locator("#pauseBtn").count(), 0)
-            page.wait_for_selector('#handoffStatus:has-text("自动接管中")')
+            page.wait_for_selector('#handoffStatus.running:has-text("AI 自动操作中")')
+            self.assertFalse(page.is_visible("#status"))
             for action in ("pause", "resume"):
                 response = page.request.post(f"http://127.0.0.1:{self.server.server_port}/api/command",
                                              data={"action": action})
                 self.assertEqual(response.status, 400)
                 previous = page.locator("#stream").evaluate("img => img.currentSrc")
                 set_paused(control, action == "pause", expected=live_view.handoff(control))
-                label = "自动暂停" if action == "pause" else "自动接管中"
+                label = "AI 已暂停" if action == "pause" else "AI 自动操作中"
                 page.wait_for_selector(f'#handoffStatus:has-text("{label}")')
                 page.wait_for_function("""previous => {
                     const img = document.querySelector('#stream');
