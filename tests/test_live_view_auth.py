@@ -102,6 +102,13 @@ class LiveViewAuthTests(unittest.TestCase):
             page.on("pageerror", lambda e: errors.append(str(e)))
             page.goto(f"http://127.0.0.1:{self.server.server_port}")
             page.wait_for_function("trend?.interval===60")
+            self.assertIn("天衍 TIANVISTA", page.title())
+            page.click("#brand")
+            self.assertEqual(page.locator("#modules dt").all_text_contents(),
+                             ["天眼", "神行", "天机", "藏经", "玄武", "分身"])
+            page.wait_for_function("$('brandMark').naturalWidth > 0")
+            self.assertTrue(page.locator("#brandIcon").get_attribute("href").startswith("data:image/svg+xml"))
+            page.keyboard.press("Escape")
             self.assertLess(page.locator(".trendBlock").bounding_box()["height"], 245)
             self.assertFalse(page.is_visible("#metricRows"))
             page.click("#comparison summary")

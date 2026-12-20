@@ -1651,7 +1651,8 @@ INDEX_HTML = r'''<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>VISTA 智能托管控制台</title>
+  <title>天衍 TIANVISTA · 智能托管控制台</title>
+  <link id="brandIcon" rel="icon" type="image/svg+xml">
   <style>
     :root {
       color-scheme: light;
@@ -1664,7 +1665,26 @@ INDEX_HTML = r'''<!doctype html>
     body { margin:0; background:var(--bg); color:var(--text); font:13.5px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
     header { position:sticky; top:0; z-index:10; display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:9px 16px; background:rgba(255,255,255,.97); border-bottom:1px solid var(--line); backdrop-filter:blur(8px); }
     header h1 { margin:0 4px 0 0; font-size:16px; font-weight:700; letter-spacing:.02em; display:flex; align-items:center; gap:7px; }
-    .dot { width:8px; height:8px; border-radius:50%; background:var(--ok); box-shadow:0 0 8px var(--ok); }
+    #brand { display:flex; align-items:center; gap:8px; padding:0; background:none; border:0; color:var(--text); cursor:pointer; }
+    #brand:hover { color:var(--accent); }
+    #brand svg { width:34px; height:34px; }
+    .wordmark { font:800 19px/1.1 system-ui,sans-serif; letter-spacing:.22em; }
+    .wordmark small { display:block; font:700 9px/1.25 system-ui,sans-serif; letter-spacing:.13em; color:var(--accent); }
+    #modules { width:min(448px,94vw); max-height:86vh; padding:0; border:1px solid var(--line); border-radius:16px; color:var(--text); }
+    #modules::backdrop { background:#13294966; }
+    #modules form { position:absolute; right:12px; top:12px; }
+    .brandHero { text-align:center; padding:24px 12px 16px; background:linear-gradient(145deg,#eaf4ff,#f5faff 60%,#e7faf9); }
+    .brandHero img { display:block; width:72px; height:72px; margin:0 auto 12px; }
+    .brandHero h2 { font-size:24px; margin:0; }
+    .brandHero p { margin:10px 0 0; color:#456080; letter-spacing:.08em; }
+    #modules dl { margin:6px 20px 14px; display:grid; grid-template-columns:auto 1fr; }
+    #modules :is(dt,dd) { margin:0; padding:10px 0; border-bottom:1px solid #ebf1f8; }
+    #modules dt { color:var(--accent); font-weight:700; padding-right:18px; }
+    #modules dd { font-size:13px; }
+    #modules dd small { color:var(--muted); margin-left:6px; }
+    .moduleName { color:var(--accent); font-weight:700; }
+    @media(max-width:1160px) { header #model { max-width:18vw; } }
+    @media(max-width:600px) { header #model { display:none; } .stripTitle small { font-size:10px; } }
     .pill { padding:3px 10px; border:1px solid var(--line); border-radius:999px; color:var(--muted); font-size:12px; max-width:34vw; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; background:var(--panel); }
     .pill.running { color:var(--accent); border-color:#b3cff5; background:#eaf2ff; }
     .pill.completed { color:var(--ok); border-color:#a9decc; }
@@ -1822,6 +1842,7 @@ INDEX_HTML = r'''<!doctype html>
     #changes time { float:right; font-size:12px; color:var(--muted); }
     #changes b { color:var(--accent); }
     @container (max-width:490px) {
+      .docsLabel { display:none; }
       .mainTabs { gap:6px; padding:0 6px; }
       .tabBtn { font-size:12px; padding-inline:1px; }
       #right #newOrder { font-size:11px; padding:5px; }
@@ -1888,7 +1909,23 @@ INDEX_HTML = r'''<!doctype html>
 </head>
 <body>
 <header>
-  <h1><span class="dot"></span>VISTA 控制台</h1>
+  <h1><button id="brand" aria-haspopup="dialog" title="天衍 · 查看六大模块">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2=".85" y2="1">
+      <stop stop-color="#102855"/><stop offset="1" stop-color="#185ad5"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="17" fill="url(#sky)"/>
+  <path d="M8 32Q27 6 51 24L46 25Q27 15 12 35Z" fill="#fff"/>
+  <path d="M56 32Q37 58 13 40L18 39Q37 49 52 29Z" fill="#60e8ec"/>
+  <path d="M17 51C5 46 40 6 49 13S28 56 17 51Z" fill="none" stroke="#fff" stroke-width="2" opacity=".8"/>
+  <path d="M32 18Q34 30 46 32Q34 34 32 46Q30 34 18 32Q30 30 32 18" fill="white"/>
+  <circle cx="48" cy="13" r="3.5" fill="#60e8ec"/>
+</svg>
+    <span class="wordmark">天衍<small>TIANVISTA</small></span>
+  </button></h1>
+  <span class="pill" id="instance" hidden></span>
   <span id="handoffStatus" class="pill" role="status">
     <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
       <rect x="4" y="7" width="16" height="13" rx="4"/><path d="M12 7V3m-2 0h4M2 12v3m20-3v3M9 12v2m6-2v2M10 17h4"/>
@@ -1903,10 +1940,28 @@ INDEX_HTML = r'''<!doctype html>
   <span id="updated" style="color:var(--muted);font-size:12px;"></span>
 </header>
 
+<dialog id="modules" aria-labelledby="brandTitle">
+  <form method="dialog"><button class="ghost">关闭</button></form>
+  <div class="brandHero">
+    <img id="brandMark" alt="">
+    <h2 class="wordmark" id="brandTitle">天衍<small>TIANVISTA</small></h2>
+    <p>观万象，演天机，自成其道。</p>
+  </div>
+  <dl>
+    <dt>天眼</dt><dd>视觉感知<small>识别画面与界面变化</small></dd>
+    <dt>神行</dt><dd>实时决策与执行<small>System 1</small></dd>
+    <dt>天机</dt><dd>战略巡检与复盘<small>System 2</small></dd>
+    <dt>藏经</dt><dd>记忆与经验<small>管理攻略和游戏经验</small></dd>
+    <dt>玄武</dt><dd>生存保护<small>监测血量与撤离风险</small></dd>
+    <dt>分身</dt><dd>多实例运行<small>每台云手机独立运行</small></dd>
+  </dl>
+</dialog>
 <dialog id="changes" aria-labelledby="versionTitle">
   <div class="between"><h2 id="versionTitle">系统版本与更新日志</h2><form method="dialog"><button class="ghost">关闭</button></form></div>
   <small>按代码更新时间排列 · 北京时间</small>
   <!-- Newest version first. Keep the time and a short user-facing summary together. -->
+  <article><b>v26.12.20.8</b><time>2026-12-20 14:05</time>
+    <p>控制台更名为天衍 TIANVISTA。点击左上角标志可查看六个模块的名称和职责。</p></article>
   <article><b>v26.12.20.7</b><time>2026-12-20 13:53</time>
     <p>进行中和已结束的记录分别标注「临时指令」或「阶段目标」，同时显示处理状态。</p></article>
   <article><b>v26.12.20.6</b><time>2026-12-20 13:45</time>
@@ -1934,7 +1989,7 @@ INDEX_HTML = r'''<!doctype html>
   <!-- Left: Real-time game stream & overlay -->
   <section class="panel">
     <div class="panelHead">
-      <h2>System 1 · 云手机直播</h2>
+      <h2><span class="moduleName">天眼</span> · 云手机直播</h2>
       <div class="headRight">
         <button id="returnLive" type="button" hidden>返回直播</button>
         <span id="resolution"></span>
@@ -1949,12 +2004,12 @@ INDEX_HTML = r'''<!doctype html>
     <div id="screenWrap">
       <div id="screenEmpty" class="empty">等待画面流…</div>
       <div id="stage" hidden>
-        <img id="stream" alt="VISTA screen">
+        <img id="stream" alt="天眼 · 云手机画面">
         <svg id="overlay" preserveAspectRatio="none"></svg>
         <time id="frameTime"></time>
       </div>
     </div>
-    <div class="stripTitle">操作轨迹<small>点击回放 · 北京时间 · 最新在左</small></div>
+    <div class="stripTitle"><span><span class="moduleName">神行</span> · 操作轨迹</span><small>点击回放 · 北京时间 · 最新在左</small></div>
     <div id="recentStrip"><span class="chip">暂无操作记录</span></div>
   </section>
 
@@ -1963,7 +2018,7 @@ INDEX_HTML = r'''<!doctype html>
       <button class="tabBtn active" data-tab="trends">概览</button>
       <button class="tabBtn" data-tab="orders">我的指令<span class="tabCount" id="orderCount" hidden></span></button>
       <button class="tabBtn" data-tab="stream">运行记录</button>
-      <button class="tabBtn" data-tab="docs">文档</button>
+      <button class="tabBtn" data-tab="docs">藏经<span class="docsLabel"> · 文档</span></button>
       <button class="primary" id="newOrder">＋ 发指令</button>
     </nav>
     <div id="toast" role="status"></div>
@@ -2026,7 +2081,7 @@ INDEX_HTML = r'''<!doctype html>
         <div class="between"><h2>运行记录</h2><small>北京时间 · 最新在前</small></div>
         <div id="filters" class="choices">
           <button class="active" data-filter="全部">全部</button><button data-filter="操作">操作</button>
-          <button data-filter="巡检">巡检</button><button data-filter="系统">系统</button><button data-filter="解说">解说</button>
+          <button data-filter="巡检">天机巡检</button><button data-filter="系统">系统</button><button data-filter="解说">解说</button>
         </div>
         <div id="timeline"></div>
       </section>
@@ -2089,7 +2144,7 @@ INDEX_HTML = r'''<!doctype html>
       <!-- TODOS viewer -->
       <div id="doc-todos" class="docView" hidden>
         <div class="docToolbar">
-          <span>巡检待办 · System 2 · 只读</span>
+          <span>天机 · 巡检待办 · System 2 · 只读</span>
           <span id="todosMeta"></span>
         </div>
         <div id="todosBody"><div class="empty">暂无战略待办记录</div></div>
@@ -2097,6 +2152,7 @@ INDEX_HTML = r'''<!doctype html>
 
       <div id="doc-charter" class="docView" hidden>
         <h2>运行规则 · 只读</h2>
+        <p class="muted"><b class="moduleName">玄武</b> · 生存保护负责血量监测与紧急撤离。</p>
         <p class="muted">启动时设定的规则。阶段目标和指令不能覆盖这些规则。</p>
         <pre id="baseGoalBox" class="rawPre"></pre>
       </div>
@@ -2173,6 +2229,9 @@ function renderMarkdown(md) {
   return out.join('');
 }
 
+const brandImage = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(document.querySelector('#brand svg').outerHTML);
+$('brandIcon').href = $('brandMark').src = brandImage;
+$('brand').onclick = () => $('modules').showModal();
 $('version').textContent = document.querySelector('#changes b').textContent + ' · 更新日志';
 $('version').onclick = () => $('changes').showModal();
 function openTab(name) {
@@ -2858,7 +2917,7 @@ function buildRows(state) {
   const addAction = (a,ts,approx,seq) => {
     const outcome = a.success===false?'未执行':a.status==='completed'?'已执行':'执行中';
     rows.push({kind:'操作', ts, approx, seq, text:describeAction(a)+(outcome==='已执行'?'':' · '+outcome),
-      detail:'System 1 · '+outcome+'\n'+JSON.stringify(a.arguments || {})});
+      detail:'神行 · System 1 · '+outcome+'\n'+JSON.stringify(a.arguments || {})});
   };
   for (const a of actions) addAction(a,a.timestamp,false,canReplay(a)?a.seq:null);
   for (const item of state.timeline || []) {
@@ -2881,7 +2940,7 @@ function buildRows(state) {
     const audit = e.kind==='system2_audit';
     const label = {compact:'恢复压缩前的工作进度',guide_write:'更新游戏经验',playbook:'更新我的攻略',todo_receipt:'更新巡检待办'};
     rows.push({kind:audit?'巡检':'系统',ts:e.ts,text:audit?(e.detail||'已完成巡检'):(label[e.kind]||e.label),
-      detail:audit?'System 2 · 耗时 '+(e.latency_s??'—')+' 秒':e.detail});
+      detail:audit?'天机 · System 2 · 耗时 '+(e.latency_s??'—')+' 秒':e.detail});
   }
   return rows.sort((a,b)=>(b.ts||0)-(a.ts||0));
 }
@@ -3094,6 +3153,9 @@ async function tick() {
   try {
     const state = await (await fetch('/api/state', { cache: 'no-store' })).json();
     latestState = state;
+    const pad = state.run_dir?.match(/cloudphone-(m\d+)-/i)?.[1];
+    $('instance').hidden = !pad;
+    $('instance').textContent = pad ? '分身 · '+pad.toUpperCase() : '';
     stateKnown = !!state.status;
     renderHandoff();
     $('status').textContent = ({running:'运行中',waiting:'等待中',completed:'已完成',finished:'已结束',failed:'异常'})[state.status] || state.status;
