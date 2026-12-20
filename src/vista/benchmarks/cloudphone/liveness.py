@@ -21,26 +21,18 @@ def handoff(directory: Path) -> str:
         return ""
 
 
-def set_paused(directory: Path, paused: bool, *, automatic: bool = False,
-               expected: str | None = None) -> bool:
+def set_paused(directory: Path, paused: bool, *, expected: str) -> bool:
+    """Only the probe which observed this generation may change it."""
     from vista.core.session import atomic_write_text
 
     directory.mkdir(parents=True, exist_ok=True)
     with publication_lock(directory):
         current = handoff(directory)
-        if expected is not None and current != expected:
+        if current != expected or current.startswith("paused") == paused:
             return current.startswith("paused")
-        if automatic:
-            if paused and current.startswith("paused"):
-                return True
-            if not paused and (expected is None or not current.startswith(AUTO_PAUSE)):
-                return current.startswith("paused")
-        # An explicit pause also converts an automatic pause to a manual one.
-        if current.startswith("paused") != paused or (paused and current.startswith(AUTO_PAUSE)):
-            prefix = (AUTO_PAUSE if automatic else "paused") if paused else "running"
-            atomic_write_text(directory / "handoff", prefix
-                              + str(time.time_ns()), mode=0o600)
-    return paused
+        prefix = AUTO_PAUSE if paused else "running"
+        atomic_write_text(directory / "handoff", prefix + str(time.time_ns()), mode=0o600)
+        return paused
 
 
 @dataclass(frozen=True)

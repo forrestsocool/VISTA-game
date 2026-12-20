@@ -41,26 +41,29 @@ class TakeoverMonitor:
         self.lost_since = None
         self.next_check = 0.0
         self.token = None
+        self.last_sample = None
 
     def observe(self, token, sample, now):
         if sample == "busy":
             reason = "other client"
-        elif sample is None:
+        elif sample is None or sample == self.last_sample:
             if self.lost_since is None:
                 self.lost_since = now
             if now - self.lost_since < LOST_SECONDS:
                 return
             reason = "player unavailable"
         else:
+            self.last_sample = sample
             self.lost_since = None
             return
-        set_paused(self.directory, True, automatic=True, expected=token)
+        set_paused(self.directory, True, expected=token)
         print(f"[m3] auto pause: {reason}", flush=True)
 
     def check_due(self, token, now):
         if self.token != token:
             self.token = token
             self.lost_since = None
+            self.last_sample = None
             self.next_check = now + CHECK_SECONDS
             if token.startswith("paused"):
                 # Keep the first deadline across a dashboard restart. Older
@@ -147,8 +150,19 @@ class TakeoverMonitor:
         if self.confirm_stream is not None and not self.confirm_stream():
             print("[m3] waiting for dashboard frames", flush=True)
             return
-        if token.startswith(AUTO_PAUSE) and self.active(token):
-            set_paused(self.directory, False, automatic=True, expected=token)
+        # The other client can reconnect while the dashboard is warming up.
+        if not self.active(token):
+            return
+        page = player_page(context, self.pad_id)
+        first = video_time(page)
+        if first in (None, "busy"):
+            return
+        page.wait_for_timeout(1000)
+        last = video_time(page)
+        if last in (None, "busy") or last <= first or not self.active(token):
+            return
+        if not set_paused(self.directory, False, expected=token):
+            print("[m3] automatic control resumed", flush=True)
 
     def run(self, cdp_url):
         from playwright.sync_api import sync_playwright
@@ -171,5 +185,11 @@ class TakeoverMonitor:
                         self.observe(token, video_time(player_page(context, self.pad_id)), time.monotonic())
                         context.pages[0].wait_for_timeout(500)
             except Exception as exc:
+                # Repeated browser disconnects must count towards the loss timeout.
+                if self.token is not None and not self.token.startswith("paused"):
+                    try:
+                        self.observe(self.token, None, time.monotonic())
+                    except OSError:
+                        pass
                 print(f"[m3] monitor retry: {type(exc).__name__}", flush=True)
                 self.stopped.wait(2)

@@ -23,7 +23,7 @@ from vista.core.runtime import BudgetExhausted, TaskRuntime
 from vista.core.user_directives import UserDirectiveLedger, format_user_directives
 
 from .auditor import compose_effective_goal, parse_focus_goal_text
-from .liveness import AUTO_PAUSE, handoff, set_paused
+from .liveness import handoff, set_paused
 from .environment import (
     DEFAULT_FRAME_INTERVAL_MS,
     DEFAULT_MAX_DECISIONS,
@@ -632,7 +632,7 @@ def run_task(
         previous = os.getenv("VISTA_PREVIOUS_RUN")
         prior = handoff(Path(previous) / "control") if previous else ""
         if prior.startswith("paused"):
-            set_paused(control_dir, True, automatic=prior.startswith(AUTO_PAUSE), expected="")
+            set_paused(control_dir, True, expected="")
         session.control_dir = control_dir
         if monitor:
             monitor.current_event = lambda: runtime.context.current_event

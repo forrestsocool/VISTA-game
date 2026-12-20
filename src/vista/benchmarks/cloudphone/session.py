@@ -328,7 +328,7 @@ class CloudPhoneSession:
         with publication_lock(self.control_dir):
             token = handoff(self.control_dir)
             if token.startswith("paused"):
-                return ToolReply("Manual control active. End this turn without acting.", success=False)
+                return ToolReply("Player unavailable. End this turn without acting.", success=False)
             return self._execute(name, arguments, token)
 
     control_dir: Path | None = None
@@ -360,7 +360,7 @@ class CloudPhoneSession:
                         self.decisions, hp, name, rescue, self._last_frame_png, arguments
                     )
                     self.survival.pending = ""
-            reason = "manual control ended" if resumed else pending or self._guard(name, arguments)
+            reason = "player reconnected" if resumed else pending or self._guard(name, arguments)
             actual = arguments
             if reason:
                 fresh = self.runtime.act("wait", {"ms": 250})

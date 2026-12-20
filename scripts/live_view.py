@@ -23,7 +23,7 @@ from urllib.parse import urlparse
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from vista.benchmarks.cloudphone.liveness import AUTO_PAUSE, handoff, set_paused
+from vista.benchmarks.cloudphone.liveness import handoff
 from vista.benchmarks.cloudphone.takeover import TakeoverMonitor
 from vista.benchmarks.cloudphone.auditor import (  # noqa: E402
     compose_effective_goal,
@@ -1275,7 +1275,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/handoff":
             token = handoff(self.state.control_dir)
-            self._send_json({"paused": token.startswith("paused"), "automatic": token.startswith(AUTO_PAUSE)})
+            self._send_json({"paused": token.startswith("paused")})
             return
         if parsed.path == "/api/state":
             if self.live is not None:
@@ -1434,8 +1434,7 @@ class Handler(BaseHTTPRequestHandler):
             return True
 
         if action in ("pause", "resume"):
-            paused = set_paused(self.state.control_dir, action == "pause")
-            self._send_json({"ok": True, "paused": paused})
+            self._send_json({"ok": False, "message": "接管状态由系统自动管理"}, HTTPStatus.BAD_REQUEST)
             return True
         if action == "stop":
             record = self.state.controls.append("stop", "用户通过控制台请求停止实例")
@@ -1740,7 +1739,7 @@ INDEX_HTML = r'''<!doctype html>
 <body>
 <header>
   <h1><span class="dot"></span>VISTA 控制台</h1>
-  <button id="pauseBtn" type="button" disabled title="暂停自动操作和审计，保留直播">读取状态中</button>
+  <span id="handoffStatus" role="status">读取状态中</span>
   <span id="status" class="pill">waiting</span>
   <span id="liveBadge" class="pill">artifacts</span>
   <span id="verdictPill" class="pill">演进评估中</span>
@@ -2168,44 +2167,27 @@ async function clearFocus() {
 $('clearFocusBtn').addEventListener('click', clearFocus);
 $('clearFocusBtn2').addEventListener('click', clearFocus);
 
-const pauseBtn = $('pauseBtn');
+const handoffStatus = $('handoffStatus');
+let lastPaused;
 let handoffVersion = 0;
-async function updateHandoff(action) {
+async function updateHandoff() {
   const version = ++handoffVersion;
-  if (action) {
-    pauseBtn.disabled = true;
-    pauseBtn.textContent = action === 'pause' ? '暂停中…' : '恢复中…';
-  }
   try {
-    const data = action ? await postAction({action})
-      : await (await fetch('/api/handoff', {cache:'no-store'})).json();
+    const data = await (await fetch('/api/handoff', {cache:'no-store'})).json();
     if (version !== handoffVersion) return;
     if (typeof data.paused !== 'boolean') throw Error('无法确认状态');
-    const previousAction = pauseBtn.dataset.action;
-    pauseBtn.dataset.action = data.paused && !data.automatic ? 'resume' : 'pause';
-    pauseBtn.textContent = data.automatic ? '自动暂停 · 每5分钟检查 · 转手动暂停'
-      : data.paused ? '▶ 手动暂停 · 恢复自动操作' : '⏸ 暂停接管';
-    pauseBtn.title = data.automatic ? '其他客户端接管或视频中断。点击转为手动暂停，停止自动恢复。'
-      : data.paused ? '点击恢复自动操作' : '暂停自动操作和审计，保留直播';
-    pauseBtn.disabled = false;
-    // A closed multipart response can leave the last frame without an error event.
-    if (previousAction && previousAction !== pauseBtn.dataset.action && liveMode === 'live') {
+    handoffStatus.textContent = data.paused ? '自动暂停 · 每5分钟检查，画面稳定后恢复' : '自动接管中';
+    if (lastPaused !== undefined && lastPaused !== data.paused && liveMode === 'live') {
       if (liveFps > 2) startMjpegStream();
       else refreshLiveFrame();
     }
-    if (action) showToast(data.paused ? '已暂停，可以人工接管' : '已恢复自动操作');
+    lastPaused = data.paused;
   } catch (e) {
-    if (version !== handoffVersion) return;
-    pauseBtn.disabled = true;
-    pauseBtn.textContent = '状态未知';
-    if (action) showToast('未确认操作结果，请等待状态刷新', true);
+    if (version === handoffVersion) handoffStatus.textContent = '状态未知';
   }
 }
-pauseBtn.onclick = () => updateHandoff(pauseBtn.dataset.action);
 updateHandoff();
-setInterval(() => {
-  if (!pauseBtn.disabled || pauseBtn.textContent === '状态未知') updateHandoff();
-}, 3000);
+setInterval(updateHandoff, 3000);
 
 async function sendControl() {
   const input = $('composerInput');

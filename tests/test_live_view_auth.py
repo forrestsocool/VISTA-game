@@ -122,9 +122,18 @@ class LiveViewAuthTests(unittest.TestCase):
             Image.new("RGB", (160, 90), "green").save(buf, "JPEG")
             feed.frame = buf.getvalue()
             page.wait_for_function("document.querySelector('#stream').naturalWidth === 160")
+            from vista.benchmarks.cloudphone.liveness import set_paused
+            control = root / "control"
+            self.assertEqual(page.locator("#pauseBtn").count(), 0)
+            page.wait_for_selector('#handoffStatus:has-text("自动接管中")')
             for action in ("pause", "resume"):
+                response = page.request.post(f"http://127.0.0.1:{self.server.server_port}/api/command",
+                                             data={"action": action})
+                self.assertEqual(response.status, 400)
                 previous = page.locator("#stream").evaluate("img => img.currentSrc")
-                page.click(f'#pauseBtn[data-action="{action}"]')
+                set_paused(control, action == "pause", expected=live_view.handoff(control))
+                label = "自动暂停" if action == "pause" else "自动接管中"
+                page.wait_for_selector(f'#handoffStatus:has-text("{label}")')
                 page.wait_for_function("""previous => {
                     const img = document.querySelector('#stream');
                     return img.currentSrc !== previous &&
@@ -144,16 +153,6 @@ class LiveViewAuthTests(unittest.TestCase):
             feed.error = None
             page.wait_for_selector("#stream", state="visible")
             page.wait_for_function("document.querySelector('#stream').naturalWidth === 160")
-            # A user can take over an automatic hold before the next probe.
-            control = root / "control"
-            live_view.set_paused(control, True, automatic=True)
-            token = live_view.handoff(control)
-            page.wait_for_selector('#pauseBtn:has-text("转手动暂停")')
-            page.click("#pauseBtn")
-            page.wait_for_selector('#pauseBtn[data-action="resume"]')
-            self.assertTrue(live_view.set_paused(control, False, automatic=True, expected=token))
-            page.click("#pauseBtn")
-            page.wait_for_selector('#pauseBtn[data-action="pause"]')
             self.assertTrue(live_view.handoff(control).startswith("running"))
             browser.close()
 

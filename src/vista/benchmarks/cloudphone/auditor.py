@@ -759,7 +759,7 @@ class ReviewGuard:
         if self.generation is None:
             self.generation = token
         if token.startswith("paused") or token != self.generation:
-            raise ReviewSkipped("manual handoff")
+            raise ReviewSkipped("player handoff")
         if self.stop.is_set() or self.quota.exists():
             raise ReviewSkipped("shutdown or auditor quota exhausted")
         current = player(self.run, self.state, self.workspace)

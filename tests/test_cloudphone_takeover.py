@@ -23,32 +23,38 @@ class TakeoverTests(unittest.TestCase):
         self.assertTrue(token.startswith(AUTO_PAUSE))
         for second, due in [(0, False), (299, False), (300, True), (599, False), (600, True)]:
             self.assertEqual(self.monitor.check_due(token, second), due)
-        self.assertFalse(set_paused(self.directory, False, automatic=True, expected=token))
+        self.assertFalse(set_paused(self.directory, False, expected=token))
         self.assertTrue(handoff(self.directory).startswith("running"))
 
-    def test_manual_pause_wins_over_an_inflight_check_and_survives_restart(self):
-        self.monitor.observe("", "busy", 0)
-        token = handoff(self.directory)
-        set_paused(self.directory, True)
-        manual = handoff(self.directory)
-        self.assertFalse(manual.startswith(AUTO_PAUSE))
-        self.assertTrue(set_paused(self.directory, False, automatic=True, expected=token))
-        self.monitor.observe(manual, "busy", 12)
-        restarted = TakeoverMonitor(self.directory, "123")
-        self.assertFalse(restarted.check_due(manual, 0))
-        self.assertTrue(restarted.check_due(manual, 300))
-        restarted.confirm_stream = Mock(return_value=True)
-        with patch.object(restarted, "probe", return_value=True):
-            restarted.recover(Mock(), manual)
-        restarted.confirm_stream.assert_called_once()
-        self.assertEqual(handoff(self.directory), manual)
-        self.assertFalse(set_paused(self.directory, False))
+    def test_old_manual_hold_recovers_after_restart(self):
+        token = "paused1"
+        (self.directory / "handoff").write_text(token)
+        self.assertTrue(self.monitor.check_due(token, 0))
+        self.monitor.confirm_stream = Mock(return_value=True)
+        page = Mock()
+        page.evaluate.side_effect = [1, "busy", 2, 3]
+        with patch.object(self.monitor, "probe", return_value=True), patch(
+            "vista.benchmarks.cloudphone.takeover.player_page", return_value=page
+        ):
+            self.monitor.recover(Mock(), token)
+            self.assertEqual(handoff(self.directory), token)
+            self.monitor.recover(Mock(), token)
+            self.assertTrue(handoff(self.directory).startswith("running"))
+
+    def test_frozen_video_pauses(self):
+        for now in (0, 1, 16):
+            self.monitor.observe("", 2.5, now)
+        self.assertTrue(handoff(self.directory).startswith(AUTO_PAUSE))
 
     def test_player_alone_does_not_resume_until_console_has_frames(self):
         self.monitor.observe("", "busy", 0)
         token = handoff(self.directory)
         self.monitor.confirm_stream = Mock(side_effect=[False, True])
-        with patch.object(self.monitor, "probe", return_value=True):
+        page = Mock()
+        page.evaluate.side_effect = [1, 2]
+        with patch.object(self.monitor, "probe", return_value=True), patch(
+            "vista.benchmarks.cloudphone.takeover.player_page", return_value=page
+        ):
             self.monitor.recover(Mock(), token)
             self.assertEqual(handoff(self.directory), token)
             self.monitor.recover(Mock(), token)
@@ -73,10 +79,12 @@ class TakeoverTests(unittest.TestCase):
             with patch("vista.benchmarks.cloudphone.takeover.video_time", side_effect=samples):
                 self.assertEqual(self.monitor.probe(context, token), expected)
 
-    def test_cancel_probe_on_manual_pause(self):
+    def test_cancel_probe_on_newer_hold(self):
         self.monitor.observe("", "busy", 0)
         token = handoff(self.directory)
-        set_paused(self.directory, True)
+        set_paused(self.directory, False, expected=token)
+        set_paused(self.directory, True, expected=handoff(self.directory))
+        self.assertTrue(set_paused(self.directory, False, expected=token))
         with patch.object(self.monitor, "open_if_available") as launch:
             self.assertFalse(self.monitor.probe(Mock(), token))
             launch.assert_not_called()
@@ -130,8 +138,7 @@ class TakeoverTests(unittest.TestCase):
                 self.assertIsNotNone(player_page(context, "123"))
                 self.assertTrue(live.status()["has_frame"])
                 previous = live.status()["stream_id"]
-                set_paused(self.directory, True)
-                manual = handoff(self.directory)
+                set_paused(self.directory, True, expected=handoff(self.directory))
                 player_page(context, "123").close()
                 end = time.monotonic() + 20
                 while live.status()["stream_id"] == previous:
@@ -139,7 +146,7 @@ class TakeoverTests(unittest.TestCase):
                     web.wait_for_timeout(100)
                 web.wait_for_timeout(4000)
                 self.assertTrue(live.status()["has_frame"])
-                self.assertEqual(handoff(self.directory), manual)
+                self.assertTrue(handoff(self.directory).startswith("running"))
             finally:
                 self.monitor.stopped.set()
                 live.stop()

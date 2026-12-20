@@ -531,11 +531,11 @@ class CaptureGeometryTests(unittest.TestCase):
         self.assertGreaterEqual(kinds.count("move"), 8)
         self.assertGreater(sum(waits), 650.0)
 
-    def test_manual_handoff_discards_old_input_and_review(self) -> None:
+    def test_handoff_discards_old_input_and_review(self) -> None:
         import tempfile
         import threading
         from unittest.mock import Mock
-        from vista.benchmarks.cloudphone.liveness import set_paused
+        from vista.benchmarks.cloudphone.liveness import handoff, set_paused
         from vista.benchmarks.cloudphone.auditor import ReviewGuard, ReviewSkipped
 
         runtime = FakeRuntime()
@@ -545,15 +545,15 @@ class CaptureGeometryTests(unittest.TestCase):
             control = Path(tmp) / "control"
             session.control_dir = control
             guard = ReviewGuard(Path(tmp), None, threading.Event(), Path(tmp)/"quota", generation="")
-            set_paused(control, True)
+            set_paused(control, True, expected="")
             session._act("tap", {"x": 10, "y": 20})
             runtime.act.assert_not_called()
-            set_paused(control, False)
-            with self.assertRaisesRegex(ReviewSkipped, "manual handoff"):
+            set_paused(control, False, expected=handoff(control))
+            with self.assertRaisesRegex(ReviewSkipped, "player handoff"):
                 guard.check()
             session._act("tap", {"x": 10, "y": 20})
             runtime.act.assert_called_once_with("wait", {"ms": 250})
-            set_paused(control, False)
+            set_paused(control, False, expected=handoff(control))
             session._act("tap", {"x": 10, "y": 20})
             runtime.act.assert_called_with("tap", {"x": 10, "y": 20})
 
