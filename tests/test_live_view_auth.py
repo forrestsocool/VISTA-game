@@ -105,7 +105,7 @@ class LiveViewAuthTests(unittest.TestCase):
             self.assertIn("天衍 TIANVISTA", page.title())
             page.click("#brand")
             self.assertEqual(page.locator("#modules dt").all_text_contents(),
-                             ["天眼", "神行", "天机", "藏经", "玄武", "分身"])
+                             ["画面识别", "自动操作", "定时巡检", "文档", "血量保护", "云手机", "运行分析"])
             page.wait_for_function("$('brandMark').naturalWidth > 0")
             self.assertTrue(page.locator("#brandIcon").get_attribute("href").startswith("data:image/svg+xml"))
             page.keyboard.press("Escape")

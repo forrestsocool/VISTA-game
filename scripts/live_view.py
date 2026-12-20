@@ -1803,7 +1803,6 @@ INDEX_HTML = r'''<!doctype html>
     #evidence::backdrop { background:#0d2036b8; }
     #proofImage { width:100%; object-fit:contain; max-height:70vh; background:#13223a; border-radius:6px; display:block; margin:10px 0; }
     #proofImage[hidden] { display:none; }
-    @container (max-width:550px) { .docsLabel { display:none; } }
     @container (max-width:380px) {
       #right .mainTabs { gap:4px; padding:0 4px; justify-content:space-between; }
       #right #newOrder { display:none; }
@@ -1892,7 +1891,6 @@ INDEX_HTML = r'''<!doctype html>
     #changes time { float:right; font-size:12px; color:var(--muted); }
     #changes b { color:var(--accent); }
     @container (max-width:490px) {
-      .docsLabel { display:none; }
       .mainTabs { gap:6px; padding:0 6px; }
       .tabBtn { font-size:12px; padding-inline:1px; }
       #right #newOrder { font-size:11px; padding:5px; }
@@ -1959,7 +1957,7 @@ INDEX_HTML = r'''<!doctype html>
 </head>
 <body>
 <header>
-  <h1><button id="brand" aria-haspopup="dialog" title="天衍 · 查看六大模块">
+  <h1><button id="brand" aria-haspopup="dialog" title="查看控制台功能说明">
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <defs>
     <linearGradient id="sky" x1="0" y1="0" x2=".85" y2="1">
@@ -1995,23 +1993,26 @@ INDEX_HTML = r'''<!doctype html>
   <div class="brandHero">
     <img id="brandMark" alt="">
     <h2 class="wordmark" id="brandTitle">天衍<small>TIANVISTA</small></h2>
-    <p>观万象，演天机，自成其道。</p>
+    <p>云手机托管控制台</p>
   </div>
   <dl>
-    <dt>天眼</dt><dd>视觉感知<small>识别画面与界面变化</small></dd>
-    <dt>神行</dt><dd>实时决策与执行<small>System 1</small></dd>
-    <dt>天机</dt><dd>战略巡检与复盘<small>System 2</small></dd>
-    <dt>藏经</dt><dd>记忆与经验<small>管理攻略和游戏经验</small></dd>
-    <dt>玄武</dt><dd>生存保护<small>监测血量与撤离风险</small></dd>
-    <dt>分身</dt><dd>多实例运行<small>每台云手机独立运行</small></dd>
+    <dt>画面识别</dt><dd>识别游戏界面和画面变化</dd>
+    <dt>自动操作</dt><dd>决定下一步并执行操作<small>System 1</small></dd>
+    <dt>定时巡检</dt><dd>检查任务进度并安排待办<small>System 2</small></dd>
+    <dt>文档</dt><dd>编辑攻略，查看游戏经验和近期记忆</dd>
+    <dt>血量保护</dt><dd>监测血量，必要时触发紧急撤离</dd>
+    <dt>云手机</dt><dd>每台设备独立运行，顶部显示当前设备编号</dd>
+    <dt>运行分析</dt><dd>根据历史记录回答问题，支持回看截图</dd>
   </dl>
 </dialog>
 <dialog id="changes" aria-labelledby="versionTitle">
   <div class="between"><h2 id="versionTitle">系统版本与更新日志</h2><form method="dialog"><button class="ghost">关闭</button></form></div>
   <small>按代码更新时间排列 · 北京时间</small>
   <!-- Newest version first. Keep the time and a short user-facing summary together. -->
+  <article><b>v26.12.20.10</b><time>2026-12-20 22:15</time>
+    <p>菜单和记录改用功能名称。点击「运行分析」可以提问，点击「文档」可以查看攻略和经验。</p></article>
   <article><b>v26.12.20.9</b><time>2026-12-20 14:56</time>
-    <p>新增「问天」。选择时间范围，分析操作记录和巡检结果，连续追问并点击证据回看画面。</p></article>
+    <p>新增「运行分析」。选择时间范围，分析操作记录和巡检结果，连续追问并点击证据回看画面。</p></article>
   <article><b>v26.12.20.8</b><time>2026-12-20 14:05</time>
     <p>控制台更名为天衍 TIANVISTA。点击左上角标志可查看六个模块的名称和职责。</p></article>
   <article><b>v26.12.20.7</b><time>2026-12-20 13:53</time>
@@ -2041,7 +2042,7 @@ INDEX_HTML = r'''<!doctype html>
   <!-- Left: Real-time game stream & overlay -->
   <section class="panel">
     <div class="panelHead">
-      <h2><span class="moduleName">天眼</span> · 云手机直播</h2>
+      <h2><span class="moduleName">云手机直播</span></h2>
       <div class="headRight">
         <button id="returnLive" type="button" hidden>返回直播</button>
         <span id="resolution"></span>
@@ -2056,12 +2057,12 @@ INDEX_HTML = r'''<!doctype html>
     <div id="screenWrap">
       <div id="screenEmpty" class="empty">等待画面流…</div>
       <div id="stage" hidden>
-        <img id="stream" alt="天眼 · 云手机画面">
+        <img id="stream" alt="云手机画面">
         <svg id="overlay" preserveAspectRatio="none"></svg>
         <time id="frameTime"></time>
       </div>
     </div>
-    <div class="stripTitle"><span><span class="moduleName">神行</span> · 操作轨迹</span><small>点击回放 · 北京时间 · 最新在左</small></div>
+    <div class="stripTitle"><span><span class="moduleName">操作轨迹</span></span><small>点击回放 · 北京时间 · 最新在左</small></div>
     <div id="recentStrip"><span class="chip">暂无操作记录</span></div>
   </section>
 
@@ -2070,20 +2071,20 @@ INDEX_HTML = r'''<!doctype html>
       <button class="tabBtn active" data-tab="trends">概览</button>
       <button class="tabBtn" data-tab="orders">我的指令<span class="tabCount" id="orderCount" hidden></span></button>
       <button class="tabBtn" data-tab="stream">运行记录</button>
-      <button class="tabBtn" data-tab="docs">藏经<span class="docsLabel"> · 文档</span></button>
-      <button class="tabBtn" data-tab="ask" title="问天 · 只读运行分析">问天</button>
+      <button class="tabBtn" data-tab="docs">文档</button>
+      <button class="tabBtn" data-tab="ask" title="根据操作记录和截图回答问题">运行分析</button>
       <button class="primary" id="newOrder">＋ 发指令</button>
     </nav>
     <div id="toast" role="status"></div>
     <div id="pane-ask" class="tabPane">
       <div id="askTop" class="between">
-        <h2>问天 · 运行分析</h2><button id="newChat" class="ghost">＋ 新对话</button>
+        <h2>运行分析</h2><button id="newChat" class="ghost">＋ 新对话</button>
       </div>
       <div id="askThread" role="log" aria-live="polite">
         <div id="askWelcome">
           <span class="type">DSH · 只读</span>
           <h3>想复盘哪段操作？</h3>
-          <p>问天会查阅本分身的操作、抽样截图和巡检记录。可以接着追问，不会向游戏发送指令。</p>
+          <p>根据这台云手机的操作记录、抽样截图和巡检结果回答问题。可以连续追问，不会执行游戏操作。</p>
           <button>刚才为什么回城？有画面依据吗？</button>
           <button>最近有没有反复点击却没进展的情况？</button>
           <button>最近一次巡检发现了什么？后面做了哪些操作？</button>
@@ -2095,7 +2096,7 @@ INDEX_HTML = r'''<!doctype html>
           <option value="900">近 15 分钟</option><option value="3600" selected>近 1 小时</option>
           <option value="21600">近 6 小时</option><option value="86400">近 24 小时</option>
         </select></label><small>北京时间 · 只读</small></div>
-        <textarea id="askInput" aria-label="向问天提问" rows="2" maxlength="800" placeholder="输入问题，Enter 发送，Shift + Enter 换行"></textarea>
+        <textarea id="askInput" aria-label="输入运行分析问题" rows="2" maxlength="800" placeholder="输入问题，Enter 发送，Shift + Enter 换行"></textarea>
         <div id="askError" role="alert"></div>
         <div class="between"><small>保留最近 12 轮 · 闲置 1 小时后清空</small><button class="primary" id="askSend">提问</button></div>
       </form>
@@ -2159,7 +2160,7 @@ INDEX_HTML = r'''<!doctype html>
         <div class="between"><h2>运行记录</h2><small>北京时间 · 最新在前</small></div>
         <div id="filters" class="choices">
           <button class="active" data-filter="全部">全部</button><button data-filter="操作">操作</button>
-          <button data-filter="巡检">天机巡检</button><button data-filter="系统">系统</button><button data-filter="解说">解说</button>
+          <button data-filter="巡检">巡检</button><button data-filter="系统">系统</button><button data-filter="解说">解说</button>
         </div>
         <div id="timeline"></div>
       </section>
@@ -2222,7 +2223,7 @@ INDEX_HTML = r'''<!doctype html>
       <!-- TODOS viewer -->
       <div id="doc-todos" class="docView" hidden>
         <div class="docToolbar">
-          <span>天机 · 巡检待办 · System 2 · 只读</span>
+          <span>巡检待办 · System 2 · 只读</span>
           <span id="todosMeta"></span>
         </div>
         <div id="todosBody"><div class="empty">暂无战略待办记录</div></div>
@@ -2230,7 +2231,7 @@ INDEX_HTML = r'''<!doctype html>
 
       <div id="doc-charter" class="docView" hidden>
         <h2>运行规则 · 只读</h2>
-        <p class="muted"><b class="moduleName">玄武</b> · 生存保护负责血量监测与紧急撤离。</p>
+        <p class="muted"><b class="moduleName">血量保护</b> · 监测血量，必要时触发紧急撤离。</p>
         <p class="muted">启动时设定的规则。阶段目标和指令不能覆盖这些规则。</p>
         <pre id="baseGoalBox" class="rawPre"></pre>
       </div>
@@ -3003,7 +3004,7 @@ function buildRows(state) {
   const addAction = (a,ts,approx,seq) => {
     const outcome = a.success===false?'未执行':a.status==='completed'?'已执行':'执行中';
     rows.push({kind:'操作', ts, approx, seq, text:describeAction(a)+(outcome==='已执行'?'':' · '+outcome),
-      detail:'神行 · System 1 · '+outcome+'\n'+JSON.stringify(a.arguments || {})});
+      detail:'自动操作 · System 1 · '+outcome+'\n'+JSON.stringify(a.arguments || {})});
   };
   for (const a of actions) addAction(a,a.timestamp,false,canReplay(a)?a.seq:null);
   for (const item of state.timeline || []) {
@@ -3026,7 +3027,7 @@ function buildRows(state) {
     const audit = e.kind==='system2_audit';
     const label = {compact:'恢复压缩前的工作进度',guide_write:'更新游戏经验',playbook:'更新我的攻略',todo_receipt:'更新巡检待办'};
     rows.push({kind:audit?'巡检':'系统',ts:e.ts,text:audit?(e.detail||'已完成巡检'):(label[e.kind]||e.label),
-      detail:audit?'天机 · System 2 · 耗时 '+(e.latency_s??'—')+' 秒':e.detail});
+      detail:audit?'定时巡检 · System 2 · 耗时 '+(e.latency_s??'—')+' 秒':e.detail});
   }
   return rows.sort((a,b)=>(b.ts||0)-(a.ts||0));
 }
@@ -3242,7 +3243,7 @@ async function tick() {
     latestState = state;
     const pad = state.run_dir?.match(/cloudphone-(m\d+)-/i)?.[1];
     $('instance').hidden = !pad;
-    $('instance').textContent = pad ? '分身 · '+pad.toUpperCase() : '';
+    $('instance').textContent = pad ? '云手机 '+pad.toUpperCase() : '';
     stateKnown = !!state.status;
     renderHandoff();
     $('status').textContent = ({running:'运行中',waiting:'等待中',completed:'已完成',finished:'已结束',failed:'异常'})[state.status] || state.status;
@@ -3349,7 +3350,7 @@ function drawAsk(data) {
     const range = [...$('askSpan').options].find(o=>Number(o.value)===t.span)?.textContent || '';
     const links = t.clips.map((c,j)=>`<button class="citation" data-turn="${i}" data-clip="${j}">▶ ${fmtTime(c.ts)} · ${esc(actionText(c))}${c.phase==='before'?'前':'后'}</button>`).join('');
     return `<div class="question">${esc(t.question)}</div>
-      <div class="answer"><div class="between"><b class="moduleName">问天</b><small>${range} · ${streamTime.format(t.at*1000)}</small></div>
+      <div class="answer"><div class="between"><b class="moduleName">分析结果</b><small>${range} · ${streamTime.format(t.at*1000)}</small></div>
       <p>${esc(t.answer)}</p>${links || '<small>本轮没有可核对的画面引用</small>'}</div>`;
   }).join('') + (data.pending ? `<div class="question">${esc(data.pending)}</div><div class="answer"><b id="askProgress"></b><br><small>可以切换到其他标签，分析会继续。</small></div>` : '');
   $('askThread').scrollTop = $('askThread').scrollHeight;
@@ -3371,12 +3372,12 @@ async function queryAsk(payload, polling=false) {
       if (!$('askInput').value) $('askInput').value = data.retry || '';
     }
     if (data.pending) {
-      $('askProgress').textContent = data.waiting ? '天机正在巡检，结束后自动分析…' : '正在核对操作记录和画面…';
+      $('askProgress').textContent = data.waiting ? '正在定时巡检，结束后自动分析…' : '正在核对操作记录和画面…';
       askTimer = setTimeout(()=>queryAsk({},true),1800);
       return;
     }
   } catch (err) {
-    $('askError').textContent = '问天暂不可用。'+err.message;
+    $('askError').textContent = '运行分析暂不可用。'+err.message;
     if (polling) {
       askTimer = setTimeout(()=>queryAsk({},true),5000);
       return;
