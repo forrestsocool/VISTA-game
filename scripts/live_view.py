@@ -1579,6 +1579,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/wentian":
             status, response = self.state.wentian.request(payload)
+            if status == 200 and payload.get("stream") is True and response.get("pending"):
+                self._stream_analysis(payload["session"], response)
+                return
             self._send_json(response, HTTPStatus(status))
             return
         action = str(payload.get("action") or "").strip().lower()
@@ -1621,6 +1624,32 @@ class Handler(BaseHTTPRequestHandler):
         if lower.startswith("/instruct "):
             text = text[10:].strip()
         self._handle_structured_action("nudge", {"text": text}, length)
+
+    def _stream_analysis(self, sid, response):
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        previous = None
+        sent = 0
+        try:
+            while True:
+                state = (response.get("draft"), response.get("waiting"))
+                if not response.get("pending") or state != previous or time.monotonic() - sent > 10:
+                    packet = response if previous is None or not response.get("pending") else {
+                        "draft": state[0], "waiting": state[1], "pending": True}
+                    self.wfile.write((json.dumps(packet) + "\n").encode())
+                    self.wfile.flush()
+                    previous, sent = state, time.monotonic()
+                if not response.get("pending"):
+                    break
+                time.sleep(.12)
+                _, response = self.state.wentian.request({"session": sid})
+        except ConnectionError:
+            pass  # The session survives a disconnected client.
 
     def _stream_mjpeg(self) -> None:
         if self.live is None:
@@ -2002,7 +2031,7 @@ INDEX_HTML = r'''<!doctype html>
     <dt>文档</dt><dd>编辑攻略，查看游戏经验和近期记忆</dd>
     <dt>血量保护</dt><dd>监测血量，必要时触发紧急撤离</dd>
     <dt>云手机</dt><dd>每台设备独立运行，顶部显示当前设备编号</dd>
-    <dt>运行分析</dt><dd>根据历史记录回答问题，支持回看截图</dd>
+    <dt>运行分析</dt><dd>查攻略、复盘操作，支持回看截图</dd>
   </dl>
 </dialog>
 <dialog id="changes" aria-labelledby="versionTitle">
@@ -2072,7 +2101,7 @@ INDEX_HTML = r'''<!doctype html>
       <button class="tabBtn" data-tab="orders">我的指令<span class="tabCount" id="orderCount" hidden></span></button>
       <button class="tabBtn" data-tab="stream">运行记录</button>
       <button class="tabBtn" data-tab="docs">文档</button>
-      <button class="tabBtn" data-tab="ask" title="根据操作记录和截图回答问题">运行分析</button>
+      <button class="tabBtn" data-tab="ask" title="查阅攻略和经验，对照操作记录与截图">运行分析</button>
       <button class="primary" id="newOrder">＋ 发指令</button>
     </nav>
     <div id="toast" role="status"></div>
@@ -2082,9 +2111,10 @@ INDEX_HTML = r'''<!doctype html>
       </div>
       <div id="askThread" role="log" aria-live="polite">
         <div id="askWelcome">
-          <span class="type">DSH · 只读</span>
-          <h3>想复盘哪段操作？</h3>
-          <p>根据这台云手机的操作记录、抽样截图和巡检结果回答问题。可以连续追问，不会执行游戏操作。</p>
+          <span class="type">本设备 · 只读</span>
+          <h3>想问攻略，还是复盘操作？</h3>
+          <p>可以查阅这台设备的全部运行文件，包括攻略、游戏经验、近期记忆和历史记录。所选时段用于复盘操作、截图和巡检结果。支持追问，不会执行游戏操作。</p>
+          <button>按我的攻略，刚才应该怎么做？哪一步偏离了？</button>
           <button>刚才为什么回城？有画面依据吗？</button>
           <button>最近有没有反复点击却没进展的情况？</button>
           <button>最近一次巡检发现了什么？后面做了哪些操作？</button>
@@ -2092,7 +2122,7 @@ INDEX_HTML = r'''<!doctype html>
         <div id="askMessages"></div>
       </div>
       <form id="askForm">
-        <div class="between"><label>查阅范围 <select id="askSpan">
+        <div class="between"><label>记录范围 <select id="askSpan">
           <option value="900">近 15 分钟</option><option value="3600" selected>近 1 小时</option>
           <option value="21600">近 6 小时</option><option value="86400">近 24 小时</option>
         </select></label><small>北京时间 · 只读</small></div>
@@ -2632,6 +2662,7 @@ async function playFrom(seq) {
   $('stage').hidden = true;
   $('screenEmpty').hidden = false;
   $('screenEmpty').textContent = '正在读取历史画面…';
+  updateStreamClock();
   $('returnLive').hidden = false;
   $('liveBadge').className = 'pill replay';
   $('liveBadge').textContent = '回放加载中';
@@ -3351,8 +3382,8 @@ function drawAsk(data) {
     const links = t.clips.map((c,j)=>`<button class="citation" data-turn="${i}" data-clip="${j}">▶ ${fmtTime(c.ts)} · ${esc(actionText(c))}${c.phase==='before'?'前':'后'}</button>`).join('');
     return `<div class="question">${esc(t.question)}</div>
       <div class="answer"><div class="between"><b class="moduleName">分析结果</b><small>${range} · ${streamTime.format(t.at*1000)}</small></div>
-      <p>${esc(t.answer)}</p>${links || '<small>本轮没有可核对的画面引用</small>'}</div>`;
-  }).join('') + (data.pending ? `<div class="question">${esc(data.pending)}</div><div class="answer"><b id="askProgress"></b><br><small>可以切换到其他标签，分析会继续。</small></div>` : '');
+      <p>${esc(t.answer)}</p>${links}</div>`;
+  }).join('') + (data.pending ? `<div class="question">${esc(data.pending)}</div><div class="answer"><b id="askProgress"></b><p id="askDraft"></p><small>可以切换到其他标签，分析会继续。</small></div>` : '');
   $('askThread').scrollTop = $('askThread').scrollHeight;
 }
 async function queryAsk(payload, polling=false) {
@@ -3361,7 +3392,38 @@ async function queryAsk(payload, polling=false) {
   $('askError').textContent = '';
   try {
     const response = await fetch('/api/wentian',{method:'POST', headers:{'Content-Type':'application/json','X-Wentian':'1'},
-      body:JSON.stringify({session:askSession,...payload})});
+      body:JSON.stringify({session:askSession,stream:true,...payload})});
+    if (response.headers.get('Content-Type')?.includes('application/x-ndjson')) {
+      polling = true;
+      if (payload.question) $('askInput').value = '';
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      let buffer = '', finished = false;
+      while (!finished) {
+        const {done,value} = await reader.read();
+        if (done) throw Error('连接中断，正在恢复…');
+        buffer += value;
+        const lines = buffer.split('\n');
+        buffer = lines.pop();
+        for (const line of lines) {
+          const part = JSON.parse(line);
+          if (part.turns) drawAsk(part);
+          if (!part.pending) {
+            finished = true;
+            $('askError').textContent = part.error || '';
+            if (part.retry && !$('askInput').value) $('askInput').value = part.retry;
+            break;
+          }
+          $('askProgress').textContent = part.waiting ? '正在定时巡检，结束后自动分析…' :
+            part.draft ? '正在回答…' : '正在查阅相关资料…';
+          const thread = $('askThread');
+          const bottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 60;
+          $('askDraft').textContent = part.draft || '';
+          if (bottom) thread.scrollTop = thread.scrollHeight;
+        }
+      }
+      setAsking(false);
+      return;
+    }
     const data = await response.json();
     if (!response.ok) throw Error(data.error || '请求失败');
     if (payload.reset) changeSession();
@@ -3372,7 +3434,7 @@ async function queryAsk(payload, polling=false) {
       if (!$('askInput').value) $('askInput').value = data.retry || '';
     }
     if (data.pending) {
-      $('askProgress').textContent = data.waiting ? '正在定时巡检，结束后自动分析…' : '正在核对操作记录和画面…';
+      $('askProgress').textContent = data.waiting ? '正在定时巡检，结束后自动分析…' : '正在查阅相关资料…';
       askTimer = setTimeout(()=>queryAsk({},true),1800);
       return;
     }
