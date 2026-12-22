@@ -1007,7 +1007,12 @@ class CloudPhoneBrowser:
         return BrowserStep(frames, self._state())
 
     def act(self, name: str, arguments: Mapping[str, Any]) -> BrowserStep:
-        return self._run(self._act, name, dict(arguments))
+        from .survival_probe import emit, fields
+        emit("dispatch", action=name, args=fields(arguments))
+        step = self._run(self._act, name, dict(arguments))
+        emit("returned", skipped=step.state.get("skipped"), ended=step.ended,
+             frame=step.frames[-1].png if step.frames else None)
+        return step
 
     def _act(self, name: str, arguments: Mapping[str, Any]) -> BrowserStep:
         recovered = self._ensure_live_page()

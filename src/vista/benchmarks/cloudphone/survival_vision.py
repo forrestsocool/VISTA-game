@@ -14,6 +14,8 @@ from dataclasses import dataclass
 import numpy as np
 from PIL import Image, ImageOps
 
+from .survival_probe import emit
+
 
 @dataclass(frozen=True)
 class Reading:
@@ -349,13 +351,14 @@ def ocr_hp(image, region, *, candidates=None, bar=None):
     high_contrast = ImageOps.expand(ImageOps.invert(mono), border=16, fill=255)
     deadline = time.monotonic() + 1.5
 
-    def attempt(pixels):
+    def attempt(pixels, variant):
+        emit("ocr_input", variant=variant, region=region, bar=bar)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None
         return _read_digits(pixels, maximum, candidates, timeout=min(remaining, 0.5))
 
-    value = attempt(high_contrast)
+    value = attempt(high_contrast, "contrast")
     if value is not None and (bar is None or vote_hp(bar, value, None) is not None):
         return value
     if bar is not None:
@@ -368,11 +371,14 @@ def ocr_hp(image, region, *, candidates=None, bar=None):
         gray = ImageOps.autocontrast(
             gray.resize((6 * gray.width, 6 * gray.height), Image.Resampling.LANCZOS)
         )
-        for variant in (
-            ImageOps.invert(gray),
-            mono.point(lambda v: 255 if v < 115 else 0),
+        for label, variant in zip(
+            ("padded", "white_threshold"),
+            (
+                ImageOps.invert(gray),
+                mono.point(lambda v: 255 if v < 115 else 0),
+            ),
         ):
-            candidate = attempt(ImageOps.expand(variant, border=16, fill=255))
+            candidate = attempt(ImageOps.expand(variant, border=16, fill=255), label)
             if vote_hp(bar, candidate, None) is not None:
                 return candidate
             if value is None:
@@ -382,13 +388,13 @@ def ocr_hp(image, region, *, candidates=None, bar=None):
             return value
     crop = image.crop(digit_box(image, region)).convert("L")
     enlarged = ImageOps.autocontrast(crop.resize((4 * crop.width, 4 * crop.height)))
-    raw = attempt(enlarged)
+    raw = attempt(enlarged, "gray")
     if raw is not None:
         return raw
     clean = ImageOps.expand(
         enlarged.point(lambda v: 255 if v < 117 else 0), border=8, fill=255
     )
-    return attempt(clean)
+    return attempt(clean, "binary")
 
 
 def _read_digits(image, maximum, candidates, *, timeout=0.5):
@@ -410,9 +416,11 @@ def _read_digits(image, maximum, candidates, *, timeout=0.5):
             capture_output=True,
             timeout=timeout,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        emit("ocr", error=type(exc).__name__, maximum=maximum)
         return None
     text = result.stdout.decode("ascii", "ignore")
+    emit("ocr", raw=text[:80], maximum=maximum, pct=parse_fraction(text, maximum))
     if candidates is not None and (pair := _fraction(text)):
         candidates.append(pair)
     return parse_fraction(text, maximum)
@@ -465,7 +473,9 @@ def decision_hp(image, gauges, region, recent=None):
 
 def read_hp(image, gauges, digits=None, reported=None, *, bars=None):
     if bars is None:
-        bars = tuple(pct for g in gauges if (pct := g.measure(image)) is not None)
+        raw = tuple(g.measure(image) for g in gauges)
+        emit("tracks", values=raw)
+        bars = tuple(pct for pct in raw if pct is not None)
     estimates = [pct for pct in (*bars, digits, reported) if pct is not None]
     if not estimates:
         return Reading()

@@ -20,6 +20,7 @@ from vista.core.session import atomic_write_text
 
 from .liveness import handoff, publication_lock
 from .survival import Decision, Ledger, Risk
+from .survival_probe import Probe, emit, fields, traced
 from .survival_vision import (
     Gauge,
     MaximumCheck,
@@ -98,6 +99,7 @@ class Monitor:
         self.ledger = Ledger(directory.resolve(), run.name)
         self.config = directory / "gauges.json"
         self.trace = run / "survival.jsonl"
+        self.probe = Probe(run)
         self.risk = Risk()
         self.gauges = []
         self.anchors = None
@@ -138,6 +140,13 @@ class Monitor:
                 log.warning("Ignoring invalid HP calibration; recalibration needed")
 
     def start(self, session):
+        self.probe.record(
+            "start",
+            active=self.active,
+            route=bool(self.escape),
+            gauges=[g.box for g in self.gauges],
+            digits=self.digits,
+        )
         if self.worker or not hasattr(session.runtime, "survival_frame"):
             return
         self.worker = threading.Thread(
@@ -150,6 +159,7 @@ class Monitor:
         self.wake.set()
         if self.worker:
             self.worker.join(timeout=3)
+        self.probe.close()
 
     def _watch(self, session):
         token = ""
@@ -188,6 +198,7 @@ class Monitor:
                 self.reset(stream_lost=True)
                 log.warning("Survival sample failed", exc_info=True)
 
+    @traced
     def intervene(self, session, token):
         control = session.control_dir
 
@@ -208,6 +219,13 @@ class Monitor:
             if not valid() or not self.last.confirmed or now - self.seen > 2:
                 return
             self.pending = "survival alert: " + self.last.reason
+            emit(
+                "intervene",
+                event=session.decisions if hasattr(session, "decisions") else None,
+                route=bool(self.escape),
+                checked=now < self.risk.checked_until,
+                reason=self.last.reason,
+            )
             if (
                 not self.escape
                 or now >= self.risk.checked_until
@@ -261,6 +279,7 @@ class Monitor:
             self.activity = None
             self.handled = False
 
+    @traced
     def report(self, args, png):
         with self.lock:
             if self.pending or args["event"] != self.current_event() or not png:
@@ -327,6 +346,7 @@ class Monitor:
                     )
                 now = time.monotonic()
                 self.risk.report(args, now)
+                emit("report", frame=png, **fields(args))
                 if self.retreat_zone != args["zone"]:
                     self._clear_retreat()
                     self.retreat_zone = args["zone"]
@@ -368,6 +388,7 @@ class Monitor:
                 return ToolReply(f"Report failed: {exc}", success=False)
 
     def write(self, **fields):
+        self.probe.record("guard", **fields)
         try:
             with self.trace.open("a", encoding="utf8") as f:
                 print(
@@ -491,6 +512,7 @@ class Monitor:
             if digits is not None and digits >= 45 and half:
                 return Reading(digits, "digits", local.bars, digits, reported), image
             agreed = vote_hp(local.pct, digits, reported)
+            emit("vote", bar=local.pct, digits=digits, model=reported, agreed=agreed)
             if disputed and agreed is not None:
                 if agreed < 45:
                     source = "fraction_and_report" if reported < 45 else "digits"
@@ -540,6 +562,7 @@ class Monitor:
                 local = Reading(None, "conflict", local.bars)
         return local, image
 
+    @traced
     def before_action(self, event, hp, name, rescue, png=None, arguments=None):
         reported = round(100 * hp[0] / hp[1], 2) if hp else None
         low = reported is not None and reported < 45
@@ -547,6 +570,8 @@ class Monitor:
             png, reported, rescue == "escape", hp[1] if hp else None
         )
         # Exact current/max text can resolve a dispute closer to the threshold
+        if self.probe.enabled:
+            emit("evidence", event=event, frame=png, model=hp, reading=asdict(local))
         # than the estimated pixel endpoint. Keep the margin for bar-only reads.
         conflict = (
             local.pct is not None
@@ -646,6 +671,7 @@ class Monitor:
                 )
             return ""
 
+    @traced
     def observe(self, png, *, origin="step", reported=None):
         started = time.monotonic()
         with self.lock:
@@ -661,6 +687,7 @@ class Monitor:
                 region = self.digits
         # Let normal steps publish fresh frames while a background OCR runs.
         candidates = []
+        emit("sample", frame=png, origin=origin, region=region, reported=reported)
         try:
             image = Image.open(io.BytesIO(png))
             reading = read_hp(image, gauges, reported=reported)
@@ -683,6 +710,7 @@ class Monitor:
                     )
             if not gauges and not self.digits and self.anchors:
                 measured = self.anchors.measure(png)
+                emit("anchor", result=measured)
                 if measured and measured.get("hp_ratio") is not None:
                     reading = Reading(round(measured["hp_ratio"] * 100, 2), "anchor")
         except (ValueError, OSError, TypeError):
@@ -691,6 +719,7 @@ class Monitor:
             if origin in ("step", "wait"):
                 self.screen = png, reading
             if origin == "video" and self.seen > started:
+                emit("discard", reason="newer frame", candidates=candidates)
                 return Decision()
             if region and region == self.digits and reading.bars:
                 if reading.digits is not None and reading.pct is not None:
