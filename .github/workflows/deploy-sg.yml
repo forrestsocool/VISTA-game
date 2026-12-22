@@ -43,6 +43,8 @@ jobs:
           python -m unittest
           tests/test_survival.py
           tests/test_handbook.py
+          tests/test_vitals_and_survival.py
+          tests/test_knowledge_and_upgrades.py
           tests/test_user_directives.py
           tests/test_audit_dossier.py
           tests/test_audit_todos.py

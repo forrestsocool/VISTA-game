@@ -7,6 +7,39 @@ import argparse
 import sys
 
 
+MODAL_CLOSE_SELECTORS = (
+    ".daily-notice-modal .close-btn",
+    ".modal-wrapper .close-btn",
+    ".due-remind__close",
+    ".el-dialog__headerbtn",
+    ".el-message-box__headerbtn",
+    "div.close",
+)
+
+
+def dismiss_modals(webapp, rounds: int = 5) -> None:
+    """Dismiss stacked Redfinger promotional/expiry modals blocking pad cards."""
+    for _ in range(rounds):
+        clicked = False
+        for selector in MODAL_CLOSE_SELECTORS:
+            loc = webapp.locator(selector)
+            count = loc.count()
+            for idx in range(count):
+                item = loc.nth(idx)
+                try:
+                    if item.is_visible():
+                        item.click(timeout=2_000)
+                        webapp.wait_for_timeout(350)
+                        clicked = True
+                        break
+                except Exception:
+                    continue
+            if clicked:
+                break
+        if not clicked:
+            break
+
+
 def wait_for_player_tab(context, webapp, url_match, start=None):
     # A newly opened tab may still be about:blank when the launch dialog
     # disappears. Pump Playwright events without clicking the launch button twice.
@@ -84,13 +117,8 @@ def main() -> int:
         except Exception:
             pass
         webapp.wait_for_selector(".pad-item.item", timeout=45_000)
-        close = webapp.locator(".daily-notice-modal .close-btn")
-        if close.count():
-            try:
-                close.first.click(timeout=2_000)
-                webapp.wait_for_timeout(400)
-            except Exception:
-                pass
+        webapp.wait_for_timeout(500)
+        dismiss_modals(webapp)
 
         cards = webapp.locator(".pad-item.item")
         target = None
@@ -111,31 +139,31 @@ def main() -> int:
         try:
             target.locator(".func").click(timeout=5_000)
         except Exception:
-            webapp.reload(wait_until="domcontentloaded", timeout=30_000)
-            webapp.wait_for_selector(".pad-item.item", timeout=45_000)
-            close = webapp.locator(".daily-notice-modal .close-btn")
-            if close.count():
-                try:
-                    close.first.click(timeout=2_000)
-                    webapp.wait_for_timeout(400)
-                except Exception:
-                    pass
-            cards = webapp.locator(".pad-item.item")
-            target = None
-            for idx in range(cards.count()):
-                card = cards.nth(idx)
-                try:
-                    text = card.inner_text()
-                except Exception:
-                    continue
-                lines = [line.strip().lower() for line in text.splitlines() if line.strip()]
-                if args.pad_name.lower() in lines:
-                    target = card
-                    break
-            if target is None:
-                print(f"{args.pad_name} card not found after reload", file=sys.stderr)
-                return 2
-            target.locator(".func").click(force=True, timeout=10_000)
+            dismiss_modals(webapp)
+            try:
+                target.locator(".func").click(timeout=5_000)
+            except Exception:
+                webapp.reload(wait_until="domcontentloaded", timeout=30_000)
+                webapp.wait_for_selector(".pad-item.item", timeout=45_000)
+                webapp.wait_for_timeout(500)
+                dismiss_modals(webapp)
+                cards = webapp.locator(".pad-item.item")
+                target = None
+                for idx in range(cards.count()):
+                    card = cards.nth(idx)
+                    try:
+                        text = card.inner_text()
+                    except Exception:
+                        continue
+                    lines = [line.strip().lower() for line in text.splitlines() if line.strip()]
+                    if args.pad_name.lower() in lines:
+                        target = card
+                        break
+                if target is None:
+                    print(f"{args.pad_name} card not found after reload", file=sys.stderr)
+                    return 2
+                target.locator(".func").click(force=True, timeout=10_000)
+        webapp.wait_for_timeout(800)
         start = webapp.get_by_text("开始控制", exact=True)
         player = wait_for_player_tab(context, webapp, url_match, start)
         if player is not None:
