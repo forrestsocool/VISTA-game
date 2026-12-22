@@ -114,6 +114,7 @@ class TaskContext(SessionController):
         self.forced_termination_reason = None
         self._pixel_readout_symbol_by_color = {}
         self._sources: dict[str, tuple[int, Visual]] = {}
+        self._primary_frame_count = 0
         self._frame_paths: dict[int, list[Path]] = {}
         self._records: dict[int, dict[str, Any]] = {}
         self._moments: dict[str, tuple[int, int]] = {}
@@ -478,7 +479,11 @@ class TaskContext(SessionController):
                     "image/webp": ".webp",
                     "image/gif": ".gif",
                 }[visual.mime_type]
-                path = self.frames_dir / f"turn_{index:06d}_frame_0{suffix}"
+                if visual.view == "hp_detail" and self.task.task_id.startswith("cloudphone/"):
+                    path = self.frames_dir / f"hp_{index:06d}{suffix}"
+                else:
+                    path = self.frames_dir / f"turn_{self._primary_frame_count:06d}_frame_0{suffix}"
+                    self._primary_frame_count += 1
                 path.write_bytes(visual.data)
                 path.chmod(0o400)
                 self._sources[visual.source_id] = (index, visual)
@@ -555,7 +560,7 @@ class TaskContext(SessionController):
         views = observations[moment].views
         name = selection.get("view")
         if name is None:
-            if len(views) != 1:
+            if len(views) != 1 and tuple(v.view for v in views) != ("screen", "hp_detail"):
                 raise ValueError("Specify view for a multi-view observation.")
             visual = views[0]
         else:

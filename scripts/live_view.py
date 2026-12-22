@@ -661,6 +661,8 @@ class RunState:
             for view in views:
                 if not isinstance(view, dict):
                     continue
+                if view.get("view") == "hp_detail":
+                    continue
                 w, h = view.get("width"), view.get("height")
                 if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
                     self._screen_size = (w, h)
@@ -672,7 +674,7 @@ class RunState:
             if not str(obs.get("moment", "")).startswith("decision-"):
                 continue
             for view in obs.get("views") or []:
-                if not isinstance(view, dict):
+                if not isinstance(view, dict) or view.get("view") == "hp_detail":
                     continue
                 digest = view.get("sha256")
                 mime = view.get("mime_type")

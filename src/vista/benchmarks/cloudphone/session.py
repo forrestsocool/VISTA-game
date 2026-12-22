@@ -12,7 +12,6 @@ from typing import Any
 from PIL import Image, ImageChops
 
 from vista.core.audit_todos import measurements
-from vista.core.hud_anchor import HudAnchorMonitor
 from vista.core.contracts import (
     Effect,
     EvidenceKind,
@@ -24,6 +23,7 @@ from vista.core.contracts import (
     ToolReply,
     Visual,
 )
+from vista.core.hud_anchor import HudAnchorMonitor
 
 from .environment import (
     DEFAULT_MAX_DECISIONS,
@@ -32,6 +32,7 @@ from .environment import (
     Frame,
     redact_url,
 )
+from .hp_detail import detail_png
 from .layouts import HudLayout
 from .liveness import handoff, publication_lock
 from .profiles import action_specs
@@ -184,19 +185,31 @@ class CloudPhoneSession:
         for index, frame in enumerate(frames):
             moment = f"decision-{decision:04d}-frame-{index}"
             final = index == len(frames) - 1
+            views = [
+                Visual(
+                    VIEW,
+                    moment,
+                    frame.png,
+                    frame.width,
+                    frame.height,
+                    mime_type=frame.mime_type,
+                )
+            ]
+            if final and (detail := detail_png(frame.png, self.survival)):
+                with Image.open(io.BytesIO(detail)) as crop:
+                    views.append(
+                        Visual(
+                            "hp_detail",
+                            moment + "-hp",
+                            detail,
+                            *crop.size,
+                            transform={"label": "HP detail", "source": moment},
+                        )
+                    )
             observations.append(
                 Observation(
                     moment,
-                    (
-                        Visual(
-                            VIEW,
-                            moment,
-                            frame.png,
-                            frame.width,
-                            frame.height,
-                            mime_type=frame.mime_type,
-                        ),
-                    ),
+                    tuple(views),
                     EvidenceKind.CURRENT if final else EvidenceKind.HISTORICAL,
                 )
             )

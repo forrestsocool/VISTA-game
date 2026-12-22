@@ -29,6 +29,7 @@ from .survival_vision import (
     hp_tracks,
     ocr_hp,
     read_hp,
+    vote_hp,
 )
 
 log = logging.getLogger(__name__)
@@ -461,23 +462,45 @@ class Monitor:
         # alone cannot cancel a low report or veto a rescue.
         if local.source == "anchor" and local.pct >= 45:
             local = Reading()
+        checked = False
         # A second resource can remain full while HP falls. Check the actual
         # fraction before vetoing a rescue. This never authorizes a host tap.
         if (
             png
             and region
             and reported is not None
-            and reported < 45
-            and local.pct is not None
-            and local.pct >= 48
-            and maximum == region[4]
+            and maximum
+            and (
+                (reported < 45 and (local.pct is None or local.pct >= 30))
+                or (
+                    reported >= 45
+                    and local.pct is not None
+                    and 30 <= local.pct < 45
+                    and len(local.bars) == 1
+                )
+            )
         ):
             image = image or Image.open(io.BytesIO(png))
-            digits = ocr_hp(image, region)
-            if digits is not None and digits < 45 and abs(digits - reported) <= 3:
-                return Reading(
-                    digits, "fraction_and_report", local.bars, digits, reported
-                ), image
+            half = reported < 45 and any(g.supports_half(image) for g in gauges)
+            disputed = local.pct is None or (local.pct < 45) != (reported < 45)
+            if not disputed and not half:
+                return local, image
+            # A level change can invalidate the stored maximum. Test the new
+            # denominator on this frame only. Never write it to calibration.
+            digits = ocr_hp(image, [*region[:4], maximum], bar=local.pct)
+            if digits is not None and digits >= 45 and half:
+                return Reading(digits, "digits", local.bars, digits, reported), image
+            agreed = vote_hp(local.pct, digits, reported)
+            if disputed and agreed is not None:
+                if agreed < 45:
+                    source = "fraction_and_report" if reported < 45 else "digits"
+                    return Reading(digits, source, local.bars, digits, reported), image
+                if local.pct is not None and local.pct >= 45:
+                    return Reading(
+                        digits, "digits", local.bars, digits, reported
+                    ), image
+            # Avoid repeating the OCR subprocess in decision_hp below.
+            checked = True
         # The leading edge of overlaid numbers can resemble a half-empty
         # track. Seek a second source before latching on one disputed edge.
         uncertain_edge = (
@@ -510,7 +533,7 @@ class Monitor:
                 else None
             )
             image = image or Image.open(io.BytesIO(png))
-            check = decision_hp(image, gauges, region, recent)
+            check = decision_hp(image, gauges, None if checked else region, recent)
             if check.pct is not None:
                 local = check
             elif uncertain_edge:
@@ -648,7 +671,12 @@ class Monitor:
                 if reading.pct < 30 and reading.bars:
                     region = None
             if region:
-                digits = ocr_hp(image, region, candidates=candidates)
+                digits = ocr_hp(
+                    image,
+                    region,
+                    candidates=candidates,
+                    bar=reading.pct if reading.bars else None,
+                )
                 if digits is not None:
                     reading = read_hp(
                         image, gauges, digits, reported, bars=reading.bars

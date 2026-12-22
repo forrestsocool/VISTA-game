@@ -177,6 +177,8 @@ def _replay(path: Path) -> tuple[
                 if observation.get("kind") == "derived":
                     continue
                 for view in _objects(observation.get("views")):
+                    if view.get("view") == "hp_detail":
+                        continue
                     source_id = view.get("source_id")
                     if isinstance(source_id, str) and source_id not in sources:
                         suffix = _IMAGE_SUFFIX.get(view.get("mime_type"), ".png")

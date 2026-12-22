@@ -72,7 +72,7 @@ def action_specs(*, allow_reload: bool = True, survival: bool = False) -> tuple[
     including any device-pixel scale factor.
     """
 
-    image_bound = MAX_FRAMES_PER_DECISION
+    image_bound = MAX_FRAMES_PER_DECISION + int(survival)
     intent = {
         "topic": {"type": "string", "minLength": 1, "maxLength": 80,
                   "description": "Exact feature or item label on entry or change, for automatic recall."},
@@ -550,7 +550,9 @@ def make_profile(
             "is uncertain, stop. Record actual consumption priority separately from previews."
         )
     if survival:
+        from .hp_detail import PROMPT
         vista_tools += ("report_survival",)
+        system += "\nIf a second image labelled HP detail is present, use it to verify hp. " + PROMPT
         system += (
             "\nEvery screen action requires hp=[current,max] from the latest player HUD, even in menus. "
             "Check the leading digit against bar length. Use null on mismatch or unreadable text. Never guess, "

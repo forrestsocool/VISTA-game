@@ -8,6 +8,7 @@ import re
 import shutil
 import statistics
 import subprocess
+import time
 from dataclasses import dataclass
 
 import numpy as np
@@ -315,7 +316,19 @@ def digit_box(image, region):
     return x, y, x + w, y + h
 
 
-def ocr_hp(image, region, *, candidates=None):
+def vote_hp(bar, digits, model):
+    """One vote per modality. Never average across the retreat threshold."""
+    votes = [v for v in (bar, digits, model) if v is not None]
+    for v in (model, digits, bar):
+        if (
+            v is not None
+            and sum((u < 45) == (v < 45) and abs(u - v) <= 7 for u in votes) >= 2
+        ):
+            return v
+    return None
+
+
+def ocr_hp(image, region, *, candidates=None, bar=None):
     """Optional independent check. Never accept a guessed denominator."""
     if not region or not shutil.which("tesseract"):
         return None
@@ -334,21 +347,51 @@ def ocr_hp(image, region, *, candidates=None):
     white = Image.fromarray(np.asarray(patch).min(axis=2))
     mono = ImageOps.autocontrast(white.resize((6 * w, 6 * h), Image.Resampling.LANCZOS))
     high_contrast = ImageOps.expand(ImageOps.invert(mono), border=16, fill=255)
-    value = _read_digits(high_contrast, maximum, candidates)
-    if value is not None:
+    deadline = time.monotonic() + 1.5
+
+    def attempt(pixels):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        return _read_digits(pixels, maximum, candidates, timeout=min(remaining, 0.5))
+
+    value = attempt(high_contrast)
+    if value is not None and (bar is None or vote_hp(bar, value, None) is not None):
         return value
+    if bar is not None:
+        # Digits at the left edge can disappear under a highlight. Retry with
+        # extra outline context, then suppress the coloured background.
+        padded = image.crop(
+            (max(0, x - 2), max(0, y - 1), min(image.width, x + w + 2), y + h)
+        ).convert("RGB")
+        gray = Image.fromarray(np.asarray(padded).min(axis=2))
+        gray = ImageOps.autocontrast(
+            gray.resize((6 * gray.width, 6 * gray.height), Image.Resampling.LANCZOS)
+        )
+        for variant in (
+            ImageOps.invert(gray),
+            mono.point(lambda v: 255 if v < 115 else 0),
+        ):
+            candidate = attempt(ImageOps.expand(variant, border=16, fill=255))
+            if vote_hp(bar, candidate, None) is not None:
+                return candidate
+            if value is None:
+                value = candidate
+        # Keep disagreement visible to read_hp instead of silently accepting the bar.
+        if value is not None:
+            return value
     crop = image.crop(digit_box(image, region)).convert("L")
     enlarged = ImageOps.autocontrast(crop.resize((4 * crop.width, 4 * crop.height)))
-    raw = _read_digits(enlarged, maximum, candidates)
+    raw = attempt(enlarged)
     if raw is not None:
         return raw
     clean = ImageOps.expand(
         enlarged.point(lambda v: 255 if v < 117 else 0), border=8, fill=255
     )
-    return _read_digits(clean, maximum, candidates)
+    return attempt(clean)
 
 
-def _read_digits(image, maximum, candidates):
+def _read_digits(image, maximum, candidates, *, timeout=0.5):
     stream = io.BytesIO()
     image.save(stream, format="PNG")
     try:
@@ -365,7 +408,7 @@ def _read_digits(image, maximum, candidates):
             input=stream.getvalue(),
             env={**os.environ, "OMP_THREAD_LIMIT": "1"},
             capture_output=True,
-            timeout=0.5,
+            timeout=timeout,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

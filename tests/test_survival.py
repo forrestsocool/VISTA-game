@@ -18,6 +18,29 @@ def frame(hp, color="lime", y=10):
 
 
 class GaugeTests(unittest.TestCase):
+    def test_consensus_requires_two_sources_on_same_side(self):
+        from vista.benchmarks.cloudphone.survival_vision import vote_hp
+
+        self.assertIsNone(vote_hp(44, 46, None))
+        self.assertIsNone(vote_hp(None, None, 2))
+        self.assertEqual(vote_hp(100, 12, 11), 11)
+        self.assertEqual(vote_hp(15, 14, 90), 14)
+        self.assertIsNone(vote_hp(18, 31, 50))
+
+    def test_ocr_retries_truncated_leading_digit_within_budget(self):
+        from unittest.mock import patch
+
+        from vista.benchmarks.cloudphone import survival_vision as vision
+
+        with (
+            patch.object(vision.shutil, "which", return_value="tesseract"),
+            patch.object(vision, "_read_digits", side_effect=[1.8, 11.14]) as recognize,
+        ):
+            self.assertEqual(
+                vision.ocr_hp(frame(12), [80, 10, 90, 12, 5348], bar=12), 11.14
+            )
+            self.assertEqual(recognize.call_count, 2)
+
     def test_adjacent_full_resource_never_replaces_low_player_health(self):
         from vista.benchmarks.cloudphone.survival_vision import hp_tracks
 
@@ -311,6 +334,41 @@ class Browser:
 
 
 class SessionTests(unittest.TestCase):
+    def test_detail_only_for_latest_frame_and_optional(self):
+        import os
+        from unittest.mock import patch
+
+        self.create("guard")
+        frames = browser_step(60).frames + browser_step(20).frames
+        self.assertEqual(len(self.session._bundle(frames, 1).observations[-1].views), 1)
+        self.monitor.gauges = [Gauge.learn(frame(100), (20, 10, 200, 12), 100)]
+        with patch.dict(os.environ, VISTA_HP_DETAIL="1"):
+            first, last = self.session._bundle(frames, 2).observations
+            self.assertEqual(len(first.views), 1)
+            self.assertEqual([v.view for v in last.views], ["screen", "hp_detail"])
+            self.assertEqual(last.views[0].data, frames[-1].png)
+            self.assertEqual(last.views[1].transform["source"], last.moment)
+        with patch.dict(os.environ, VISTA_HP_DETAIL="0"):
+            self.assertEqual(
+                len(self.session._bundle(frames, 3).observations[-1].views), 1
+            )
+
+    def test_low_fraction_after_level_change_does_not_rewrite_maximum(self):
+        from unittest.mock import patch
+
+        self.create("guard")
+        m = self.monitor
+        m.gauges = [Gauge.learn(frame(100), (20, 10, 200, 12), 100)]
+        m.digits = [90, 10, 50, 12, 7111]
+        with patch(
+            "vista.benchmarks.cloudphone.survival_monitor.ocr_hp", return_value=11.14
+        ) as ocr:
+            m.before_action(1, [596, 5348], "tap", None, browser_step(82).frames[0].png)
+            self.assertEqual(ocr.call_args.args[1][-1], 5348)
+        self.assertTrue(m.danger)
+        self.assertEqual(m.digits[-1], 7111)
+        self.assertFalse(self.browser.calls)
+
     def create(self, mode):
         import tempfile
         from pathlib import Path
@@ -428,6 +486,7 @@ class SessionTests(unittest.TestCase):
         result = executor.execute("wait", {"ms": 30000, "hp": [100, 100]}, "c")
         self.assertTrue(result.success, result.text)
         self.assertIn("Disengage", result.text)
+        self.assertEqual(len(result.images), 2)
         self.assertEqual(self.session.decisions, 1)
         self.assertEqual(self.browser.calls, [("wait", {"ms": 2000})])
 
@@ -728,7 +787,9 @@ class SessionTests(unittest.TestCase):
             self.assertFalse(self.monitor.handled)
             probe.assert_called_once_with("wait", {"ms": 0})
         with patch.object(Target, "matches", return_value=False):
-            with patch.object(self.browser, "act", return_value=browser_step(15)) as probe:
+            with patch.object(
+                self.browser, "act", return_value=browser_step(15)
+            ) as probe:
                 self.monitor.intervene(self.session, "")
                 self.assertTrue(self.monitor.wait_for_target)
                 self.assertFalse(self.monitor.handled)
