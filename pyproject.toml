@@ -39,6 +39,10 @@ aigamestore = [
 ]
 cloudphone = [
   "playwright==1.45.0",
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.34,<1",
+    "watchfiles>=1,<2",
+    "orjson>=3.10,<4",
 ]
 babyvision = [
   # The official answer extraction uses the `regex` engine's recursive groups.

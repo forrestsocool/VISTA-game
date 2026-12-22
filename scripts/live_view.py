@@ -4,8 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import base64
-import hmac
 import json
 import math
 import os
@@ -17,10 +15,8 @@ from bisect import bisect_left, insort_right
 from collections import Counter, deque
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -375,7 +371,9 @@ class RunState:
         self._order_lock = threading.Lock()
         self.wentian = Wentian(self.run_container)
         self._lock = threading.Lock()
-        self._segment_cache: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
+        self.index = None
+        self._sync_lock = threading.Lock()
+        self._generation = 0
         self._events_path: Path | None = None
         self._events_offset = 0
         self._events_inode: int | None = None
@@ -389,6 +387,7 @@ class RunState:
         self._recent_actions: deque[dict[str, Any]] = deque(maxlen=MAX_RECENT_ACTIONS)
         self._current_frame: str | None = None
         self._frames: dict[str, str] = {}
+        self._new_frames = {}
         self._latest_image_dir_mtime: tuple[int, int] | None = None
         self._latest_image_path: Path | None = None
 
@@ -418,6 +417,11 @@ class RunState:
         return self.input_dir.parent if self.input_dir.name == "run" else self.input_dir
 
     def latest_image(self) -> Path | None:
+        if self.index is not None:
+            return self.index.latest
+        return self.scan_image()
+
+    def scan_image(self):
         roots = (
             self.root / "artifacts" / "context" / "visuals",
             self.root / "transport" / "visible" / "screenshots",
@@ -571,36 +575,18 @@ class RunState:
         io_dir = self.root / "transport" / "io"
         if not io_dir.is_dir():
             return []
-        segments = sorted(io_dir.glob("segment_*.stdout.jsonl"))
-        combined: list[dict[str, Any]] = []
-        with self._lock:
-            seen_names = set()
-            for segment in segments:
-                name = segment.name
-                seen_names.add(name)
-                try:
-                    stat = segment.stat()
-                except OSError:
-                    continue
-                cached = self._segment_cache.get(name)
-                if (
-                    cached is not None
-                    and cached[0] == stat.st_size
-                    and cached[1] == stat.st_mtime_ns
-                ):
-                    parsed = cached[2]
-                else:
-                    parsed = self._parse_segment(segment)
-                    self._segment_cache[name] = (stat.st_size, stat.st_mtime_ns, parsed)
-                combined.extend(parsed)
-            stale = set(self._segment_cache) - seen_names
-            for name in stale:
-                self._segment_cache.pop(name, None)
-        if len(combined) > MAX_TIMELINE_ITEMS:
-            return combined[-MAX_TIMELINE_ITEMS:]
-        return combined
+        if self.index is not None:
+            return self.index.page()["items"]
+        segments = sorted(io_dir.glob("segment_*.stdout.jsonl"), key=lambda p: int(p.name.split("_")[1].split(".")[0]))
+        combined = []
+        for segment in reversed(segments):
+            combined[:0] = self._parse_segment(segment)
+            if len(combined) >= MAX_TIMELINE_ITEMS:
+                break
+        return combined[-MAX_TIMELINE_ITEMS:]
 
     def _reset_event_state(self, path: Path) -> None:
+        self._generation += 1
         self._events_path = path
         self._events_offset = 0
         self._decisions = 0
@@ -613,6 +599,7 @@ class RunState:
         self._recent_actions.clear()
         self._current_frame = None
         self._frames.clear()
+        self._new_frames.clear()
         self._sim_ts = self._anchor_start_ts(path)
         self._last_action_tool = "tap"
         self._last_tap_bucket = None
@@ -630,44 +617,31 @@ class RunState:
 
     def _sync_events(self) -> None:
         path = self.root / "artifacts" / "events.jsonl"
-        try:
-            stat = path.stat()
-        except OSError:
-            return
-        with self._lock:
-            if (
-                self._events_path != path
-                or self._events_inode != stat.st_ino
-                or stat.st_size < self._events_offset
-            ):
-                self._reset_event_state(path)
-                self._events_inode = stat.st_ino
-            if stat.st_size == self._events_offset:
-                return
+        # Only the index writer advances this cursor. Stat the open descriptor
+        # after acquiring ownership, including on truncation and rotation.
+        with self._sync_lock:
             try:
-                with path.open("rb") as stream:
-                    stream.seek(self._events_offset)
-                    chunk = stream.read()
-            except OSError:
+                stream = path.open("rb")
+            except FileNotFoundError:
                 return
-            if not chunk:
-                return
-            last_newline = chunk.rfind(b"\n")
-            if last_newline < 0:
-                return
-            complete = chunk[: last_newline + 1]
-            self._events_offset += len(complete)
-            for raw_line in complete.splitlines():
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(event, dict):
-                    self._apply_event(event)
-            self._analytics_cache_key = None
+            with stream:
+                stat = os.fstat(stream.fileno())
+                if (self._events_path != path or self._events_inode != stat.st_ino
+                        or stat.st_size < self._events_offset):
+                    self._reset_event_state(path)
+                    self._events_inode = stat.st_ino
+                stream.seek(self._events_offset)
+                while stream.tell() < stat.st_size:
+                    line = stream.readline()
+                    if not line.endswith(b"\n"):
+                        break
+                    try:
+                        event = json.loads(line)
+                        if isinstance(event, dict):
+                            self._apply_event(event)
+                    except (ValueError, TypeError, OverflowError):
+                        pass
+                    self._events_offset = stream.tell()
 
     def _update_screen_size(self, observations: Any) -> None:
         if not isinstance(observations, list):
@@ -699,6 +673,7 @@ class RunState:
                 if (isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)
                         and mime in ARTIFACT_IMAGE_MIME_TYPES.values()):
                     self._frames[digest] = mime
+                    self._new_frames[digest] = mime
                     return digest
         return None
 
@@ -881,12 +856,15 @@ class RunState:
             if isinstance(raw_ts, (float, int)) and 0 < raw_ts < 253402214400:
                 step = self._step_metrics[-1]
                 step["ts"] = raw_ts
+                step["recorded"] = True
                 insort_right(self._timed_steps, step, key=lambda s: s["ts"])
             self._last_action_tool = ""
             self._last_tap_bucket = None
 
     def trend(self, span: int, end: int = 0) -> dict[str, Any]:
         """Return one window of equal time intervals. Missing samples stay empty."""
+        if self.index is not None:
+            return self.index.trend(span, end)
         self._sync_events()
         interval = span // TREND_BINS
         with self._lock:
@@ -901,6 +879,10 @@ class RunState:
             steps = timed[lo:hi]
             first = timed[0]["ts"]
 
+        return self.trend_points(steps, first, latest, start, end, interval)
+
+    @classmethod
+    def trend_points(cls, steps, first, latest, start, end, interval):
         points = []
         offset = 0
         for i in range(TREND_BINS):
@@ -911,7 +893,7 @@ class RunState:
             if not chunk:
                 points.append(None)
                 continue
-            stats = self._window_stats(chunk)
+            stats = cls._window_stats(chunk)
             points.append({
                 "steps": len(chunk),
                 "change_rate": stats["change_rate"] if stats["observed"] else None,
@@ -1302,7 +1284,8 @@ class RunState:
 
     def snapshot(self, *, live_info: dict[str, Any] | None = None) -> dict[str, Any]:
         root = self.root
-        self._sync_events()
+        if self.index is None:
+            self._sync_events()
         result = _read_dict(root / "result.json") or {}
         manifest = _read_dict(root / "manifest.json") or {}
         latest = self.latest_image()
@@ -1356,7 +1339,7 @@ class RunState:
             "live": live_info,
             "recent_actions": recent_actions,
             "latest_image": latest.name if latest else None,
-            "latest_image_mtime": latest.stat().st_mtime_ns if latest else None,
+            "latest_image_mtime": latest.stat().st_mtime_ns if latest and latest.is_file() else None,
             "timeline": timeline,
             "commands": commands,
             "user_directives": user_directives,
@@ -1368,125 +1351,21 @@ class RunState:
         }
 
 
-class Handler(BaseHTTPRequestHandler):
-    monitor: TakeoverMonitor | None = None
+class Handler:
+    """Device bindings and the existing command protocol, independent of HTTP."""
     state: RunState
-    live: LiveCapture | None
-    capture_mode: str
+    live = None
+    monitor = None
+    capture_mode = "artifacts"
     auth_user = b"vista"
     auth_password = b""
 
-    def _require_auth(self) -> bool:
-        if not self.auth_password:
-            return True
-        # The tunnel edge appends its protocol even if the visitor supplies a header.
-        forwarded = self.headers.get_all("X-Forwarded-Proto", ())
-        if any(proto.strip().lower() != "https" for value in forwarded for proto in value.split(",")):
-            self._send_json({"ok": False, "message": "Use HTTPS for the public console"}, HTTPStatus.FORBIDDEN)
-            return False
+    def _send_json(self, response, status=200):
+        self.result = (response, status)
 
-        scheme, _, token = self.headers.get("Authorization", "").partition(" ")
-        if scheme.lower() == "basic" and token:
-            try:
-                decoded = base64.b64decode(token.strip(), validate=True)
-            except ValueError:
-                pass
-            else:
-                user, separator, password = decoded.partition(b":")
-                valid_user = hmac.compare_digest(user, self.auth_user)
-                valid_password = hmac.compare_digest(password, self.auth_password)
-                if separator and valid_user and valid_password:
-                    return True
-
-        self.send_response(HTTPStatus.UNAUTHORIZED)
-        self.send_header("WWW-Authenticate", 'Basic realm="VISTA Live Console", charset="UTF-8"')
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", "0")
-        self.close_connection = True
-        self.end_headers()
-        return False
-
-    def do_GET(self) -> None:
-        parsed = urlparse(self.path)
-        if parsed.path != "/healthz" and not self._require_auth():
-            return
-        if re.fullmatch(r"/api/wentian/frame/[0-9a-f]{32}", parsed.path):
-            image = self.state.wentian.image(parsed.path.rsplit("/", 1)[-1])
-            if image is None:
-                self.send_error(HTTPStatus.NOT_FOUND)
-            else:
-                self._send_bytes(*image)
-            return
-        if parsed.path == "/api/handoff":
-            token = handoff(self.state.control_dir)
-            paused = token.startswith("paused")
-            stamp, reason = self.monitor.pause_detail if self.monitor else ("", "")
-            self._send_json({"paused": paused, "reason": reason if paused and stamp == token else ""})
-            return
-        if parsed.path == "/api/trend":
-            params = parse_qs(parsed.query)
-            try:
-                span = int(params.get("span", ["3600"])[0])
-                end = int(params.get("end", ["0"])[0])
-            except ValueError:
-                span, end = 0, 0
-            if span not in TREND_WINDOWS or not 0 <= end < 253402214400:
-                self._send_json({"error": "时间范围无效"}, HTTPStatus.BAD_REQUEST)
-                return
-            self._send_json(self.state.trend(span, end))
-            return
-        if parsed.path == "/api/state":
-            if self.live is not None:
-                self.live.touch_viewer()
-            live_info = {
-                "mode": self.capture_mode,
-                **(self.live.status() if self.live is not None else {}),
-            }
-            payload = json.dumps(
-                self.state.snapshot(live_info=live_info),
-                ensure_ascii=False,
-            ).encode("utf-8")
-            self._send_bytes(payload, "application/json; charset=utf-8")
-            return
-        if parsed.path == "/live.jpg":
-            if self.live is None:
-                self.send_error(HTTPStatus.NOT_FOUND)
-                return
-            frame, _updated, _error = self.live.latest()
-            if not frame:
-                self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
-                return
-            self._send_bytes(frame, "image/jpeg")
-            return
-        if parsed.path == "/stream.mjpg":
-            self._stream_mjpeg()
-            return
-        if parsed.path.startswith("/api/frame/"):
-            frame = self.state.replay_frame(parsed.path.removeprefix("/api/frame/"))
-            if frame is None:
-                self.send_error(HTTPStatus.NOT_FOUND)
-            else:
-                self._send_bytes(*frame)
-            return
-        if parsed.path == "/latest.png":
-            latest = self.state.latest_image()
-            if latest is None:
-                self.send_error(HTTPStatus.NOT_FOUND)
-                return
-            try:
-                payload = latest.read_bytes()
-            except OSError:
-                self.send_error(HTTPStatus.NOT_FOUND)
-                return
-            self._send_bytes(payload, ARTIFACT_IMAGE_MIME_TYPES[latest.suffix.lower()])
-            return
-        if parsed.path == "/healthz":
-            self._send_bytes(b"ok\n", "text/plain; charset=utf-8")
-            return
-        if parsed.path != "/":
-            self.send_error(HTTPStatus.NOT_FOUND)
-            return
-        self._send_bytes(INDEX_HTML.encode("utf-8"), "text/html; charset=utf-8")
+    def command(self, payload, length):
+        self._dispatch(payload, length)
+        return self.result
 
     def _handle_structured_action(self, action: str, payload: dict[str, Any], raw_len: int) -> bool:
         if action in {"playbook_replace", "playbook_append", "playbook_clear"}:
@@ -1551,39 +1430,12 @@ class Handler(BaseHTTPRequestHandler):
 
         return False
 
-    def do_POST(self) -> None:
-        parsed = urlparse(self.path)
-        if parsed.path not in ("/api/command", "/api/wentian"):
-            self.send_error(HTTPStatus.NOT_FOUND)
-            return
-        if not self._require_auth():
-            return
-        if parsed.path == "/api/wentian" and self.headers.get("X-Wentian") != "1":
-            self.send_error(HTTPStatus.FORBIDDEN)
-            return
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            length = 0
-        if length <= 0 or length > MAX_PLAYBOOK_REQUEST_BYTES:
-            self._send_json({"ok": False, "message": "无效的请求长度"}, HTTPStatus.BAD_REQUEST)
-            return
-        try:
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            self._send_json({"ok": False, "message": "无法解析请求内容"}, HTTPStatus.BAD_REQUEST)
-            return
-        if not isinstance(payload, dict):
-            self._send_json({"ok": False, "message": "请求格式无效"}, HTTPStatus.BAD_REQUEST)
-            return
+    def do_POST(self):
+        # Legacy in-process callers pass a bounded command body.
+        length = int(self.headers["Content-Length"])
+        self._dispatch(json.loads(self.rfile.read(length)), length)
 
-        if parsed.path == "/api/wentian":
-            status, response = self.state.wentian.request(payload)
-            if status == 200 and payload.get("stream") is True and response.get("pending"):
-                self._stream_analysis(payload["session"], response)
-                return
-            self._send_json(response, HTTPStatus(status))
-            return
+    def _dispatch(self, payload, length):
         action = str(payload.get("action") or "").strip().lower()
         if action and self._handle_structured_action(action, payload, length):
             return
@@ -1625,74 +1477,12 @@ class Handler(BaseHTTPRequestHandler):
             text = text[10:].strip()
         self._handle_structured_action("nudge", {"text": text}, length)
 
-    def _stream_analysis(self, sid, response):
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Accel-Buffering", "no")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.close_connection = True
-        previous = None
-        sent = 0
-        try:
-            while True:
-                state = (response.get("draft"), response.get("waiting"))
-                if not response.get("pending") or state != previous or time.monotonic() - sent > 10:
-                    packet = response if previous is None or not response.get("pending") else {
-                        "draft": state[0], "waiting": state[1], "pending": True}
-                    self.wfile.write((json.dumps(packet) + "\n").encode())
-                    self.wfile.flush()
-                    previous, sent = state, time.monotonic()
-                if not response.get("pending"):
-                    break
-                time.sleep(.12)
-                _, response = self.state.wentian.request({"session": sid})
-        except ConnectionError:
-            pass  # The session survives a disconnected client.
-
-    def _stream_mjpeg(self) -> None:
-        if self.live is None:
-            self.send_error(HTTPStatus.NOT_FOUND)
-            return
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        last_seq = -1
-        try:
-            while not self.live._stop.is_set():
-                frame, seq, _updated, _error = self.live.wait_next(last_seq, timeout=1.0)
-                if frame and seq != last_seq:
-                    last_seq = seq
-                    self.wfile.write(b"--frame\r\n")
-                    self.wfile.write(b"Content-Type: image/jpeg\r\n")
-                    self.wfile.write(f"Content-Length: {len(frame)}\r\n\r\n".encode("ascii"))
-                    self.wfile.write(frame)
-                    self.wfile.write(b"\r\n")
-                    self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, OSError):
-            return
-
-    def _send_json(self, payload: dict[str, Any], status: HTTPStatus = HTTPStatus.OK) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def _send_bytes(self, payload: bytes, content_type: str) -> None:
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
-    def log_message(self, _format: str, *_args: Any) -> None:
-        return
+def console_app(handler=Handler):
+    if __package__:
+        from .console_api import create_app
+    else:
+        from console_api import create_app
+    return create_app(handler, INDEX_HTML, MAX_PLAYBOOK_REQUEST_BYTES, ARTIFACT_IMAGE_MIME_TYPES)
 
 
 INDEX_HTML = r'''<!doctype html>
@@ -2193,6 +1983,7 @@ INDEX_HTML = r'''<!doctype html>
           <button data-filter="巡检">巡检</button><button data-filter="系统">系统</button><button data-filter="解说">解说</button>
         </div>
         <div id="timeline"></div>
+        <button id="olderLog" class="ghost" hidden>加载更早的记录</button>
       </section>
     </div>
     <div id="pane-docs" class="tabPane">
@@ -2356,7 +2147,8 @@ function openTab(name) {
   document.querySelectorAll('.tabPane').forEach(p => p.classList.toggle('active', p.id === 'pane-' + name));
   $('newOrder').hidden = name === 'orders' || name === 'ask';
   if (name === 'ask') openAsk();
-  if (latestState) renderWorkspace(latestState);
+  if (latestState) {mergeDetails(latestState,name);renderWorkspace(latestState);}
+  loadDetails();
 }
 document.querySelectorAll('[data-tab],[data-open]').forEach(btn => {
   btn.onclick = () => openTab(btn.dataset.tab || btn.dataset.open);
@@ -2382,6 +2174,7 @@ $('toggleGuideRaw').addEventListener('click', () => {
 });
 
 function setPlaybookEditMode(editing, append = false) {
+  if (editing && !latestState?.documents) {showToast('攻略正在加载，请稍候',true);return;}
   if (editing && appendMode !== append && pbDirty) {
     if (!confirm('切换编辑方式会放弃未保存的内容，确定继续吗？')) return;
     pbDirty = false;
@@ -2512,7 +2305,7 @@ let handoffVersion = 0;
 async function updateHandoff() {
   const version = ++handoffVersion;
   try {
-    const data = await (await fetch('/api/handoff', {cache:'no-store'})).json();
+    const data = await readJSON('/api/handoff');
     if (version !== handoffVersion) return;
     if (typeof data.paused !== 'boolean') throw Error('无法确认状态');
     pauseReason = data.reason || '';
@@ -2527,8 +2320,11 @@ async function updateHandoff() {
     if (version === handoffVersion) { handoffKnown = false; renderHandoff(); }
   }
 }
-updateHandoff();
-setInterval(updateHandoff, 3000);
+async function pollControl() {
+  try { if (!document.hidden) await updateHandoff(); }
+  finally { setTimeout(pollControl, 3000); }
+}
+pollControl();
 
 async function sendControl() {
   const input = $('composerInput');
@@ -2817,7 +2613,10 @@ function renderMetrics(state) {
   if (Date.now() >= refreshAt && (!end || !trend)) loadTrend();
 }
 
+let trendController;
 async function loadTrend(reset=false) {
+  trendController?.abort();
+  trendController = new AbortController();
   const request = ++trendRequest;
   refreshAt = Infinity;
   if (reset) {
@@ -2826,9 +2625,7 @@ async function loadTrend(reset=false) {
     drawTrend();
   }
   try {
-    const res = await fetch('/api/trend?span='+span+'&end='+end, {cache:'no-store'});
-    if (!res.ok) throw Error();
-    const data = await res.json();
+    const data = await readJSON('/api/trend?span='+span+'&end='+end,trendController,10000);
     if (request !== trendRequest) return;
     if (trend?.end !== data.end) pinned = null;
     trend = data;
@@ -2949,6 +2746,7 @@ $('plot').onkeydown = e => {
 new ResizeObserver(drawTrend).observe($('plot'));
 
 function renderDocuments(state) {
+  $('pbModeEdit').disabled = $('pbModeAppend').disabled = !state.documents;
   const docs = state.documents || {};
   const g = docs.guide || { content: state.guide || '', chars: (state.guide || '').length };
   const w = docs.working || { content: state.working || '', chars: (state.working || '').length };
@@ -3174,19 +2972,26 @@ async function cancelUserDirective(directiveId) {
   } catch (e) { showToast('取消失败：' + e, true); }
 }
 
+let livePending = false;
 function refreshLiveFrame() {
-  if (liveMode !== 'live') return;
+  if (liveMode !== 'live' || livePending || document.hidden) return;
+  livePending = true;
   const img = $('stream');
   const stage = $('stage');
   const empty = $('screenEmpty');
   const probe = new Image();
+  const deadline = setTimeout(()=>{probe.src='';livePending=false;},5000);
   probe.onload = () => {
+    clearTimeout(deadline);
+    livePending = false;
     if (liveMode !== 'live' || liveFps > 2) return;
     img.src = probe.src;
     stage.hidden = false;
     empty.hidden = true;
   };
   probe.onerror = () => {
+    clearTimeout(deadline);
+    livePending = false;
     if (liveMode !== 'live' || liveFps > 2) return;
     if (lastArtifactImage) {
       img.src = '/latest.png?t=' + encodeURIComponent(lastArtifactImage);
@@ -3268,14 +3073,76 @@ function ensureLiveLoop(mode, fps) {
   }
 }
 
-async function tick() {
+async function readJSON(url,controller=new AbortController(),ms=5000) {
+  const timer=setTimeout(()=>controller.abort(),ms);
   try {
-    const state = await (await fetch('/api/state', { cache: 'no-store' })).json();
+    const res=await fetch(url,{cache:'no-store',signal:controller.signal});
+    if (!res.ok) throw Error(String(res.status));
+    return await res.json();
+  } finally { clearTimeout(timer); }
+}
+const details = {};
+let pendingDetail, pendingTick, events, received=0, retryAt=0;
+function mergeDetails(state,tab) {
+  const cached = details[tab];
+  if (!cached) return;
+  if (tab==='docs') state.documents=cached.data;
+  if (tab==='orders') Object.assign(state,cached.data);
+  if (tab==='stream') {
+    state.timeline=cached.data.timeline;
+    state.analytics.evolution_feed=cached.data.evolution_feed;
+    $('olderLog').hidden=!cached.data.next;
+  }
+}
+$('olderLog').onclick=async()=>{
+  const btn=$('olderLog'), page=details.stream?.data;
+  if (!page?.next || btn.disabled) return;
+  btn.disabled=true;
+  try {
+    const older=await readJSON('/api/timeline?cursor='+encodeURIComponent(page.next));
+    if (page!==details.stream?.data) return;
+    page.timeline=[...older.items,...page.timeline];
+    page.next=older.next;
+    if (activeTab==='stream') {mergeDetails(latestState,'stream');renderLog(latestState);}
+  } catch {showToast('读取历史记录失败，请重试',true);}
+  finally {btn.disabled=false;}
+};
+async function loadDetails() {
+  const tab=activeTab, version=latestState?.versions?.[tab];
+  if (!version || details[tab]?.version===version) return;
+  if (pendingDetail?.tab===tab && pendingDetail.version===version) return;
+  pendingDetail?.controller.abort();
+  const req=pendingDetail={tab,version,controller:new AbortController()};
+  try {
+    const data=await readJSON('/api/details/'+tab,req.controller);
+    if (pendingDetail!==req || latestState.versions?.[tab]!==version) return;
+    details[tab]={version,data};
+    mergeDetails(latestState,tab);
+    if (activeTab===tab) renderWorkspace(latestState);
+  } catch(e) {
+    if (pendingDetail===req && activeTab===tab) showToast('资料加载失败，正在重试',true);
+  } finally { if (pendingDetail===req) pendingDetail=null; }
+}
+async function tick() {
+  if (pendingTick) return pendingTick;
+  const start=received;
+  pendingTick=readJSON('/api/state?light=true').then(state=>{
+    if (start===received) applyState(state);
+  }).catch(()=>{
+    if (start===received) {stateKnown=false;renderHandoff();$('updated').textContent='连接中断';}
+  }).finally(()=>{pendingTick=null;});
+  return pendingTick;
+}
+function applyState(state) {
+  try {
+    if (!state.analytics) state.analytics={};
+    mergeDetails(state,activeTab);
     latestState = state;
+    loadDetails();
     const pad = state.run_dir?.match(/cloudphone-(m\d+)-/i)?.[1];
     $('instance').hidden = !pad;
     $('instance').textContent = pad ? '云手机 '+pad.toUpperCase() : '';
-    stateKnown = !!state.status;
+    stateKnown = !!state.status && !state.stale && state.status!=='loading';
     renderHandoff();
     $('status').textContent = ({running:'运行中',waiting:'等待中',completed:'已完成',finished:'已结束',failed:'异常'})[state.status] || state.status;
     $('status').className = 'pill ' + state.status;
@@ -3284,7 +3151,8 @@ async function tick() {
       : (state.effort || '');
     $('model').textContent = [state.model, effortTag].filter(Boolean).join(' · ') || 'model';
     $('decisions').textContent = `${state.decisions ?? 0} 步`;
-    $('updated').textContent = '北京时间 ' + clockTime.format(Date.now());
+    $('updated').textContent = state.status==='loading' ? '正在同步记录…' :
+      state.stale ? '数据延迟，显示上次记录' : '北京时间 ' + clockTime.format(Date.now());
 
     if (state.screen_size) {
       screenSize = state.screen_size;
@@ -3506,8 +3374,33 @@ $('proofBefore').onclick = ()=>showProof(proofIndex,'before');
 $('proofAfter').onclick = ()=>showProof(proofIndex,'after');
 $('proofPlay').onclick = ()=>showProof(proofIndex,'before',true);
 $('evidence').onclose = ()=>{ clearTimeout(proofTimer); $('proofImage').removeAttribute('src'); };
-tick();
-setInterval(tick, 1000);
+function connectEvents() {
+  if (events || document.hidden || !window.EventSource || Date.now()<retryAt) return;
+  const source=events=new EventSource('/api/events');
+  received=Date.now();
+  source.onmessage=e=>{
+    if (source!==events) return;
+    received=Date.now();
+    applyState(JSON.parse(e.data));
+  };
+  source.onerror=()=>{
+    source.close();
+    if (source===events) {events=null; retryAt=Date.now()+10000;}
+  };
+}
+async function maintainState() {
+  try {
+    if (!document.hidden) {
+      if (events && Date.now()-received>15000) {events.close();events=null;}
+      if (!events) {await tick();connectEvents();}
+    }
+  } finally {setTimeout(maintainState,2000);}
+}
+document.addEventListener('visibilitychange',()=>{
+  if (document.hidden) {events?.close();events=null;}
+  else {tick();connectEvents();}
+});
+maintainState();
 </script>
 </body>
 </html>
@@ -3559,7 +3452,7 @@ def main() -> int:
         if args.capture_mode in {"live", "mjpeg"}
         else None
     )
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    import uvicorn
     Handler.state = state
     Handler.live = live
     Handler.capture_mode = args.capture_mode
@@ -3577,7 +3470,8 @@ def main() -> int:
         flush=True,
     )
     try:
-        server.serve_forever()
+        uvicorn.run(console_app(), host=args.host, port=args.port, workers=1, limit_concurrency=128,
+                    timeout_keep_alive=5, timeout_graceful_shutdown=5, access_log=False, proxy_headers=False)
     except KeyboardInterrupt:
         return 0
     finally:
@@ -3585,7 +3479,6 @@ def main() -> int:
             monitor.stopped.set()
         if live is not None:
             live.stop()
-        server.server_close()
     return 0
 
 

@@ -9,7 +9,6 @@ import threading
 import time
 import unittest
 from http.client import HTTPConnection
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -92,9 +91,10 @@ class LiveViewAuthTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
             root = Path(tmp)
             state = self.handler.state = live_view.RunState(root, root / "control")
-            for offset in (0, 3600, 3900):
-                state._apply_event(dict(event="cloudphone_step", ts=1700000100+offset,
-                                        latency_s=2, changed=False))
+            (root/"artifacts").mkdir()
+            (root/"artifacts/events.jsonl").write_text("".join(
+                json.dumps(dict(event="cloudphone_step", ts=1700000100+offset,
+                                latency_s=2, changed=False))+"\n" for offset in (0,3600,3900)))
             browser = pw.chromium.launch(executable_path=os.environ["VISTA_TEST_CHROME"])
             page = browser.new_page(timezone_id="America/New_York")
             page.set_default_timeout(4500)
@@ -189,19 +189,14 @@ class LiveViewAuthTests(unittest.TestCase):
     password = "test:秘密"
 
     def setUp(self) -> None:
+        from tests.test_console_api import ConsoleServer
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
         class TestHandler(live_view.Handler):
-            state = Mock()
-            live = None
-            capture_mode = "artifacts"
-
-        TestHandler.state.snapshot.return_value = {"run": "auth-test"}
+            state = live_view.RunState(root, root/"control")
         self.handler = TestHandler
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), TestHandler)
-        thread = threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True)
-        thread.start()
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(thread.join)
-        self.addCleanup(self.server.shutdown)
+        self.server = ConsoleServer(self, TestHandler)
 
     def request(
         self,
@@ -388,9 +383,7 @@ class LiveViewAuthTests(unittest.TestCase):
         # A command must be rejected before it can reach the control store.
         self.assertEqual(self.request("POST", "/api/command", body='{"action":"stop"}')[0], 401)
         self.assertEqual(self.request("POST", "/api/wentian", body="{}")[0], 401)
-        self.handler.state.controls.append.assert_not_called()
-        self.handler.state.snapshot.assert_not_called()
-        self.handler.state.latest_image.assert_not_called()
+        self.assertEqual(self.handler.state.controls.list(), [])
         self.assertEqual(self.request("GET", "/healthz")[0], 200)
 
     def test_wrong_or_invalid_credentials_are_rejected(self) -> None:
@@ -425,6 +418,6 @@ class LiveViewAuthTests(unittest.TestCase):
         self.assertTrue(body.startswith(b"<!doctype html>"))
         status, _, body = self.request("GET", "/api/state", auth)
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body), {"run": "auth-test"})
+        self.assertEqual(json.loads(body)["status"], "waiting")
         self.assertEqual(self.request("POST", "/api/command", auth, "{}")[0], 400)
 

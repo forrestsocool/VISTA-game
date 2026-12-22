@@ -229,10 +229,8 @@ class WentianTests(unittest.TestCase):
             live = None
             capture_mode = "artifacts"
         H.state = live_view.RunState(self.root, self.root / "control")
-        server = ThreadingHTTPServer(("127.0.0.1", 0), H)
-        self.addCleanup(server.server_close)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.shutdown)
+        from tests.test_console_api import ConsoleServer
+        server = ConsoleServer(self, H)
         url = f"http://127.0.0.1:{server.server_port}"
         prompts = []
         finish = threading.Event()

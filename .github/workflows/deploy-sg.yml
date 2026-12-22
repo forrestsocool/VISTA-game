@@ -33,7 +33,7 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pillow requests numpy jsonschema python-dotenv
+          python -m pip install pillow requests numpy jsonschema python-dotenv fastapi uvicorn watchfiles orjson
 
       - name: Validate deploy script syntax
         run: bash -n scripts/deploy_sg.sh
@@ -53,6 +53,8 @@ jobs:
           tests/test_cloudphone_liveness.py
           tests/test_cloudphone_takeover.py
           tests/test_live_view_auth.py
+          tests/test_console_api.py
+          tests/test_wentian.py
 
   deploy:
     name: Deploy to SG
