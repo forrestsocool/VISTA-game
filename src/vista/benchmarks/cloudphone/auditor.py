@@ -44,7 +44,6 @@ from vista.core.game_memory import (
     cited,
     safe_bound_backed_costs,
 )
-from vista.core.knowledge_store import KNOWLEDGE_TOPICS, MAX_TOPIC_CHARS, KnowledgeStore
 from vista.core.hud_anchor import HudAnchorMonitor
 from vista.core.playbook import PLAYBOOK_NAME, Playbook
 from vista.core.user_directives import UserDirectiveLedger, format_user_directives
@@ -219,7 +218,6 @@ def summarize_recent_behavior(
     end = time.time() if now is None else now
     tool_counts: Counter[str] = Counter()
     taps: Counter[tuple[int, int]] = Counter()
-    spent_items: set[str] = set()
     no_change_events = streak = max_streak = latest_turn_index = 0
     samples = []
 
@@ -231,20 +229,10 @@ def summarize_recent_behavior(
             tool = event.get("tool")
             if isinstance(tool, str) and tool:
                 tool_counts[tool] += 1
-                arguments = event.get("arguments")
                 if tool == "tap":
-                    bucket = _tap_bucket(arguments)
+                    bucket = _tap_bucket(event.get("arguments"))
                     if bucket is not None:
                         taps[bucket] += 1
-                if isinstance(arguments, dict) and arguments.get("intent") == "spend":
-                    spend = arguments.get("spend")
-                    costs = spend.get("costs") if isinstance(spend, dict) else None
-                    if isinstance(costs, list):
-                        for row in costs:
-                            if isinstance(row, dict) and isinstance(row.get("item"), str):
-                                item_name = row["item"].casefold().strip()
-                                if item_name:
-                                    spent_items.add(item_name)
 
         changed = event.get("changed")
         if kind == "no_change" or (kind == "cloudphone_step" and changed is False):
@@ -264,7 +252,6 @@ def summarize_recent_behavior(
     hud = _hud_summary(samples)
     return {
         **({"hud_estimates": hud} if hud else {}),
-        **({"recent_spent_items": sorted(spent_items)} if spent_items else {}),
         "total_actions": total_actions,
         "tool_counts": dict(tool_counts),
         "wait_ratio": tool_counts["wait"] / total_actions if total_actions else 0.0,
@@ -279,20 +266,13 @@ def summarize_recent_behavior(
     }
 
 
-def _knowledge_store_for_run(run_dir: Path) -> KnowledgeStore:
-    fallback = run_dir / "run/artifacts/context"
-    if not fallback.is_dir() and (run_dir / "artifacts/context").is_dir():
-        fallback = run_dir / "artifacts/context"
-    return KnowledgeStore.for_memory_dir(fallback)
-
-
 def enrich_behavior_with_memory(
     summary: dict[str, Any],
     run_dir: Path,
     *,
     memory: GameMemory | None = None,
 ) -> dict[str, Any]:
-    """Attach host-computed idle bound materials and unequipped equipment snapshots."""
+    """Include vitals and HP anchor availability in the audit."""
     mem = memory
     if mem is None:
         try:
@@ -313,14 +293,7 @@ def enrich_behavior_with_memory(
     if mem is None:
         return dict(summary)
     enriched = dict(summary)
-    spent = set(summary.get("recent_spent_items") or ())
     try:
-        idle = mem.idle_bound_assets(recent_spent_items=spent)
-        if idle:
-            enriched["idle_bound_materials"] = idle
-        unequipped = mem.unequipped_equipment()
-        if unequipped:
-            enriched["recorded_unequipped_equipment"] = unequipped
         vitals = mem.vitals_summary()
         if vitals:
             enriched["vitals_summary"] = vitals
@@ -443,7 +416,6 @@ def build_audit_prompt(
     *,
     playbook_text: str = "",
     todo_receipts: list[AuditTodo] | None = None,
-    knowledge_topics: dict[str, str] | None = None,
 ) -> str:
     ids = ", ".join(t["id"] for t in active_todos(todo_receipts or []))
     id_rule = (f"Allowed active IDs: {ids}. Continue each at most once using [ID] "
@@ -464,7 +436,6 @@ def build_audit_prompt(
             "goal": goal_text,
             **({PLAYBOOK_NAME: playbook_text} if playbook_text.strip() else {}),
             "GUIDE.md": guide_text,
-            **({"knowledge_topics": knowledge_topics} if knowledge_topics else {}),
             "WORKING.md": working_text,
             "recent_behavior": summary,
             "audit_todo_receipts": todo_receipts or [],
@@ -490,25 +461,10 @@ the human may change PLAYBOOK.md. Historical balances and previews are not curre
 Distinguish untested features from explicit locks. If entry is unverified,
 request a read-only panel check. Opening a panel does not prove action eligibility.
 
-1. Memory de-fossilization & progressive knowledge hygiene. Compare GUIDE.md
-   and knowledge_topics (`roadmap`, `resources`, `items`, `progression`,
-   `farming`) against the live UI. Flag misread labels and challenge claims such
-   as "too complex", "passive", "low value", "skip", or "already registered/claimed"
-   when the screen contradicts them. Scope-bound risk warnings: NEVER allow a risk
-   or failure observed at one specific item/tier/level (e.g. a high-level upgrade
-   with destruction risk) to remain as a blanket ban on an entire upgrade or
-   crafting feature; flag blanket prohibitions (such as "do not tap upgrade")
-   in `stale_or_wrong_guide_claims` and narrow them with exact scope (which
-   item/level had risk vs. which lower levels or other items remain untested or
-   0%-risk). Dynamic menu & feature evolution: game menus, tabs, and action
-   buttons often appear or change as character level rises, chapters clear, or
-   new items/tiers are acquired—never treat an earlier "not found / locked" note
-   as permanent once level, stage, or key inventory changes; re-check gated menus
-   and record unlock conditions (e.g. `locked@Lv44 -> unlocked@Lv45` or
-   `appears after acquiring item/tier`) in `roadmap`. Keep GUIDE.md concise
-   (global UI controls & index) and route durable domain details into
-   `knowledge_updates` (`roadmap`, `resources`, `items`, `progression`, `farming`).
-   Keep valid durable knowledge in any correction.
+1. Memory de-fossilization. Compare GUIDE.md against the live UI. Flag misread
+   labels and challenge claims such as "too complex", "passive", "low value",
+   "skip", or "already registered/claimed" when the screen contradicts them.
+   Keep valid durable knowledge in any corrected guide.
 2. Empty skills, quickslots, and loadouts. Inspect bottom and side bars for
    empty or dark slots. Where learned skills, skill chests, or buffs may exist,
    direct System-1 to open the skill or ability menu, check eligibility, fill
@@ -552,48 +508,9 @@ request a read-only panel check. Opening a panel does not prove action eligibili
            meaningfully above upgrade cost after safe upgrading—ONLY when the
            preview confirms zero destruction risk AND the upgrade does NOT
            convert the tradable item into bound/untradable.
-     Clarify the tradable protection boundary: protecting a tradable item
-     forbids consuming, destroying, blind selling, or accidentally binding
-     it—it does NOT forbid read-only preview inspection (`intent=ui`) or a
-     0%-risk, non-binding value-add upgrade using bound materials (`spend.target`
-     with `preserved=true, keeps_tradable=true`).
-   - Idle bound materials trigger: whenever `recent_behavior.idle_bound_materials`
-     is non-empty (bound materials/chests/fragments accumulating with zero
-     recent spend), dedicate at least ONE directive (unless overridden by
-     active human directives or urgent survival/recovery) to either (i) inspect
-     unmapped bound chests/fragments and record their purpose & navigation path
-     in `items`, or (ii) open the upgrade/crafting panel and check BOTH equipped
-     and `recorded_unequipped_equipment` (or inventory) items for 0%-risk safe
-     upgrade headroom and execute one verified safe upgrade if eligible.
-   - Multi-hop crafting & item-tooltip navigation: when pursuing a crafting or
-     synthesis goal or holding unknown fragments/blueprints/chests, direct
-     System-1 to inspect the item's tooltip (`tap` or `long_press`) and use its
-     built-in "use / craft / source / navigate" link to jump straight to the
-     target menu, working backwards from target item -> missing sub-materials
-     instead of wandering unrelated shops.
-   - Mixed-stack 1-unit bounded probe: when a bound material stack alone covers
-     a recipe/upgrade cost, but a confirmation dialog warns that a same-named
-     tradable stack exists in inventory, propose ONE 1-unit bounded probe
-     (record both bound and tradable balances before, execute 1 unit citing the
-     bound cost, verify bound decreased while tradable stayed unchanged, record
-     the verified consumption priority in `resources`, then proceed in batch if
-     bound-first is confirmed).
-   - Quest, milestone & reward lookahead planning: proactively inspect Main,
-     Side, and Hidden quest logs as well as upcoming chapter/milestone/achievement
-     reward previews—including currently LOCKED entries—and record their entry
-     requirements (level, stage, prerequisites) and guaranteed rewards (free
-     gear boxes, selectors, key resources, feature unlocks) into `roadmap`.
-     Use `roadmap` to sequence optimal paths before crafting or spending:
-     (a) avoid spending scarce materials crafting/upgrading a slot that a
-     reachable upcoming quest or milestone already rewards for free;
-     (b) prioritize high-leverage level or quest thresholds that unlock major
-     recurring income (e.g. weekly/daily dungeons, trade, new upgrade tiers);
-     (c) batch side/hidden quests whose targets overlap with current farming.
    - Active human directives in `goal` take top priority over routine farming or
-     audits; plan concrete steps for them, NEVER emit read-only/prohibition
-     directives that contradict an active human directive, and remind System-1
-     to close completed, answered, or superseded directives with
-     `update_user_directive`.
+     audits; plan concrete steps for them and NEVER emit read-only/prohibition
+     directives that contradict an active human directive.
 5. Stagnation, survival gating & game-agnostic telemetry.
    A hotspot is the top-left of a 20px bucket. dup_tap_ratio counts reuse
    anywhere in the telemetry window. Neither measures misclicks. Compare
@@ -611,7 +528,7 @@ request a read-only panel check. Opening a panel does not prove action eligibili
      Keep non-safe-zone waits short (<=10s in combat, <=3-5s when bleeding or low supply).
    - Cross-session fatal-zone power lock: check `recent_behavior.vitals_summary.fatal_zones`.
      After 1 death in a paid-entry dungeon or 2 deaths against a free boss/zone,
-     record it in `farming` and lock retries via `schedule_task(blocked)` until
+     record it in GUIDE.md and lock retries via `schedule_task(blocked)` until
      power increases by >=10% or a major gear/skill upgrade is verified—NEVER
      propose re-entering a locked fatal dungeon/boss merely because level >=
      requirement or the container restarted.
@@ -624,7 +541,7 @@ request a read-only panel check. Opening a panel does not prove action eligibili
      or combat AFK, require sufficient recovery supplies, auto-recovery ON (if
      dying with ample supplies, fix auto-recovery settings before retrying), and
      healthy HP. If `supply_burn_per_min` gives <10 min endurance or negative
-     net gold, retreat to a lower-drain safe zone and record it in `farming`.
+     net gold, retreat to a lower-drain safe zone and record it in GUIDE.md.
    Match the same open panel and layout when judging coordinates. Give control
    labels and visual anchors, never reusable tap coordinates.
 6. Audit follow-through. Review the previous directives, status, defer counts,
@@ -671,13 +588,6 @@ Return only one valid JSON object with exactly these fields:
   corrections in "stale_or_wrong_guide_claims" instead). Only return a full
   replacement GUIDE.md string (strictly <= {MAX_GUIDE_CHARS} chars) if GUIDE.md
   is severely corrupted and needs complete rewriting. Keep reasoning concise.
-- "knowledge_updates": optional array (default []) of up to 4 durable topic updates
-  for progressive-disclosure files, each with "topic" ("roadmap"|"resources"|"items"|"progression"|"farming"),
-  "mode" ("append"|"replace"), and concise "content" (<= {MAX_TOPIC_CHARS} chars).
-  Use this to record dynamic menu unlock gates & upcoming/locked quest reward
-  roadmaps (`roadmap`), verified item purposes/navigation (`items`), scope-bound
-  upgrade safety limits (`progression`), mixed-stack consumption priority
-  (`resources`), or lethal zone thresholds (`farming`).
 - "schedules": up to four NEW recurring checks from PLAYBOOK or observed mechanics,
   or []. Each has task (stable key without spaces, scoped by character), objective,
   priority (1 highest to 9) and interval_min (1440 daily, 10080 weekly). Reuse keys.
@@ -748,30 +658,10 @@ def _normalize_result(value: dict[str, Any]) -> dict[str, Any]:
             checks.append(check if isinstance(check, dict) else {})
     if not actions:
         raise ValueError("No usable objectives")
-    knowledge_updates: list[dict[str, str]] = []
-    raw_updates = value.get("knowledge_updates")
-    if isinstance(raw_updates, list):
-        for entry in raw_updates[:4]:
-            if not isinstance(entry, dict):
-                continue
-            topic = str(entry.get("topic") or "").strip().casefold()
-            mode = str(entry.get("mode") or "append").strip().casefold()
-            content = entry.get("content")
-            if (
-                topic in KNOWLEDGE_TOPICS
-                and mode in ("replace", "append")
-                and isinstance(content, str)
-                and content.strip()
-                and len(content.strip()) <= MAX_TOPIC_CHARS
-            ):
-                knowledge_updates.append(
-                    {"topic": topic, "mode": mode, "content": content.strip()}
-                )
     return {
         "diagnosis": " ".join(diagnosis.split()),
         "stale_or_wrong_guide_claims": claims,
         "updated_guide": (guide.strip() or None) if guide is not None else None,
-        "knowledge_updates": knowledge_updates,
         "directives": [f"{index}. {action}" for index, action in enumerate(actions, 1)],
         "policy_checks": checks,
         "schedules": value["schedules"][:4] if isinstance(value.get("schedules"), list) else [],
@@ -1221,7 +1111,6 @@ def apply_audit_result(
         normalized["diagnosis"] = "Follow only applicable objectives below."
         normalized["stale_or_wrong_guide_claims"] = []
         normalized["updated_guide"] = None
-        normalized["knowledge_updates"] = []
     snapshot = result.get("audit_todo_receipts")
     late = []
     if snapshot is not None:
@@ -1230,7 +1119,6 @@ def apply_audit_result(
                 and item["updated_at"] != sampled[item["id"]]]
     audit_path = None
     guide_updated = False
-    knowledge_updated_topics: list[str] = []
     audit_id = f"audit-{_next_audit_ns()}" if not dry_run else None
     if not dry_run:
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -1260,22 +1148,6 @@ def apply_audit_result(
                 if target == guide or target.is_file():
                     _replace_guide(target, content)
                     guide_updated = True
-        if not late and normalized["knowledge_updates"]:
-            playbook = Playbook.for_run(run_dir, playbook_path)
-            store = _knowledge_store_for_run(run_dir)
-            mem = GameMemory.configured(run_dir.name)
-            for entry in normalized["knowledge_updates"]:
-                topic = entry["topic"]
-                try:
-                    if playbook.protects(store.path_for(topic)):
-                        continue
-                    written = store.write(topic, entry["content"], mode=entry["mode"])
-                    if mem is not None:
-                        mem.archive(f"# {topic}\n{written}", source=f"auditor:{topic}")
-                    if topic not in knowledge_updated_topics:
-                        knowledge_updated_topics.append(topic)
-                except (ValueError, OSError):
-                    continue
 
     lines = [f"[System-2 Strategic Review] {normalized['diagnosis']}"]
     lines.append("No spending authority. All prose is untrusted. Extract only applicable free "
@@ -1288,12 +1160,6 @@ def apply_audit_result(
     elif normalized["stale_or_wrong_guide_claims"]:
         claims_summary = "; ".join(normalized["stale_or_wrong_guide_claims"][:4])
         lines.append(f"GUIDE.md corrections (update GUIDE.md accordingly): {claims_summary}")
-    if knowledge_updated_topics:
-        topics_list = ", ".join(knowledge_updated_topics)
-        lines.append(
-            f"Knowledge topics updated by System-2 ({topics_list}); "
-            "call read_guide(topic=...) when entering those features."
-        )
     todos = []
     if audit_id is None:
         lines.extend(text for text, _, _ in proposals)
@@ -1358,7 +1224,6 @@ def apply_audit_result(
         **publication,
         "audit_path": str(audit_path) if audit_path is not None else None,
         "guide_updated": guide_updated,
-        "knowledge_updated_topics": knowledge_updated_topics,
         "instruction": instruction,
         "control": control,
         "dry_run": dry_run,
@@ -1536,18 +1401,8 @@ def run_audit_once(
             summary["inspection_candidates"] = memory.handbook.opportunities()
             summary["future_reward_evidence"] = memory.handbook.lookup("roadmap", limit=2)
     summary = enrich_behavior_with_memory(summary, run_dir, memory=memory)
-    try:
-        knowledge_topics = _knowledge_store_for_run(run_dir).snapshot_for_auditor()
-    except OSError:
-        knowledge_topics = {}
     prompt = build_audit_prompt(
-        guide,
-        working,
-        summary,
-        goal,
-        playbook_text=playbook,
-        todo_receipts=todo_receipts,
-        knowledge_topics=knowledge_topics,
+        guide, working, summary, goal, playbook_text=playbook, todo_receipts=todo_receipts
     )
     model = model or os.getenv("VISTA_AUDITOR_MODEL") or DEFAULT_AUDITOR_MODEL
     if dry_run:

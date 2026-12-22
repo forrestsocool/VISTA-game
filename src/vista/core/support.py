@@ -26,7 +26,6 @@ from vista.core.trades import LISTINGS_TOOL, TRADE_TOOL, record_trade, reprice_e
 from vista.core.game_memory import ASSET_TOOL, FACT_TOOL, VITALS_TOOL, GameMemory
 from vista.core import handbook
 from vista.core.hud_anchor import REGISTER_HUD_ANCHOR_TOOL, HudAnchorMonitor
-from vista.core.knowledge_store import KNOWLEDGE_TOPICS, KnowledgeStore
 from vista.core.playbook import PLAYBOOK_NAME, Playbook, persistent_playbook_path
 from vista.core.session import (
     MAX_GUIDE_CHARS,
@@ -100,7 +99,6 @@ class TaskContext(SessionController):
         self.user_directives: UserDirectiveLedger | None = None
         self.playbook: Playbook | None = None
         self.game_memory: GameMemory | None = None
-        self.knowledge_store: KnowledgeStore | None = None
         self.hud_anchors: HudAnchorMonitor | None = None
         self._recent_recall: list[str] = []
         self._blocked_spend_targets: set[tuple[int, int, int]] = set()
@@ -186,7 +184,6 @@ class TaskContext(SessionController):
         if self.task.task_id.startswith("cloudphone/"):
             run = self.directory.parents[2].name
             self.game_memory = GameMemory.configured(run) or GameMemory(self.directory / "memory", run)
-            self.knowledge_store = KnowledgeStore.for_memory_dir(self.directory)
             self.hud_anchors = HudAnchorMonitor.for_memory_dir(self.directory)
             session = getattr(runtime, "session", None)
             if session is not None:
@@ -206,28 +203,16 @@ class TaskContext(SessionController):
         self.record_event(self.task.observation, result=self.task.objective)
 
     def recall(self, context: str, *, label: bool = False) -> str:
-        if (not self.game_memory and not self.knowledge_store) or not context:
+        if not self.game_memory or not context:
             return ""
-        parts: list[str] = []
-        if self.knowledge_store is not None:
-            try:
-                jit = self.knowledge_store.jit_snippet(context)
-            except OSError:
-                jit = ""
-            if jit and jit not in self._recent_recall:
-                self._recent_recall = self._recent_recall[-15:] + [jit]
-                parts.append(jit)
-        if self.game_memory is not None:
-            try:
-                notes = self.game_memory.related(context, label=label)
-            except OSError:
-                notes = ""
-            if notes and notes not in self._recent_recall:
-                self._recent_recall = self._recent_recall[-15:] + [notes]
-                parts.append(notes)
-        if not parts:
+        try:
+            notes = self.game_memory.related(context, label=label)
+        except OSError:
             return ""
-        return "\nHistorical evidence only. Verify live.\n" + "\n".join(parts)
+        if not notes or notes in self._recent_recall:
+            return ""
+        self._recent_recall = self._recent_recall[-15:] + [notes]
+        return "\nHistorical evidence only. Verify live.\n" + notes
 
     def spending_error(self, arguments: dict) -> str:
         if not self.game_memory:
@@ -1093,31 +1078,9 @@ class TaskContext(SessionController):
                 schema["properties"].update(handbook.FACT_FIELDS)
             if name == "read_guide" and self.task.task_id.startswith("cloudphone/"):
                 schema["properties"]["query"] = {"type": "string", "minLength": 1, "maxLength": 120}
-                schema["properties"]["topic"] = {
-                    "type": "string",
-                    "enum": list(KNOWLEDGE_TOPICS),
-                    "description": "Load one progressive-disclosure topic knowledge file on demand.",
-                }
                 definition["description"] = (
-                    "Read GUIDE.md (compact index + global UI controls), load one topic "
-                    "knowledge file via topic ('roadmap'|'resources'|'items'|'progression'|'farming'), "
-                    "or search archived observations via query. Pass at most one of topic or query."
-                )
-            elif name == "write_guide" and self.task.task_id.startswith("cloudphone/"):
-                schema["properties"]["topic"] = {
-                    "type": "string",
-                    "enum": list(KNOWLEDGE_TOPICS),
-                    "description": "Optional topic knowledge file to update instead of GUIDE.md.",
-                }
-                schema["properties"]["mode"] = {
-                    "type": "string",
-                    "enum": ["replace", "append"],
-                    "description": "Write mode when topic is set (default: replace; append for incremental entries).",
-                }
-                definition["description"] = (
-                    "Update GUIDE.md (keep concise: global UI controls & index) or update one "
-                    "topic knowledge file via topic ('roadmap'|'resources'|'items'|'progression'|'farming') "
-                    "with mode='append' or 'replace'."
+                    "Read current GUIDE or search archived observations by query (item or topic, "
+                    "including original UI labels). Historical evidence may be obsolete."
                 )
                 if handbook.enabled():
                     definition["description"] += " Query a domain: " + ", ".join(handbook.DOMAINS)
