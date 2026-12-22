@@ -1,5 +1,7 @@
 """Per-run derived index. One writer, short WAL readers and immutable HTTP snapshots."""
 import logging
+import os
+import queue
 import re
 import sqlite3
 import threading
@@ -9,6 +11,11 @@ from contextlib import closing
 from pathlib import Path
 
 import orjson
+
+if __package__:
+    from . import console_metrics
+else:
+    import console_metrics
 from watchfiles import watch
 
 SEGMENT = re.compile(r"segment_(\d+)\.stdout\.jsonl")
@@ -37,12 +44,13 @@ class ConsoleIndex:
         self.published = None
         self.stop = threading.Event()
         self.pending = {}
-        self.targets = ()
         self.updated = 0
         self.scanned = 0
         self.dirty = True
         self.thread = threading.Thread(target=self.supervise, daemon=True, name="console-index")
         self.ready = False
+        self.revision = 0
+        self.overall = None
 
     def reader(self):
         return closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=.5))
@@ -58,6 +66,16 @@ class ConsoleIndex:
             CREATE TABLE IF NOT EXISTS segments(num INTEGER PRIMARY KEY, size INTEGER, modified INTEGER);
             CREATE TABLE IF NOT EXISTS timeline(num INTEGER, pos INTEGER, data BLOB, PRIMARY KEY(num,pos));
         """)
+        db.executescript(console_metrics.SCHEMA)
+        if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+            # Roll forward existing c458175 indexes atomically, in bounded batches.
+            with db:
+                db.execute("DELETE FROM bins")
+                db.execute("DELETE FROM tap_keys")
+                source = db.execute("SELECT data FROM steps ORDER BY seq")
+                while batch := source.fetchmany(2048):
+                    console_metrics.aggregate(db, [unpack_step(raw) for raw, in batch])
+                db.execute("PRAGMA user_version=1")
         s = self.state
         row = db.execute("SELECT payload FROM checkpoint WHERE id=1").fetchone()
         if row:
@@ -75,54 +93,61 @@ class ConsoleIndex:
                 if action["call_id"] in s._inflight_actions:
                     s._inflight_actions[action["call_id"]] = action
             s._events_path = self.root / "artifacts/events.jsonl"
-            s._frames = dict(db.execute("SELECT digest,mime FROM frames"))
-            for ts, raw in db.execute("SELECT ts,data FROM steps ORDER BY seq"):
-                step = unpack_step(raw)
-                s._step_metrics.append(step)
-                if ts is not None:
-                    s._timed_steps.append(step)
-            s._timed_steps.sort(key=lambda step: step["ts"])
+            s._step_count = db.execute("SELECT coalesce(max(seq)+1,0) FROM steps").fetchone()[0]
+            tail = db.execute("SELECT data FROM steps ORDER BY seq DESC LIMIT 120").fetchall()
+            s._step_metrics[:] = [unpack_step(raw) for raw, in reversed(tail)]
+        self.overall = console_metrics.lifetime(db)
         s.index = self
+        self.revision += 1
 
     def events(self, db):
         s = self.state
-        before = s._events_offset
-        generation = s._generation
-        count = len(s._step_metrics)
-        s._sync_events()
-        reset = generation != s._generation
-        if not reset and s._events_offset == before:
-            return False
-        with db:
-            if reset:
-                db.execute("DELETE FROM steps")
-                db.execute("DELETE FROM frames")
-                count = 0
-            for seq, step in enumerate(s._step_metrics[count:], count):
-                ts = step["ts"] if step.get("recorded") else None
-                db.execute("INSERT INTO steps VALUES(?,?,?)", (seq, ts, orjson.dumps(step)))
-            db.executemany("INSERT OR REPLACE INTO frames VALUES(?,?)", s._new_frames.items())
-            data = {k: list(getattr(s, k)) if isinstance(getattr(s, k), deque) else getattr(s, k) for k in FIELDS}
-            db.execute("INSERT OR REPLACE INTO checkpoint VALUES(1,?)", (orjson.dumps(data),))
-        s._new_frames.clear()
-        return True
+        changed = False
+        while not self.stop.is_set():
+            before = s._events_offset
+            generation = s._generation
+            count = len(s._step_metrics)
+            more = s._sync_events(batch_limit=8192)
+            reset = generation != s._generation
+            if not reset and s._events_offset == before:
+                break
+            changed = True
+            with db:
+                if reset:
+                    for table in ("steps", "frames", "bins", "tap_keys"):
+                        db.execute("DELETE FROM "+table)
+                    count = 0
+                new = s._step_metrics[count:]
+                db.executemany("INSERT INTO steps VALUES(?,?,?)", (
+                    (seq, step["ts"] if step.get("recorded") else None, orjson.dumps(step))
+                    for seq, step in enumerate(new, s._step_count-len(new))))
+                console_metrics.aggregate(db, new)
+                db.executemany("INSERT OR REPLACE INTO frames VALUES(?,?)", s._new_frames.items())
+                data = {k: list(getattr(s, k)) if isinstance(getattr(s, k), deque) else getattr(s, k) for k in FIELDS}
+                db.execute("INSERT OR REPLACE INTO checkpoint VALUES(1,?)", (orjson.dumps(data),))
+            # Only the latest 40 steps and the preceding 80 are needed for comparisons.
+            del s._step_metrics[:-120]
+            s._new_frames.clear()
+            if reset or new:
+                self.revision += 1
+            if not more:
+                break
+        if changed:
+            self.overall = console_metrics.lifetime(db)
+        return changed
+
+    def frame_mime(self, digest):
+        if self.ready:
+            with self.reader() as db:
+                row = db.execute("SELECT mime FROM frames WHERE digest=?", (digest,)).fetchone()
+                return row[0] if row else None
 
     def trend(self, span, end):
         if not self.ready:
             return {"points": []}
-        interval = span // 60
         with self.reader() as db:
             db.execute("BEGIN")
-            first = db.execute("SELECT min(ts) FROM steps").fetchone()[0]
-            last = db.execute("SELECT max(ts) FROM steps").fetchone()[0]
-            if last is None:
-                return {"points": []}
-            latest = (int(last) // interval + 1) * interval
-            end = min(end or latest, latest)
-            start = end - span
-            steps = [unpack_step(row[0]) for row in db.execute(
-                "SELECT data FROM steps WHERE ts>=? AND ts<? ORDER BY ts,seq", (start, end))]
-        return self.state.trend_points(steps, first, latest, start, end, interval)
+            return console_metrics.trend(db, span, end)
 
     def page(self, cursor=None, limit=120):
         if not self.ready:
@@ -141,12 +166,15 @@ class ConsoleIndex:
     def scan(self, db):
         # Reconcile missed notifications on startup and infrequently thereafter.
         known = {n: (size, stamp) for n, size, stamp in db.execute("SELECT * FROM segments")}
-        for path in (self.root / "transport/io").glob("segment_*.stdout.jsonl"):
-            if match := SEGMENT.fullmatch(path.name):
-                num = int(match[1])
-                info = path.stat()
-                if known.pop(num, None) != (info.st_size, info.st_mtime_ns):
-                    self.pending[num] = path
+        directory = self.root / "transport/io"
+        if directory.is_dir():
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if match := SEGMENT.fullmatch(entry.name):
+                        num = int(match[1])
+                        info = entry.stat()
+                        if known.pop(num, None) != (info.st_size, info.st_mtime_ns):
+                            self.pending[num] = entry.name
         for num in known:
             self.pending[num] = None
         self.pending = dict(sorted(self.pending.items()))
@@ -158,13 +186,16 @@ class ConsoleIndex:
         start = time.monotonic()
         updates = []
         while self.pending and len(updates) < 100 and time.monotonic()-start < .06:
-            num, path = self.pending.popitem()
+            num, name = self.pending.popitem()
+            path = self.root / "transport/io" / name if name else None
             if path is None or not path.is_file():
                 updates.append((num, None, []))
                 continue
             info = path.stat()
             items = self.state._parse_segment(path)
             updates.append((num, info, items))
+        if updates and not self.pending:
+            self.pending.clear()  # Release the large cold-start dictionary after draining it.
         with db:
             for num, info, items in updates:
                 db.execute("DELETE FROM timeline WHERE num=?", (num,))
@@ -182,7 +213,7 @@ class ConsoleIndex:
             if p.parent == self.root / "transport/io" and (m := SEGMENT.fullmatch(p.name)):
                 num = int(m[1])
                 self.pending.pop(num, None)
-                self.pending[num] = p
+                self.pending[num] = p.name
             elif p.parent.name in ("visuals","screenshots") and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp") and p.is_file():
                 if not self.latest or not self.latest.exists() or p.stat().st_mtime_ns >= self.latest.stat().st_mtime_ns:
                     self.latest = p
@@ -207,27 +238,51 @@ class ConsoleIndex:
         self.published = dict(parts, versions=versions, light=light, full=orjson.dumps(full))
         self.updated = time.monotonic()
 
-    def watch_inputs(self):
-        while not self.stop.is_set():
+    def watch_inputs(self, done, notifications):
+        targets = ()
+        root = None
+        while not done.is_set():
+            previous = root, targets
             root = self.state.root
             directories = [root / d for d in ("transport/io","transport/visible/screenshots","artifacts/context/visuals")]
             targets = tuple(d for d in directories if d.is_dir())
-            if root != self.root or targets != self.targets:
-                self.root, self.targets, self.scanned = root, targets, 0
+            if previous != (root, targets):
+                notifications.put(None)
             if not targets:
-                self.stop.wait(.5)
-                yield ()
+                done.wait(.5)
                 continue
             try:
-                for changes in watch(*targets, recursive=False, stop_event=self.stop, debounce=120,
+                for changes in watch(*targets, recursive=False, stop_event=done, debounce=120,
                                      step=40, rust_timeout=250, yield_on_timeout=True):
-                    yield changes
+                    if changes:
+                        notifications.put(changes)
                     if root != self.state.root or targets != tuple(d for d in directories if d.is_dir()):
                         break
             except OSError:
-                self.stop.wait(1)
-                self.scanned = 0
-                yield ()
+                done.wait(1)
+                notifications.put(None)
+
+    def batches(self):
+        done = threading.Event()
+        notifications = queue.Queue(maxsize=32)
+        watcher = threading.Thread(target=self.watch_inputs, args=(done, notifications), daemon=True)
+        watcher.start()
+        try:
+            while not self.stop.is_set():
+                try:
+                    changes = notifications.get(timeout=0 if self.pending else .25)
+                except queue.Empty:
+                    changes = ()
+                if changes is None:
+                    self.root = self.state.root
+                    self.scanned = 0
+                    changes = ()
+                yield changes
+        finally:
+            done.set()
+            if notifications.full():
+                notifications.get_nowait()
+            watcher.join(2)
 
     def supervise(self):
         while not self.stop.is_set():
@@ -266,7 +321,7 @@ class ConsoleIndex:
             self.ready = True
             self.publish()
             last = time.monotonic()
-            for changes in self.watch_inputs():
+            for changes in self.batches():
                 if self.stop.is_set() or not self.state.run_container.is_dir():
                     return
                 try:

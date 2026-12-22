@@ -402,6 +402,7 @@ class RunState:
         self._guide_write_count = 0
         self._playbook_update_count = 0
         self._step_metrics: list[dict[str, Any]] = []
+        self._step_count = 0
         self._timed_steps: list[dict[str, Any]] = []
         self._update_events: deque[dict[str, Any]] = deque(maxlen=MAX_UPDATE_EVENTS)
         self._analytics_cache_key: tuple[Any, ...] | None = None
@@ -610,12 +611,13 @@ class RunState:
         self._guide_write_count = 0
         self._playbook_update_count = 0
         self._step_metrics.clear()
+        self._step_count = 0
         self._timed_steps.clear()
         self._update_events.clear()
         self._analytics_cache_key = None
         self._analytics_cache = None
 
-    def _sync_events(self) -> None:
+    def _sync_events(self, batch_limit=None):
         path = self.root / "artifacts" / "events.jsonl"
         # Only the index writer advances this cursor. Stat the open descriptor
         # after acquiring ownership, including on truncation and rotation.
@@ -631,6 +633,7 @@ class RunState:
                     self._reset_event_state(path)
                     self._events_inode = stat.st_ino
                 stream.seek(self._events_offset)
+                lines = 0
                 while stream.tell() < stat.st_size:
                     line = stream.readline()
                     if not line.endswith(b"\n"):
@@ -642,6 +645,9 @@ class RunState:
                     except (ValueError, TypeError, OverflowError):
                         pass
                     self._events_offset = stream.tell()
+                    lines += 1
+                    if batch_limit and lines >= batch_limit:
+                        return self._events_offset < stat.st_size
 
     def _update_screen_size(self, observations: Any) -> None:
         if not isinstance(observations, list):
@@ -672,15 +678,15 @@ class RunState:
                 mime = view.get("mime_type")
                 if (isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)
                         and mime in ARTIFACT_IMAGE_MIME_TYPES.values()):
-                    self._frames[digest] = mime
+                    if self.index is None:
+                        self._frames[digest] = mime
                     self._new_frames[digest] = mime
                     return digest
         return None
 
     def replay_frame(self, digest: str) -> tuple[bytes, str] | None:
         # Only serve full decision screens indexed from this run, never arbitrary files.
-        with self._lock:
-            mime = self._frames.get(digest)
+        mime = self._frames.get(digest) or (self.index.frame_mime(digest) if self.index else None)
         if not mime:
             return None
         path = self.root / "artifacts" / "evidence" / digest
@@ -835,7 +841,8 @@ class RunState:
                 self._cur_no_change_streak += 1
             else:
                 self._cur_no_change_streak = 0
-            decision = int(event.get("decision") or self._decisions or (len(self._step_metrics) + 1))
+            self._step_count += 1
+            decision = int(event.get("decision") or self._decisions or self._step_count)
             self._step_metrics.append(
                 {
                     "decision": decision,
@@ -857,7 +864,8 @@ class RunState:
                 step = self._step_metrics[-1]
                 step["ts"] = raw_ts
                 step["recorded"] = True
-                insort_right(self._timed_steps, step, key=lambda s: s["ts"])
+                if self.index is None:
+                    insort_right(self._timed_steps, step, key=lambda s: s["ts"])
             self._last_action_tool = ""
             self._last_tap_bucket = None
 
@@ -1065,7 +1073,7 @@ class RunState:
             todos_mtime = -1
 
         with self._lock:
-            cache_key = (len(self._step_metrics), len(self._update_events), auditor_mtime, todos_mtime)
+            cache_key = (self._step_count, len(self._update_events), auditor_mtime, todos_mtime)
             if self._analytics_cache_key == cache_key and self._analytics_cache is not None:
                 return self._analytics_cache
             steps = list(self._step_metrics)
@@ -1080,7 +1088,7 @@ class RunState:
         audits, todos = self._load_audits_and_todos()
         todo_status_counts = Counter(str(t.get("status") or "open") for t in todos)
 
-        overall = self._window_stats(steps)
+        overall = (self.index.overall if self.index else None) or self._window_stats(steps)
         recent_n = min(40, len(steps))
         recent_steps = steps[-recent_n:] if recent_n else []
         prior_steps = steps[max(0, len(steps) - recent_n - 80) : len(steps) - recent_n] if len(steps) > recent_n else []
@@ -2207,13 +2215,23 @@ function updatePbCounter() {
 }
 $('pbTextarea').addEventListener('input', () => { pbDirty = true; updatePbCounter(); });
 
+const pendingCommands = new Map();
 async function postAction(payload) {
+  const body = JSON.stringify(payload);
+  let key = pendingCommands.get(body);
+  if (!key) {
+    key = Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join('');
+    pendingCommands.set(body,key);
+    setTimeout(()=>{if(pendingCommands.get(body)===key) pendingCommands.delete(body);},60000);
+  }
   const res = await fetch('/api/command', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key },
+    body,
   });
-  return await res.json();
+  const result = await res.json();
+  if (res.status<500 && pendingCommands.get(body)===key) pendingCommands.delete(body);
+  return result;
 }
 
 function showToast(msg, isError = false) {

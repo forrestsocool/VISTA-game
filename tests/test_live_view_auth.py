@@ -61,12 +61,16 @@ class LiveViewAuthTests(unittest.TestCase):
             state = self.handler.state = live_view.RunState(root, root / "control")
             base = 1700000100
             self.assertEqual(state.trend(900)["points"], [])
+            events = []
             for i, (offset, changed) in enumerate([(30, True), (0, None), (44, False), (-1, False)]):
-                state._apply_event(dict(event="tool_started", tool="tap", arguments={"x": 25, "y": 43},
+                events.append(dict(event="tool_started", tool="tap", arguments={"x": 25, "y": 43},
                                         call_id=str(i), ts=base+offset))
-                state._apply_event(dict(event="cloudphone_step", ts=base+offset,
+                events.append(dict(event="cloudphone_step", ts=base+offset,
                                         latency_s=i+1, changed=changed))
-            state._apply_event(dict(event="cloudphone_step", latency_s=1, changed=True))
+            events.append(dict(event="cloudphone_step", latency_s=1, changed=True))
+            (root/"artifacts").mkdir()
+            log = root/"artifacts/events.jsonl"
+            log.write_text("".join(json.dumps(e)+"\n" for e in events))
             status, _, body = self.request("GET", f"/api/trend?span=900&end={base+45}")
             self.assertEqual(status, 200)
             data = json.loads(body)
@@ -81,7 +85,11 @@ class LiveViewAuthTests(unittest.TestCase):
             self.assertEqual(self.request("GET", "/api/trend?span=-1")[0], 400)
             self.assertEqual(self.request("GET", "/api/trend?end=invalid")[0], 400)
             self.assertEqual(state._window_stats(state._step_metrics)["observed"], 4)
-            state._reset_event_state(root)
+            log.write_text("")
+            for _ in range(40):
+                if self.request("GET", f"/api/trend?span=900&end={base+45}")[2] == b'{"points":[]}':
+                    break
+                time.sleep(.05)
             self.assertEqual(state.trend(900)["points"], [])
 
     @unittest.skipUnless(os.getenv("VISTA_TEST_CHROME"), "requires a local Chromium executable")

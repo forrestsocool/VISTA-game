@@ -5,6 +5,8 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
@@ -90,6 +92,72 @@ class ConsoleTests(unittest.TestCase):
             self.events.write_text(row)
             idx.events(db)
             self.assertEqual(db.execute("select count(*) from steps").fetchone()[0],1)
+
+    def test_aggregates_match_replay_across_batches_migration_and_restart(self):
+        base = 1700000100
+        idx = self.index()
+        with closing(sqlite3.connect(idx.path)) as db:
+            idx.prepare(db)
+            for _ in range(2):
+                with self.events.open("a") as out:
+                    for i in range(150):
+                        for event in (
+                            dict(event="tool_started", tool="tap" if i%3 else "wait", arguments=dict(x=60,y=40)),
+                            dict(event="cloudphone_step",ts=base+i*3,changed=bool(i%2),latency_s=1.25),
+                        ):
+                            out.write(json.dumps(event)+"\n")
+                idx.events(db)
+            db.execute("PRAGMA user_version=0")
+        replay = live_view.RunState(self.root,self.root/"control")
+        for attempt in range(3):
+            if attempt:
+                idx = self.index()
+                with closing(sqlite3.connect(idx.path)) as db:
+                    idx.prepare(db)
+                    idx.events(db)
+            idx.ready = True
+            for span in (900,3600,21600,86400):
+                for end in (0,base+401):
+                    self.assertEqual(idx.trend(span,end),replay.trend(span,end))
+            self.assertEqual(idx.overall,replay._window_stats(replay._step_metrics))
+            self.assertEqual(len(idx.state._step_metrics),120)
+            self.assertEqual(idx.state._step_count,300)
+
+    def test_same_trend_window_shares_one_query(self):
+        class H(live_view.Handler):
+            state = live_view.RunState(self.root, self.root/"control")
+        self.events.write_text('{"event":"cloudphone_step","ts":1700000100}\n')
+        url = f"http://127.0.0.1:{ConsoleServer(self,H).server_port}/api/trend?span=3600"
+        index = H.state.index
+        query = index.trend
+        def slow_query(span, end):
+            time.sleep(.1)
+            return query(span,end)
+        with patch.object(index,"trend",side_effect=slow_query) as calls:
+            with ThreadPoolExecutor(6) as pool:
+                responses = list(pool.map(lambda _: requests.get(url,timeout=3),range(6)))
+            for response in responses:
+                self.assertEqual(response.status_code,200)
+                self.assertEqual(response.json()["points"][-1]["steps"],1)
+            self.assertEqual(requests.get(url,timeout=3).content,responses[0].content)
+            self.assertEqual(calls.call_count,1)
+
+    def test_retry_writes_one_directive(self):
+        class H(live_view.Handler):
+            state = live_view.RunState(self.root, self.root/"control")
+        url = f"http://127.0.0.1:{ConsoleServer(self,H).server_port}/api/command"
+
+        def send(text):
+            return requests.post(url,json=dict(action="nudge",text=text),
+                                 headers={"Idempotency-Key":"retry"},timeout=3)
+
+        with ThreadPoolExecutor(4) as pool:
+            replies = list(pool.map(send, ["test"]*4))
+        self.assertEqual([r.status_code for r in replies],[200]*4)
+        self.assertEqual(len({r.json()["directive"]["id"] for r in replies}),1)
+        self.assertEqual(send("other").status_code,409)
+        self.assertEqual(len(live_view.UserDirectiveLedger(H.state.control_dir).active()),1)
+        self.assertEqual(len(H.state.controls.list()),1)
 
     def test_sse_and_state_do_not_block_behind_writer(self):
         class H(live_view.Handler):

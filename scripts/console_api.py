@@ -1,9 +1,12 @@
 """ASGI transport for one device. No request refreshes the event index."""
 import asyncio
 import base64
+import hashlib
 import hmac
+import sqlite3
 import time
-from contextlib import asynccontextmanager
+from collections import OrderedDict
+from contextlib import asynccontextmanager, closing
 
 import orjson
 from fastapi import FastAPI, Request
@@ -22,12 +25,42 @@ def encoded(data, status=200):
     return Response(orjson.dumps(data), status, media_type="application/json")
 
 
+def submit_once(handler, payload, length, key):
+    """Claim before touching the directive ledger, even across process restarts."""
+    if not key and payload.get("action") not in ("nudge", "focus_set"):
+        return handler().command(payload, length)
+    fingerprint = hashlib.sha256(orjson.dumps(payload, option=orjson.OPT_SORT_KEYS)).hexdigest()
+    now = time.time()
+    token = "id:" + key if key else "legacy:" + fingerprint
+    control = handler.state.control_dir
+    control.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with closing(sqlite3.connect(control / "console_receipts.sqlite3", timeout=2)) as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS receipts(
+            token TEXT PRIMARY KEY, fingerprint TEXT, expires REAL, result BLOB)""")
+        with db:
+            db.execute("DELETE FROM receipts WHERE expires<?", (now,))
+            row = db.execute("SELECT fingerprint,result FROM receipts WHERE token=?", (token,)).fetchone()
+            if row:
+                if not hmac.compare_digest(row[0], fingerprint):
+                    return {"ok":False, "message":"请求编号已用于其他指令"}, 409
+                if row[1] is None:
+                    return {"ok":False, "message":"提交结果未确认，请先查看指令记录"}, 409
+                return orjson.loads(row[1])
+            db.execute("INSERT INTO receipts VALUES (?,?,?,NULL)", (token,fingerprint,now+(86400 if key else 2)))
+        result = handler().command(payload, length)
+        with db:
+            db.execute("UPDATE receipts SET result=? WHERE token=?", (orjson.dumps(result),token))
+        return result
+
+
 def create_app(handler, html, max_body, mime_types):
     state = handler.state
     index = ConsoleIndex(state)
     slots = {"events": 16, "video": 8, "analysis": 4}
     commands = asyncio.Lock()
     trends = asyncio.Semaphore(4)
+    cache = OrderedDict()
+    running = {}
 
     @asynccontextmanager
     async def lifespan(app):
@@ -133,14 +166,38 @@ def create_app(handler, html, max_body, mime_types):
         except (ValueError, OverflowError):
             return Response(status_code=400)
 
+    async def calculate(key, span, end):
+        try:
+            async with trends:
+                data = await run_in_threadpool(lambda: orjson.dumps(index.trend(span,end)))
+            cache[key] = data
+            if len(cache)>64:
+                cache.popitem(last=False)
+            return data
+        finally:
+            running.pop(key, None)
+
     @app.get("/api/trend")
-    async def trend(span: int=3600, end: int=0):
+    async def trend(span: str="3600", end: str="0"):
+        try:
+            span, end = int(span), int(end)
+        except ValueError:
+            return Response(status_code=400)
         if span not in (900,3600,21600,86400) or not 0 <= end < 253402214400:
             return Response(status_code=400)
-        if trends.locked():
-            return Response(status_code=503)
-        async with trends:
-            return await run_in_threadpool(lambda: encoded(index.trend(span,end)))
+        if not index.ready:
+            return encoded({"points":[]})
+        key = (index.revision,span,end)
+        if key in cache:
+            cache.move_to_end(key)
+            data = cache[key]
+        else:
+            if key not in running:
+                if len(running)>=16:
+                    return Response(status_code=503)
+                running[key] = asyncio.create_task(calculate(key,span,end))
+            data = await asyncio.shield(running[key])
+        return Response(data, media_type="application/json")
 
     @app.get("/api/handoff")
     def control():
@@ -218,10 +275,11 @@ def create_app(handler, html, max_body, mime_types):
             if code==200 and payload.get("stream") is True and packet.get("pending"):
                 return stream("analysis",answers(payload["session"],packet),"application/x-ndjson")
             return encoded(packet,code)
-        if commands.locked():
-            return encoded({"message":"指令处理中，请稍后重试"},429)
+        key = request.headers.get("Idempotency-Key","").strip()
+        if len(key)>128:
+            return encoded({"message":"请求编号过长"},400)
         async with commands:
-            result = await run_in_threadpool(handler().command, payload, length)
+            result = await run_in_threadpool(submit_once, handler, payload, length, key)
             index.dirty = True
             return encoded(*result)
 
