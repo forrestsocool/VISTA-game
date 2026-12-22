@@ -26,6 +26,7 @@ from .survival_vision import (
     Reading,
     close_icon,
     decision_hp,
+    hp_tracks,
     ocr_hp,
     read_hp,
 )
@@ -98,6 +99,7 @@ class Monitor:
         self.trace = run / "survival.jsonl"
         self.risk = Risk()
         self.gauges = []
+        self.anchors = None
         self.digits = None
         self.verified_layout = False
         self.last = Decision()
@@ -111,6 +113,7 @@ class Monitor:
         self.last_video = -10
         self.worker = None
         self.escape = None
+        self.wait_for_target = False
         self.pending = ""
         self.correction = ""
         self.handled = False
@@ -128,6 +131,7 @@ class Monitor:
                 config = json.loads(self.config.read_text(encoding="utf8"))
                 self.gauges = [Gauge(**g) for g in config["gauges"][:8]]
                 self.digits = config.get("digits")
+                self.gauges = hp_tracks(self.gauges, self.digits)
                 self.verified_layout = config.get("verified_layout", False)
             except (OSError, KeyError, TypeError, ValueError):
                 log.warning("Ignoring invalid HP calibration; recalibration needed")
@@ -148,7 +152,7 @@ class Monitor:
 
     def _watch(self, session):
         token = ""
-        while not self.stop.wait(0.8):
+        while not self.stop.wait(0.5 if self.last.urgent or self.danger else 0.8):
             if session.finished or session.closed:
                 return
             try:
@@ -157,7 +161,11 @@ class Monitor:
                 if token != current:
                     self.reset()
                     token = current
-                if current.startswith("paused") or not (self.gauges or self.digits):
+                if current.startswith("paused") or not (
+                    self.gauges
+                    or self.digits
+                    or (self.anchors and self.anchors.has_anchor())
+                ):
                     continue
                 frame = session.runtime.survival_frame()
                 if self.stop.is_set() or (control and handoff(control) != current):
@@ -165,6 +173,13 @@ class Monitor:
                 if frame is not None:
                     decision = self.observe(frame.png, origin="video")
                     if self.active and decision.confirmed:
+                        if self.wait_for_target and self.escape:
+                            # Do not keep invalidating the player's reference
+                            # while it is trying to close a blocking panel.
+                            if not self.escape.steps[0].matches(
+                                Image.open(io.BytesIO(frame.png))
+                            ):
+                                continue
                         self.intervene(session, current)
                 elif time.monotonic() - self.seen > 3:
                     self.reset(stream_lost=True)
@@ -191,9 +206,13 @@ class Monitor:
             now = time.monotonic()
             if not valid() or not self.last.confirmed or now - self.seen > 2:
                 return
-            self.handled = True
             self.pending = "survival alert: " + self.last.reason
-            if not self.escape or now >= self.risk.checked_until:
+            if (
+                not self.escape
+                or now >= self.risk.checked_until
+                or not (self.gauges or self.digits)
+            ):
+                self.handled = True
                 return
             # Pin a fresh browser action reference, then verify danger and
             # every approved free control again under the handoff lock.
@@ -202,6 +221,18 @@ class Monitor:
                 return
             if not self.observe(step.frames[-1].png, origin="recheck").urgent:
                 return
+            # A temporary overlay can hide the first control. No tap has
+            # occurred yet, so recheck on a later confirmed video sample.
+            image = Image.open(io.BytesIO(step.frames[-1].png))
+            if not self.escape.steps[0].matches(image):
+                self.wait_for_target = True
+                self.pending = (
+                    "Escape control hidden. Check HP and close blocking panels first."
+                )
+                self.write(origin="escape", result="first target hidden")
+                return
+            self.wait_for_target = False
+            self.handled = True
             result = self.escape.execute(session, step, valid)
             self.pending = result + ". Check current location and health"
             self.write(origin="escape", result=result)
@@ -211,6 +242,7 @@ class Monitor:
 
     def reset(self, *, stream_lost=False):
         with self.lock:
+            self.wait_for_target = False
             self._clear_retreat()
             if not stream_lost:
                 self.danger = False
@@ -281,6 +313,7 @@ class Monitor:
                     if "digits" in args:
                         self.digits = args["digits"]
                         self.maximum_check = MaximumCheck()
+                    self.gauges = hp_tracks(self.gauges, self.digits)
                     atomic_write_text(
                         self.config,
                         json.dumps(
@@ -406,7 +439,7 @@ class Monitor:
             self.healthy_reports = 0
         self.previous_hp = now, pct
 
-    def _screen_evidence(self, png, reported, escape):
+    def _screen_evidence(self, png, reported, escape, maximum=None):
         # Reuse the exact displayed frame. A newer video read must not
         # replace it, and an old decision must not advance the video clock.
         with self.lock:
@@ -420,6 +453,31 @@ class Monitor:
             if png and gauges:
                 image = Image.open(io.BytesIO(png))
                 local = read_hp(image, gauges)
+            elif png and not region and self.anchors:
+                measured = self.anchors.measure(png)
+                if measured and measured.get("hp_ratio") is not None:
+                    local = Reading(round(measured["hp_ratio"] * 100, 2), "anchor")
+        # A model-placed anchor can interrupt a wait, but its high reading
+        # alone cannot cancel a low report or veto a rescue.
+        if local.source == "anchor" and local.pct >= 45:
+            local = Reading()
+        # A second resource can remain full while HP falls. Check the actual
+        # fraction before vetoing a rescue. This never authorizes a host tap.
+        if (
+            png
+            and region
+            and reported is not None
+            and reported < 45
+            and local.pct is not None
+            and local.pct >= 48
+            and maximum == region[4]
+        ):
+            image = image or Image.open(io.BytesIO(png))
+            digits = ocr_hp(image, region)
+            if digits is not None and digits < 45 and abs(digits - reported) <= 3:
+                return Reading(
+                    digits, "fraction_and_report", local.bars, digits, reported
+                ), image
         # The leading edge of overlaid numbers can resemble a half-empty
         # track. Seek a second source before latching on one disputed edge.
         uncertain_edge = (
@@ -462,16 +520,20 @@ class Monitor:
     def before_action(self, event, hp, name, rescue, png=None, arguments=None):
         reported = round(100 * hp[0] / hp[1], 2) if hp else None
         low = reported is not None and reported < 45
-        local, image = self._screen_evidence(png, reported, rescue == "escape")
+        local, image = self._screen_evidence(
+            png, reported, rescue == "escape", hp[1] if hp else None
+        )
+        # Exact current/max text can resolve a dispute closer to the threshold
+        # than the estimated pixel endpoint. Keep the margin for bar-only reads.
         conflict = (
             local.pct is not None
-            and local.pct >= 48
+            and local.pct >= (45 if local.source == "digits" else 48)
             and (low or (reported is None and rescue == "escape" and local.pct >= 70))
         )
-        pct = reported
-        if conflict or (local.pct is not None and local.pct < 45):
-            pct = local.pct
-        elif local.source == "conflict" and not low:
+        pct = local.pct if local.pct is not None else reported
+        if low and not conflict and (local.pct is None or local.pct >= 45):
+            pct = reported
+        if local.source == "conflict" and not low:
             pct = None
         with self.lock:
             if hp and not conflict:
@@ -483,7 +545,10 @@ class Monitor:
                 self.video_streak = 0
             # A weak corroboration may veto a false alarm, never clear a prior one.
             healthy = (
-                pct is not None and pct >= 70 and local.source != "recent_ocr_and_fill"
+                pct is not None
+                and pct >= 70
+                and not low
+                and local.source != "recent_ocr_and_fill"
             )
             self.healthy_reports = self.healthy_reports + 1 if healthy else 0
             if (
@@ -562,7 +627,7 @@ class Monitor:
         started = time.monotonic()
         with self.lock:
             gauges = self.gauges
-            interval = 1.5 if self.last.urgent else 5
+            interval = 1.5 if self.last.urgent or self.last.reason else 5
             region = None
             if self.digits and (
                 origin in ("report", "recheck")
@@ -575,8 +640,23 @@ class Monitor:
         candidates = []
         try:
             image = Image.open(io.BytesIO(png))
-            digits = ocr_hp(image, region, candidates=candidates) if region else None
-            reading = read_hp(image, gauges, digits, reported)
+            reading = read_hp(image, gauges, reported=reported)
+            if origin == "video" and reading.pct is not None and reading.pct < 70:
+                self.wake.set()
+                # A fast fall must not wait for a subprocess before the next
+                # video sample. Keep OCR for uncertain edges and rechecks.
+                if reading.pct < 30 and reading.bars:
+                    region = None
+            if region:
+                digits = ocr_hp(image, region, candidates=candidates)
+                if digits is not None:
+                    reading = read_hp(
+                        image, gauges, digits, reported, bars=reading.bars
+                    )
+            if not gauges and not self.digits and self.anchors:
+                measured = self.anchors.measure(png)
+                if measured and measured.get("hp_ratio") is not None:
+                    reading = Reading(round(measured["hp_ratio"] * 100, 2), "anchor")
         except (ValueError, OSError, TypeError):
             reading = Reading()
         with self.lock:
@@ -607,6 +687,13 @@ class Monitor:
                     self.video_digits = started, reading.digits, region
                 elif reading.pct < 45:
                     self.video_digits = None
+            if (
+                self.active
+                and reading.pct is not None
+                and reading.pct < 45
+                and reading.bars
+            ):
+                self.risk.safe_until = -1
             if self.active:
                 self.track_health(reading.pct, self.seen, local=reported is None)
             self.last = self.risk.observe(reading, self.seen)
@@ -630,6 +717,7 @@ class Monitor:
                 self.video_streak += 1
             if reading.pct is not None and reading.pct >= 70 and not self.last.urgent:
                 self.handled = False
+                self.wait_for_target = False
             self.write(
                 origin=origin,
                 ocr_attempt=bool(region),
@@ -679,7 +767,9 @@ class Monitor:
             elapsed = min(requested, round((time.monotonic() - started) * 1000))
             target = elapsed
         while True:
-            ms = target if safe else min(2000, target - elapsed - overhead)
+            ms = max(0, target - elapsed - overhead)
+            if not safe:
+                ms = min(1000 if self.danger else 2000, ms)
             step = (
                 browser.survival_wait(ms)
                 if hasattr(browser, "survival_wait")
@@ -691,7 +781,7 @@ class Monitor:
             status = self.observe(step.frames[-1].png, origin="wait")
             target = min(target, status.wait_ms)
             overhead = max(0, int(1000 * (time.monotonic() - started)) - elapsed)
-            if status.urgent or elapsed + overhead >= target:
+            if status.urgent or status.reason or elapsed + overhead >= target:
                 break
         self.write(
             origin="wait_result",

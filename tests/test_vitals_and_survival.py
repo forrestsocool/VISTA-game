@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import io
-import json
 import os
 import tempfile
 import unittest
@@ -194,6 +193,25 @@ class VitalsAndSurvivalTests(unittest.TestCase):
         self.assertTrue(m_alt["bleeding"])
         self.assertGreater(m_alt["hp_ratio"], 0.20)
         self.assertLess(m_alt["hp_ratio"], 0.40)
+
+    def test_blank_and_disagreeing_anchors_are_unverified(self):
+        monitor = HudAnchorMonitor(self.root / "hud_anchors.json")
+        region = dict(x=20, y=12, width=120, height=14)
+        monitor.register(_make_hud_png(), region)
+        with self.assertRaises(ValueError):
+            monitor.register(_make_hud_png(hp_ratio=.25), region, current_hp_pct=100)
+        self.assertIsNone(monitor.measure(_make_hud_png(hp_ratio=0))["hp_ratio"])
+        second = dict(region, y=32)
+        def two_bars(width):
+            im = Image.open(io.BytesIO(_make_hud_png()))
+            draw = ImageDraw.Draw(im)
+            draw.rectangle((20, 32, 139, 45), fill=(40,40,40))
+            draw.rectangle((20, 32, 19+width, 45), fill=(40,200,70))
+            buf = io.BytesIO()
+            im.save(buf, "PNG")
+            return buf.getvalue()
+        monitor.register(two_bars(120), second)
+        self.assertTrue(monitor.measure(two_bars(20))["conflict"])
 
     def test_dynamic_wait_cap_and_chunked_interruptible_wait_on_hp_drop(self) -> None:
         # Sequence: start=100%, chunk1=92%, chunk2=35% (bleeding drop -> interrupt!)

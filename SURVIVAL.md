@@ -67,6 +67,25 @@ overlay, death and revival frames independently.
   This uses more local bandwidth. The default transfer, background samples,
   auditor captures and model image settings are unchanged when disabled.
 
+## Checking HP decisions
+
+Use the player's full track for `bar` and a tight crop of the matching
+current/max text for `digits`. When the numbers sit on a horizontal track,
+the monitor excludes nearby stacked resources on other rows. It combines
+agreeing endpoints by median. On semi-transparent panels, the fill and the
+empty tail must both remain visible. Missing or conflicting observations
+interrupt long waits. If the model reports low HP against a high bar, a
+same-frame OCR fraction with a matching maximum can corroborate the report
+before the host vetoes a rescue.
+
+When no gauge or fraction is configured, `register_hud_anchor` provides a
+fallback for guard waits. An anchor alone cannot authorize a host tap.
+After an urgent sample the video worker waits 0.5 seconds between checks,
+plus capture and analysis time. A missing recheck frame can be retried.
+If the first target is hidden the worker waits until it sees the target
+again, then verifies the current frame before acting. Once a route starts,
+uncertain results do not trigger blind retries.
+
 ## Optional local escape
 
 Disabled unless a trusted operator supplies VISTA_FREE_ESCAPE pointing to a

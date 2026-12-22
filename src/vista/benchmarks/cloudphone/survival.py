@@ -66,7 +66,12 @@ class Risk:
             and self.last_urgent is not None
             and 0.4 <= now - self.last_urgent <= 3
         )
-        self.last_urgent = now if urgent else None
+        # Interleaved action/video frames can be closer than 400 ms. Do not
+        # move the confirmation window forward on every such frame.
+        if not urgent:
+            self.last_urgent = None
+        elif confirmed or self.last_urgent is None or now - self.last_urgent > 3:
+            self.last_urgent = now
         if urgent:
             return Decision(
                 3000,

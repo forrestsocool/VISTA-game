@@ -98,6 +98,7 @@ class CloudPhoneSession:
         self.hud = layout.read(self._last_frame_png)
         self.hud_anchors: HudAnchorMonitor | None = None
         self._vitals_state: dict[str, Any] = {}
+        self._safe_until = -1.0
         self._last_anchor_hp: dict[str, Any] | None = None
         self._occluded_combat_steps = 0
         self._bar_steps = 0
@@ -341,11 +342,15 @@ class CloudPhoneSession:
 
     def attach_hud_anchors(self, monitor: HudAnchorMonitor) -> None:
         self.hud_anchors = monitor
+        if self.survival and self.survival.active:
+            self.survival.anchors = monitor
         if self._last_frame_png and monitor.has_anchor("hp_bar"):
             self._last_anchor_hp = monitor.measure(self._last_frame_png, kind="hp_bar")
 
     def update_vitals_state(self, state: dict[str, Any]) -> None:
         self._vitals_state = dict(state)
+        age = max(0, time.time() - state.get("saved", time.time()))
+        self._safe_until = time.monotonic() + max(0, 30 - age) if state.get("in_safe_zone") else -1
         if state.get("in_safe_zone"):
             self._occluded_combat_steps = 0
 
@@ -380,7 +385,7 @@ class CloudPhoneSession:
             self.hud_anchors
             and self.hud_anchors.has_anchor("hp_bar")
             and target_ms > 2500
-            and self._vitals_state.get("in_safe_zone") is not True
+            and time.monotonic() >= self._safe_until
         )
         if not should_chunk:
             return self.runtime.act("wait", actual), actual, ""
@@ -399,6 +404,9 @@ class CloudPhoneSession:
             if step.ended or step.state.get("skipped") or not step.frames:
                 break
             cur = self.hud_anchors.measure(step.frames[-1].png, kind="hp_bar")
+            if not cur or cur.get("hp_ratio") is None:
+                interrupt_alert = "WAIT INTERRUPTED: HP obscured or conflicting. Verify health now."
+                break
             if cur and not cur.get("occluded") and cur.get("hp_ratio") is not None:
                 ratio = float(cur["hp_ratio"])
                 if baseline_hp is None:
@@ -476,17 +484,13 @@ class CloudPhoneSession:
                     step = BrowserStep(fresh.frames, {**fresh.state, "skipped": reason})
             else:
                 if name == "wait":
-                    limit = self.layout.wait_limit_ms
-                    if self.hud.get("low_hp"):
-                        limit = 3000
-                    elif self.progress.stalled:
-                        limit = 5000
+                    limit = self._dynamic_wait_limit_ms()
                     if limit is not None:
                         actual = {**arguments, "ms": min(limit, arguments.get("ms", 1000))}
                     if self.survival and self.survival.active:
                         step, actual = self.survival.wait(self.runtime, actual)
                     else:
-                        step, actual, interrupt_alert = self._run_wait(actual)
+                        step, actual, interrupt_alert = self._run_wait(arguments)
                 else:
                     step = self.runtime.act(name, actual)
         except Exception as exc:
@@ -522,7 +526,13 @@ class CloudPhoneSession:
                     monitor.activity = None
         if interrupt_alert:
             alert = (interrupt_alert + " " + alert).strip()
-        if self.hud_anchors and self.hud_anchors.has_anchor("hp_bar") and step.frames:
+        if self.survival and self.survival.active and (self.survival.gauges or self.survival.digits):
+            # Use the exact action frame, never an unrelated later video sample.
+            screen, reading = self.survival.screen
+            self._last_anchor_hp = None
+            if screen is step.frames[-1].png and reading.pct is not None:
+                self.hud["hp_bar_pct"] = round(reading.pct)
+        elif self.hud_anchors and self.hud_anchors.has_anchor("hp_bar") and step.frames:
             measured = self.hud_anchors.measure(step.frames[-1].png, kind="hp_bar")
             self._last_anchor_hp = measured
             if measured is not None:

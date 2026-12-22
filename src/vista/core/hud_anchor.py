@@ -97,7 +97,7 @@ class HudAnchorMonitor:
 
     def __init__(self, path: Path) -> None:
         self.path = path
-        self._anchors: dict[str, dict[str, Any]] = {}
+        self._anchors: dict[str, list[dict[str, Any]]] = {}
         self._load()
 
     @classmethod
@@ -139,7 +139,8 @@ class HudAnchorMonitor:
     def _same_slot(box_a: list[float], box_b: list[float]) -> bool:
         cx_a, cy_a = box_a[0] + box_a[2] / 2.0, box_a[1] + box_a[3] / 2.0
         cx_b, cy_b = box_b[0] + box_b[2] / 2.0, box_b[1] + box_b[3] / 2.0
-        return abs(cx_a - cx_b) <= 0.08 and abs(cy_a - cy_b) <= 0.08
+        return (abs(cx_a - cx_b) <= min(box_a[2], box_b[2]) / 2
+                and abs(cy_a - cy_b) <= min(box_a[3], box_b[3]) / 2)
 
     def register(
         self,
@@ -180,6 +181,7 @@ class HudAnchorMonitor:
 
         anchor = {
             "kind": kind,
+            "aspect": width / height,
             "orientation": orientation,
             "norm_box": [
                 round(x / width, 6),
@@ -192,6 +194,10 @@ class HudAnchorMonitor:
             "border_rgb": border_rgb,
             "calibrated_hp_pct": round(float(current_hp_pct), 1),
         }
+        measured = self._measure_single(rgb, anchor)
+        if (not measured or measured["hp_ratio"] is None
+                or abs(measured["hp_ratio"] - hp_frac) > 0.10):
+            raise ValueError("Visible fill disagrees with HP. Check the full bar and current percentage.")
         existing = list(self._anchors.get(kind) or [])
         replaced = False
         for idx, item in enumerate(existing):
@@ -205,11 +211,12 @@ class HudAnchorMonitor:
                 existing = existing[-MAX_ANCHORS_PER_KIND:]
         self._anchors[kind] = existing
         self._save()
-        measured = self._measure_single(rgb, anchor)
         return {**anchor, "anchor_count": len(existing), "initial_measure": measured}
 
     def _measure_single(self, rgb: np.ndarray, anchor: dict[str, Any]) -> dict[str, Any] | None:
         height, width, _ = rgb.shape
+        if abs(width / height / anchor.get("aspect", width / height) - 1) > 0.03:
+            return None
         nx, ny, nw, nh = anchor["norm_box"]
         x = max(0, min(width - 1, int(round(nx * width))))
         y = max(0, min(height - 1, int(round(ny * height))))
@@ -223,6 +230,11 @@ class HudAnchorMonitor:
         tol = float(anchor.get("color_tol", 45.0))
         dist = np.linalg.norm(crop - fill_rgb, axis=2)
         matched = dist <= tol
+        hue = fill_rgb - fill_rgb.mean()
+        if np.ptp(fill_rgb) >= 35:
+            pixels = crop - crop.mean(axis=2, keepdims=True)
+            cosine = (pixels @ hue) / np.maximum(1, np.linalg.norm(pixels, axis=2)*np.linalg.norm(hue))
+            matched |= (cosine >= .94) & (np.ptp(crop, axis=2) >= .55*np.ptp(fill_rgb))
 
         orientation = anchor.get("orientation", "horizontal")
         if orientation == "horizontal":
@@ -270,13 +282,12 @@ class HudAnchorMonitor:
         else:
             sustained = np.flatnonzero(filled)
 
-        if sustained.size == 0:
-            hp_ratio = 0.0
-        else:
-            tip = (int(sustained[-1]) + 1) / float(length)
-            density = float(filled[: int(sustained[-1]) + 1].mean())
-            # Guard against stray matching pixels far to the right when bar is mostly empty.
-            hp_ratio = tip if density >= 0.35 else float(filled.mean())
+        if not sustained.size or sustained[0] > max(2, length * .06):
+            return None
+        end = int(sustained[-1]) + 1
+        if filled[:end].mean() < .55:
+            return None
+        hp_ratio = end / length
         hp_ratio = round(max(0.0, min(1.0, hp_ratio)), 3)
         return {
             "occluded": False,
@@ -299,8 +310,7 @@ class HudAnchorMonitor:
                 visible_results.append(res)
         if not visible_results:
             return {"occluded": True, "hp_ratio": None, "bleeding": False}
-        # Prefer an unoccluded anchor with positive fill if multiple positions exist.
-        for res in visible_results:
-            if (res.get("hp_ratio") or 0.0) > 0.0:
-                return res
-        return visible_results[0]
+        ratios = [res["hp_ratio"] for res in visible_results]
+        if max(ratios) - min(ratios) > .09:
+            return {"occluded": False, "conflict": True, "hp_ratio": None, "bleeding": False}
+        return min(visible_results, key=lambda result: result["hp_ratio"])

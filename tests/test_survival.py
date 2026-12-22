@@ -18,6 +18,23 @@ def frame(hp, color="lime", y=10):
 
 
 class GaugeTests(unittest.TestCase):
+    def test_adjacent_full_resource_never_replaces_low_player_health(self):
+        from vista.benchmarks.cloudphone.survival_vision import hp_tracks
+
+        def hud(hp):
+            image = frame(hp, "orange")
+            image.paste(frame(100, "blue", 27).crop((0, 25, 320, 41)), (0, 25))
+            return image
+
+        hp = Gauge.learn(hud(100), (20, 10, 200, 12), 100)
+        mana = Gauge.learn(hud(100), (20, 27, 200, 12), 100)
+        for gauges in ([hp, mana], [mana, hp]):
+            tracks = hp_tracks(gauges, [90, 10, 60, 12, 5348])
+            self.assertEqual(tracks, [hp])
+            for value in [11, 19, 80]:
+                self.assertAlmostEqual(read_hp(hud(value), tracks).pct, value, delta=2)
+            self.assertIsNone(read_hp(frame(100, "blue", 27), tracks).pct)
+
     def test_ocr_missing_digit_cannot_override_visible_half_bar(self):
         from unittest.mock import patch
 
@@ -183,6 +200,16 @@ class GaugeTests(unittest.TestCase):
 
 
 class RiskTests(unittest.TestCase):
+    def test_fast_interleaved_observations_cannot_postpone_confirmation(self):
+        from vista.benchmarks.cloudphone.survival import Risk
+        from vista.benchmarks.cloudphone.survival_vision import Reading
+
+        risk = Risk()
+        for now in [0, 0.15, 0.3]:
+            self.assertFalse(risk.observe(Reading(22, "gauge"), now).confirmed)
+        self.assertTrue(risk.observe(Reading(19, "gauge"), 0.5).confirmed)
+        self.assertFalse(risk.observe(Reading(), 0.6).confirmed)
+
     def test_boss_retry_conditions(self):
         import tempfile
         from pathlib import Path
@@ -430,6 +457,43 @@ class SessionTests(unittest.TestCase):
         self.monitor.observe(self.browser.start().frames[0].png, origin="video")
         self.assertTrue(tap(dict(x=10, y=10, hp=[100, 100])).success)
 
+    def test_same_frame_fraction_can_resolve_a_false_high_veto(self):
+        from unittest.mock import patch
+
+        self.create("guard")
+        m = self.monitor
+        m.gauges = [Gauge.learn(frame(100), (20, 10, 200, 12), 100)]
+        m.digits = [90, 10, 50, 12, 5348]
+        png = browser_step(82).frames[0].png
+        with patch(
+            "vista.benchmarks.cloudphone.survival_monitor.ocr_hp", return_value=11.14
+        ):
+            self.assertTrue(m.before_action(1, [596, 5348], "tap", None, png))
+            self.assertTrue(m.danger)
+            self.assertFalse(m.before_action(2, [596, 5348], "tap", "escape", png))
+        self.assertFalse(self.browser.calls)
+
+    def test_anchor_without_digit_calibration_interrupts_guard_wait(self):
+        from vista.core.hud_anchor import HudAnchorMonitor
+
+        self.create("guard")
+        anchor = HudAnchorMonitor(self.root / "anchors.json")
+        anchor.register(
+            browser_step(100).frames[0].png, dict(x=20, y=10, width=200, height=12)
+        )
+        self.session.attach_hud_anchors(anchor)
+        self.browser.hp = 19
+        wait = next(t.handler for t in self.session.tools if t.spec.name == "wait")
+        result = wait(dict(ms=30000, hp=[100, 100]))
+        self.assertIn("Disengage", result.text)
+        self.assertEqual(self.browser.calls, [("wait", {"ms": 2000})])
+        self.assertEqual(self.monitor.screen[1].source, "anchor")
+        self.assertFalse(
+            self.monitor.before_action(
+                2, [10, 100], "tap", "escape", browser_step(100).frames[0].png
+            )
+        )
+
     def test_repeated_false_low_cannot_authorize_escape(self):
         self.create("guard")
         self.monitor.gauges = [Gauge.learn(frame(100), (20, 10, 200, 12), 100)]
@@ -655,7 +719,24 @@ class SessionTests(unittest.TestCase):
 
         self.browser.act = act
         self.monitor.risk.checked_until = time.monotonic() + 60
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        missing = SimpleNamespace(ended=False, state={}, frames=())
+        with patch.object(self.browser, "act", return_value=missing) as probe:
+            self.monitor.intervene(self.session, "")
+            self.assertFalse(self.monitor.handled)
+            probe.assert_called_once_with("wait", {"ms": 0})
+        with patch.object(Target, "matches", return_value=False):
+            with patch.object(self.browser, "act", return_value=browser_step(15)) as probe:
+                self.monitor.intervene(self.session, "")
+                self.assertTrue(self.monitor.wait_for_target)
+                self.assertFalse(self.monitor.handled)
+                probe.assert_called_once_with("wait", {"ms": 0})
+        time.sleep(0.45)
+        self.monitor.observe(self.browser.start().frames[0].png, origin="video")
         self.monitor.intervene(self.session, "")
+        self.assertFalse(self.monitor.wait_for_target)
         self.assertEqual([x[0] for x in self.browser.calls], ["wait", "tap"])
         tap = next(t.handler for t in self.session.tools if t.spec.name == "tap")
         result = tap(dict(x=100, y=20, hp=None))

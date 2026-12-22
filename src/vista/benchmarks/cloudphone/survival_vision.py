@@ -6,6 +6,7 @@ import io
 import os
 import re
 import shutil
+import statistics
 import subprocess
 from dataclasses import dataclass
 
@@ -20,6 +21,37 @@ class Reading:
     bars: tuple[float, ...] = ()
     digits: float | None = None
     reported: float | None = None
+
+
+def hp_tracks(gauges, digits):
+    """Separate adjacent stacked resources using the HP fraction, without assuming red."""
+    if not digits or len(gauges) < 2:
+        return gauges
+    x, y, w, h = digits[:4]
+    cx, cy = x + w / 2, y + h / 2
+    aligned = []
+    for g in gauges:
+        left, top, width, height = g.box
+        if (
+            g.direction in ("left", "right")
+            and left <= cx <= left + width
+            and abs(top + height / 2 - cy) <= min(h, height) * 0.35
+        ):
+            aligned.append(g)
+    if not aligned:
+        return gauges
+
+    # Only suppress competing tracks near this HUD. Separate layouts remain usable.
+    def adjacent(g):
+        left, top, width, height = g.box
+        return (
+            g.direction in ("left", "right")
+            and left <= cx <= left + width
+            and abs(top + height / 2 - cy) <= 2 * max(h, height)
+            and any(a.size == g.size for a in aligned)
+        )
+
+    return [g for g in gauges if g in aligned or not adjacent(g)]
 
 
 @dataclass(frozen=True)
@@ -98,6 +130,7 @@ class Gauge:
         if abs(image.width / image.height / (self.size[0] / self.size[1]) - 1) > 0.03:
             return None
         crop, border = self.parts(image)
+        trim_changed = np.median(np.abs(border - self.border)) > 32
         if dimmed:
             # A translucent panel changes both trim and brightness. Require
             # a distinct coloured head and fill well past the danger zone.
@@ -107,8 +140,19 @@ class Gauge:
             if not 0.25 <= scale <= 1.5 or np.median(border @ strength) > scale * 0.5:
                 return None
             crop = crop / scale
-        elif np.median(np.abs(border - self.border)) > 32:
-            return None
+        elif trim_changed:
+            # A translucent map can change the trim while the player bar
+            # remains visible. Require both a coloured head and a dark tail.
+            ref = np.array(self.color) - np.mean(self.color)
+            strength = ref / max(1, ref @ ref)
+            if (
+                np.median(np.abs(border - self.border)) > 60
+                or np.median(crop[:, 2:10] @ strength) < 0.45
+                or np.median(crop[:, 145:185] @ strength) > 0.08
+                or np.median(crop[:, 145:185]) > 85
+                or np.median(border @ strength) > 0.25
+            ):
+                return None
         columns = self.columns(crop)
         runs = np.flatnonzero(
             np.convolve(columns.astype(int), np.ones(5), "valid") >= 4
@@ -116,6 +160,36 @@ class Gauge:
         if not runs.size or runs[0] > 12:
             return None
         tip = int(runs[-1]) + 5
+        if trim_changed and not dimmed and 55 <= tip < 90:
+            # Under a panel even the weak fill can disappear behind the
+            # numbers. A short apparent bar then needs independent OCR.
+            if np.percentile(crop[:, 86:106] @ strength, 80) > 0.025:
+                return None
+        if not dimmed and 50 <= tip < 90 and self.hidden:
+            # White outlined digits can obscure the strong colour edge. Look
+            # for residual fill in glyph gaps, then require an empty tail.
+            ref = np.array(self.color) - np.mean(self.color)
+            strength = (crop @ ref) / max(1, ref @ ref)
+            weak = (strength > 0.115).mean(axis=0) >= 0.33
+            spans = np.flatnonzero(
+                np.convolve(weak.astype(int), np.ones(5), "valid") >= 3
+            )
+            if spans.size and columns[:tip].mean() >= 0.75:
+                edge = int(spans[-1]) + 4
+                through_text = (
+                    not columns[tip - 18 : tip - 5].all()
+                    and columns[tip - 5 : tip].sum() >= 4
+                )
+                if (
+                    tip + (1 if through_text else 4) <= edge <= 130
+                    and weak[tip:edge].mean() >= 0.35
+                    and weak[edge:].mean() < 0.04
+                ):
+                    if 84 <= edge <= 96:
+                        return None
+                    if edge < 84 and np.percentile(strength[:, 86:99], 80) > 0.06:
+                        return None
+                    return edge / 2
         if dimmed and (tip < 110 or columns[10:50].mean() < 0.8):
             return None
         if tip < 90 and columns[max(90, tip + 5) :].sum() >= 3:
@@ -254,6 +328,15 @@ def ocr_hp(image, region, *, candidates=None):
         or y + h > image.height
     ):
         return None
+    # The least bright channel keeps white numbers while removing coloured fill
+    # and highlights. Preserve the full fraction when the edges clipped a glyph.
+    patch = image.crop((x, y, x + w, y + h)).convert("RGB")
+    white = Image.fromarray(np.asarray(patch).min(axis=2))
+    mono = ImageOps.autocontrast(white.resize((6 * w, 6 * h), Image.Resampling.LANCZOS))
+    high_contrast = ImageOps.expand(ImageOps.invert(mono), border=16, fill=255)
+    value = _read_digits(high_contrast, maximum, candidates)
+    if value is not None:
+        return value
     crop = image.crop(digit_box(image, region)).convert("L")
     enlarged = ImageOps.autocontrast(crop.resize((4 * crop.width, 4 * crop.height)))
     raw = _read_digits(enlarged, maximum, candidates)
@@ -337,8 +420,9 @@ def decision_hp(image, gauges, region, recent=None):
     return read_hp(image, (), digits)
 
 
-def read_hp(image, gauges, digits=None, reported=None):
-    bars = tuple(pct for g in gauges if (pct := g.measure(image)) is not None)
+def read_hp(image, gauges, digits=None, reported=None, *, bars=None):
+    if bars is None:
+        bars = tuple(pct for g in gauges if (pct := g.measure(image)) is not None)
     estimates = [pct for pct in (*bars, digits, reported) if pct is not None]
     if not estimates:
         return Reading()
@@ -350,7 +434,7 @@ def read_hp(image, gauges, digits=None, reported=None):
     ):
         return Reading(None, "conflict", bars, digits, reported)
     return Reading(
-        digits if digits is not None else min(estimates),
+        digits if digits is not None else statistics.median(bars) if bars else reported,
         "digits" if digits is not None else "gauge" if bars else "screen",
         bars,
         digits,
