@@ -30,6 +30,7 @@ from .survival_vision import (
     hp_tracks,
     read_hp,
     select_hp,
+    confident_hp,
 )
 
 log = logging.getLogger(__name__)
@@ -501,6 +502,8 @@ class Monitor:
         low = reported is not None and reported < 45
         local, image = self._screen_evidence(png, reported, rescue == "escape")
         pct, selected = select_hp(reported, confidence, local)
+        # Keep a low warning without publishing unverified digits as current HP.
+        low_warning = pct is None and low and confident_hp(confidence)
         disagreement = (
             local.pct is not None and reported is not None and (local.pct < 45) != low
         )
@@ -517,6 +520,8 @@ class Monitor:
                 frame=png,
                 model=hp,
                 reading=asdict(local),
+                hud_visible=local.hud_visible,
+                low_warning=low_warning,
                 hp_confidence=confidence,
                 threshold=HP_CONFIDENCE_MIN,
                 selected=selected,
@@ -525,7 +530,7 @@ class Monitor:
             )
         with self.lock:
             recent = time.monotonic() - self.last_video < 3
-            if pct is not None and pct < 45:
+            if low_warning or (pct is not None and pct < 45):
                 self.danger = True
                 self.risk.safe_until = -1
                 self.video_streak = 0
@@ -578,6 +583,8 @@ class Monitor:
                 disagreement=disagreement,
                 local=local.pct,
                 local_source=local.source,
+                hud_visible=local.hud_visible,
+                low_warning=low_warning,
                 effective=pct,
                 conflict=conflict or local.source == "conflict",
                 action=name,

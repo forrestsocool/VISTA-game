@@ -17,6 +17,11 @@ class Reading:
     source: str = "unknown"
     bars: tuple[float, ...] = ()
 
+    @property
+    def hud_visible(self):
+        # An anchor alone cannot distinguish a menu overlay from the HUD.
+        return self.pct is not None and self.source in ("gauge", "visible_fill")
+
 
 def hp_tracks(gauges, digits):
     """Separate adjacent stacked resources using the HP fraction, without assuming red."""
@@ -292,16 +297,22 @@ def read_hp(image, gauges):
     return Reading(statistics.median(bars), "gauge", bars)
 
 
-# Live play clusters at the lower edge of the prompt's clear-both-views band.
-HP_CONFIDENCE_MIN = 95
+HP_CONFIDENCE_MIN = 90
+HP_SAFE_OVERRIDE_MIN = 96
+
+
+def confident_hp(confidence):
+    return type(confidence) is int and HP_CONFIDENCE_MIN <= confidence <= 100
 
 
 def select_hp(reported, confidence, local):
     """Model confidence concerns the current fraction, never previous frames."""
     if (
         reported is not None
-        and type(confidence) is int
-        and HP_CONFIDENCE_MIN <= confidence <= 100
+        and local.hud_visible
+        and confident_hp(confidence)
+        # A borderline high estimate must not suppress a local retreat alarm.
+        and not (local.pct < 45 <= reported and confidence < HP_SAFE_OVERRIDE_MIN)
     ):
         return reported, "llm"
     if local.pct is not None:

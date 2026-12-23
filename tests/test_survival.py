@@ -263,6 +263,13 @@ class SessionTests(unittest.TestCase):
             select_hp,
         )
 
+        self.assertEqual(HP_CONFIDENCE_MIN, 90)
+        for score in (90, 92, 95):
+            self.assertEqual(select_hp(59.56, score, Reading(34, "gauge")), (34, "gauge"))
+        self.assertEqual(select_hp(46.2, 96, Reading(35, "gauge")), (46.2, "llm"))
+        for hidden in (Reading(), Reading(None, "conflict", (25, 85))):
+            self.assertEqual(select_hp(100, 100, hidden), (None, "unknown"))
+        self.assertEqual(select_hp(100, 99, Reading(20, "anchor")), (20, "anchor"))
         for current, maximum, bar in [(432, 1255, 85), (578, 1305, 56.5)]:
             pct = round(100 * current / maximum, 2)
             local = Reading(bar, "gauge")
@@ -319,7 +326,8 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(rows["request"]["args"]["hp_confidence"], 95)
         self.assertEqual(rows["evidence"]["selected"], "llm")
         self.assertEqual(rows["evidence"]["effective"], 80)
-        self.assertEqual(rows["evidence"]["threshold"], 95)
+        self.assertEqual(rows["evidence"]["threshold"], 90)
+        self.assertTrue(rows["evidence"]["hud_visible"])
         self.assertEqual(rows["vitals"]["status"], "died")
         self.assertIn("result", rows)
 
