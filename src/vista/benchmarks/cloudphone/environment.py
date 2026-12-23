@@ -1014,6 +1014,8 @@ class CloudPhoneBrowser:
              frame=step.frames[-1].png if step.frames else None)
         return step
 
+    input_allowed = None
+
     def _act(self, name: str, arguments: Mapping[str, Any]) -> BrowserStep:
         recovered = self._ensure_live_page()
         skipped = "stream recovered" if recovered else ""
@@ -1031,9 +1033,13 @@ class CloudPhoneBrowser:
                 if _target_changed(shown, live, points, after_swipe=self._after_swipe):
                     self._shown_frame = live
                     return BrowserStep((live,), {**self._state(), "skipped": "target changed"})
+        # A manual pause can arrive during the target recheck or while
+        # waiting for the browser thread. Never publish that stale input.
+        if not skipped and name != "wait" and self.input_allowed and not self.input_allowed():
+            skipped = "control changed"
         self._after_swipe = not skipped and name == "swipe"
         if not skipped:
-            self._apply_action(name, arguments)
+            skipped = self._apply_action(name, arguments) or ""
             settle = self.settle_ms
             if recheck and self._after_swipe and settle:
                 settle = max(settle, 1_200)
@@ -1045,7 +1051,7 @@ class CloudPhoneBrowser:
             state["skipped"] = skipped
         return BrowserStep(frames, state)
 
-    def _apply_action(self, name: str, arguments: Mapping[str, Any]) -> None:
+    def _apply_action(self, name: str, arguments: Mapping[str, Any]) -> str | None:
         if name == "tap":
             self._tap(
                 int(arguments["x"]),
@@ -1074,6 +1080,8 @@ class CloudPhoneBrowser:
             if not isinstance(steps, list) or not (2 <= len(steps) <= 5):
                 raise ValueError("tap_sequence requires 2 to 5 steps")
             for idx, step in enumerate(steps):
+                if self.input_allowed and not self.input_allowed():
+                    return "control changed during tap sequence"
                 if not isinstance(step, Mapping):
                     raise ValueError("Each tap_sequence step must be an object")
                 self._tap(int(step["x"]), int(step["y"]), 0)

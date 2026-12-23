@@ -1543,6 +1543,9 @@ INDEX_HTML = r'''<!doctype html>
     #handoffStatus.paused { color:#87430c; border-color:#f5cf93; background:#fff6e6; }
     #handoffStatus svg { flex:none; }
     #handoffLabel { overflow:hidden; text-overflow:ellipsis; }
+    #manualBtn { display:inline-flex; align-items:center; gap:6px; padding:5px 12px; font-weight:600; border-radius:7px; cursor:pointer; background:#fff6e6; color:#87430c; border:1px solid #ebce97; }
+    #manualBtn.start { background:#11664b; color:white; border-color:#11664b; }
+    #manualBtn:disabled { opacity:.55; cursor:default; }
     .spacer { flex:1; }
     main { display:grid; grid-template-columns:minmax(360px, 48%) minmax(420px, 1fr); gap:12px; padding:12px; height:calc(100vh - 54px); }
     .panel { min-height:0; background:var(--panel); border:1px solid var(--line); border-radius:12px; overflow:hidden; display:flex; flex-direction:column; }
@@ -1808,6 +1811,7 @@ INDEX_HTML = r'''<!doctype html>
       <rect x="4" y="7" width="16" height="13" rx="4"/><path d="M12 7V3m-2 0h4M2 12v3m20-3v3M9 12v2m6-2v2M10 17h4"/>
     </svg><span id="handoffLabel">正在确认控制状态</span>
   </span>
+  <button type="button" id="manualBtn" disabled>确认中</button>
   <span id="status" class="pill" hidden></span>
   <span id="liveBadge" class="pill">artifacts</span>
   <button id="version" class="ghost" aria-haspopup="dialog">版本与更新</button>
@@ -1838,6 +1842,8 @@ INDEX_HTML = r'''<!doctype html>
   <div class="between"><h2 id="versionTitle">系统版本与更新日志</h2><form method="dialog"><button class="ghost">关闭</button></form></div>
   <small>按代码更新时间排列 · 北京时间</small>
   <!-- Newest version first. Keep the time and a short user-facing summary together. -->
+  <article><b>v26.12.23.1</b><time>2026-12-23 17:27</time>
+    <p>顶部新增启动和暂停按钮。人工暂停后只有点击启动才能解除。人工和自动暂停都解除后，AI 才能操作。</p></article>
   <article><b>v26.12.20.10</b><time>2026-12-20 22:15</time>
     <p>菜单和记录改用功能名称。点击「运行分析」可以提问，点击「文档」可以查看攻略和经验。</p></article>
   <article><b>v26.12.20.9</b><time>2026-12-20 14:56</time>
@@ -2306,6 +2312,8 @@ $('clearFocusBtn').addEventListener('click', clearFocus);
 
 
 const handoffStatus = $('handoffStatus');
+const manualBtn = $('manualBtn');
+let manualPaused, autoPaused, manualVersion, manualBusy = false;
 let lastPaused;
 let pauseReason = '', handoffKnown = false, stateKnown = false;
 function renderHandoff() {
@@ -2313,21 +2321,26 @@ function renderHandoff() {
   const active = stateKnown && handoffKnown && running && !lastPaused;
   const paused = handoffKnown && lastPaused;
   const reason = {'other client':'其他客户端占用','player unavailable':'播放器不可用'}[pauseReason];
-  const label = paused ? 'AI 已暂停' + (reason ? ' · '+reason : '')
+  const causes = [manualPaused && '人工暂停', autoPaused && ('自动暂停' + (reason ? '（'+reason+'）' : ''))].filter(Boolean);
+  const label = paused ? 'AI 已暂停 · ' + causes.join(' + ')
     : active ? 'AI 自动操作中' : stateKnown && !running ? 'AI 未运行' : '控制状态未知';
   if ($('handoffLabel').textContent !== label) $('handoffLabel').textContent = label;
   handoffStatus.className = 'pill' + (active ? ' running' : paused ? ' paused' : '');
-  handoffStatus.title = paused ? label+'。每 5 分钟检查，画面恢复后自动继续。'
+  manualBtn.disabled = !handoffKnown || manualBusy;
+  manualBtn.classList.toggle('start', !!manualPaused);
+  manualBtn.textContent = manualBusy ? '处理中…' : !handoffKnown ? '确认中' : manualPaused ? '启动' : '暂停';
+  manualBtn.title = manualPaused ? '解除人工暂停。自动暂停期间仍不会运行。' : '人工暂停，画面恢复后也不会自动启动。';
+  handoffStatus.title = paused ? label+'。人工暂停需点击启动，自动暂停每 5 分钟复查。'
     : active ? '当前由 AI 控制云手机，包括操作之间的等待时间。' : label;
   $('status').hidden = !stateKnown || running;
 }
 let handoffVersion = 0;
-async function updateHandoff() {
-  const version = ++handoffVersion;
-  try {
-    const data = await readJSON('/api/handoff');
-    if (version !== handoffVersion) return;
-    if (typeof data.paused !== 'boolean') throw Error('无法确认状态');
+function applyHandoff(data) {
+    if (typeof data.manual_paused !== 'boolean' || typeof data.auto_paused !== 'boolean'
+        || typeof data.manual_version !== 'string' || data.paused !== (data.manual_paused || data.auto_paused)) throw Error('无法确认状态');
+    manualPaused = data.manual_paused;
+    autoPaused = data.auto_paused;
+    manualVersion = data.manual_version;
     pauseReason = data.reason || '';
     handoffKnown = true;
     if (lastPaused !== undefined && lastPaused !== data.paused && liveMode === 'live') {
@@ -2336,10 +2349,41 @@ async function updateHandoff() {
     }
     lastPaused = data.paused;
     renderHandoff();
+}
+async function updateHandoff() {
+  if (manualBusy) return;
+  const version = ++handoffVersion;
+  try {
+    const data = await readJSON('/api/handoff');
+    if (version === handoffVersion) applyHandoff(data);
   } catch (e) {
     if (version === handoffVersion) { handoffKnown = false; renderHandoff(); }
   }
 }
+manualBtn.onclick = async () => {
+  if (!handoffKnown || manualBusy) return;
+  manualBusy = true;
+  ++handoffVersion;
+  renderHandoff();
+  const controller = new AbortController();
+  const timer = setTimeout(()=>controller.abort(), 6000);
+  try {
+    const res = await fetch('/api/handoff', {method:'POST', signal:controller.signal,
+      headers:{'Content-Type':'application/json','X-Vista-Manual':'1'},
+      body:JSON.stringify({manual_paused:!manualPaused,manual_version:manualVersion})});
+    if (!res.ok) throw Error(res.status === 409 ? '其他页面已更改人工状态，正在刷新' : '未能确认操作结果');
+    applyHandoff(await res.json());
+    showToast(manualPaused ? '已人工暂停' : autoPaused ? '已解除人工暂停，仍在自动暂停中' : '已解除人工暂停');
+  } catch (e) {
+    handoffKnown = false;
+    showToast(e.name === 'AbortError' ? '操作超时，正在确认状态' : e.message, true);
+  } finally {
+    clearTimeout(timer);
+    manualBusy = false;
+    renderHandoff();
+    if (!handoffKnown) await updateHandoff();
+  }
+};
 async function pollControl() {
   try { if (!document.hidden) await updateHandoff(); }
   finally { setTimeout(pollControl, 3000); }
@@ -2973,7 +3017,7 @@ function renderWorkspace(state) {
     if (activeTab==='trends') {
       const act = state.recent_actions?.at(-1);
       const title = act ? (act.status==='running'?'正在':act.success===false?'未执行 · ':'上一步 · ')+describeAction(act) : '等待操作';
-      $('currentAction').textContent = lastPaused ? '已自动暂停' : state.status==='running'?title:$('status').textContent;
+      $('currentAction').textContent = lastPaused ? (manualPaused ? '已人工暂停' : '已自动暂停') : state.status==='running'?title:$('status').textContent;
       $('goalSummary').textContent = focus ? '阶段目标　'+focus : count?'进行中　'+directives.find(d=>d.status==='active').text:'未设置阶段目标';
       const n = state.analytics?.unchanged_steps || 0;
       $('attention').hidden = n<3 || lastPaused===true || state.status!=='running';

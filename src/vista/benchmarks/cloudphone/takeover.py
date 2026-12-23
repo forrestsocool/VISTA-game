@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from .liveness import AUTO_PAUSE, handoff, set_paused
+from .liveness import AUTO_PAUSE, auto_handoff, set_paused
 
 CHECK_SECONDS = 300
 LOST_SECONDS = 15
@@ -58,7 +58,7 @@ class TakeoverMonitor:
             self.lost_since = None
             return
         if set_paused(self.directory, True, expected=token):
-            self.pause_detail = (handoff(self.directory), reason)
+            self.pause_detail = (auto_handoff(self.directory), reason)
         print(f"[m3] auto pause: {reason}", flush=True)
 
     def check_due(self, token, now):
@@ -80,7 +80,7 @@ class TakeoverMonitor:
         return True
 
     def active(self, token):
-        return not self.stopped.is_set() and handoff(self.directory) == token
+        return not self.stopped.is_set() and auto_handoff(self.directory) == token
 
     def open_if_available(self, context, token):
         # The list badge can lag behind the other client. Never click a
@@ -179,7 +179,7 @@ class TakeoverMonitor:
 
         while not self.stopped.is_set():
             try:
-                token = handoff(self.directory)
+                token = auto_handoff(self.directory)
                 due = self.check_due(token, time.monotonic())
                 if token.startswith("paused") and not due:
                     self.stopped.wait(1)

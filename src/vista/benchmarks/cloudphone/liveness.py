@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import threading
 import sys
 import time
 from contextlib import contextmanager
@@ -14,11 +16,62 @@ STALE_SECONDS = 300
 AUTO_PAUSE = "paused:auto:"
 
 
-def handoff(directory: Path) -> str:
+def auto_handoff(directory: Path) -> str:
     try:
         return (directory / "handoff").read_text().strip()
     except FileNotFoundError:
         return ""
+
+
+def manual_directory(directory: Path) -> Path:
+    """Launcher runs rotate; an operator's choice belongs to the device."""
+    run = directory.parent
+    match = re.fullmatch(r"cloudphone-(.+)-[^-]+-\d{8}-\d{6}", run.name)
+    if directory.name == "control" and match:
+        state = run.parent / ("vista-watchdog-" + match[1])
+        if state.is_dir():
+            return state / "manual-control"
+    return directory / "manual-control"
+
+
+def manual_handoff(directory: Path) -> str:
+    target = manual_directory(directory)
+    try:
+        token = (target / "state").read_text().strip()
+    except FileNotFoundError:
+        # Managed players require an explicit first start. Standalone CLI
+        # sessions without a dashboard retain their existing start behavior.
+        return "" if target.parent == directory else "paused:initial"
+    return token if token.startswith(("running:", "paused:")) else "paused:invalid"
+
+
+def handoff(directory: Path) -> str:
+    """A change to either generation invalidates in-flight actions and reviews."""
+    auto = auto_handoff(directory)
+    manual = manual_handoff(directory)
+    if not manual:
+        return auto
+    prefix = "paused" if manual.startswith("paused") or auto.startswith("paused") else "running"
+    return f"{prefix}|{manual}|{auto}"
+
+
+_manual_lock = threading.Lock()
+
+
+def set_manual_paused(directory: Path, paused: bool, *, expected: str) -> bool:
+    """Compare only the operator generation. Never queue behind a long game wait."""
+    from vista.core.session import atomic_write_text
+
+    target = manual_directory(directory)
+    target.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with _manual_lock, publication_lock(target):
+        current = manual_handoff(directory)
+        if current != expected:
+            return False
+        if current.startswith("paused") != paused:
+            prefix = "paused:" if paused else "running:"
+            atomic_write_text(target / "state", prefix + str(time.time_ns()), mode=0o600)
+        return True
 
 
 def set_paused(directory: Path, paused: bool, *, expected: str) -> bool:
@@ -27,7 +80,7 @@ def set_paused(directory: Path, paused: bool, *, expected: str) -> bool:
 
     directory.mkdir(parents=True, exist_ok=True)
     with publication_lock(directory):
-        current = handoff(directory)
+        current = auto_handoff(directory)
         if current != expected or current.startswith("paused") == paused:
             return current.startswith("paused")
         prefix = AUTO_PAUSE if paused else "running"

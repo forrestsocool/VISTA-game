@@ -142,6 +142,62 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(requests.get(url,timeout=3).content,responses[0].content)
             self.assertEqual(calls.call_count,1)
 
+    def test_manual_gate_persists_per_device_and_is_independent(self):
+        from vista.benchmarks.cloudphone.liveness import (
+            auto_handoff, handoff, set_paused, manual_handoff,
+        )
+
+        for name in ("m3", "m4"):
+            (self.root / f"vista-watchdog-{name}").mkdir()
+        run = self.root / "cloudphone-m3-codex-20261223-120000"
+        (run / "run/artifacts").mkdir(parents=True)
+        (run / "run/transport").mkdir()
+        control = run / "control"
+        class H(live_view.Handler):
+            state = live_view.RunState(run, control)
+
+        url = f"http://127.0.0.1:{ConsoleServer(self,H).server_port}/api/handoff"
+        def get():
+            return requests.get(url, timeout=3).json()
+
+        def click(paused, version, status=200):
+            response = requests.post(url, json=dict(manual_paused=paused, manual_version=version),
+                                     headers={"X-Vista-Manual":"1"}, timeout=3)
+            self.assertEqual(response.status_code, status)
+            if status == 200:
+                return response.json()
+
+        initial = get()
+        self.assertTrue(initial["manual_paused"])
+        self.assertFalse(initial["auto_paused"])
+        self.assertEqual(requests.post(url,json={},timeout=3).status_code,403)
+        version = initial["manual_version"]
+        set_paused(control, True, expected="")
+        auto = auto_handoff(control)
+        self.assertTrue(get()["manual_paused"] and get()["auto_paused"])
+        enabled = click(False, version)
+        self.assertTrue(enabled["paused"])
+        self.assertFalse(enabled["manual_paused"])
+        self.assertEqual(auto_handoff(control), auto)
+        self.assertTrue(handoff(control).startswith("paused"))
+        set_paused(control, False, expected=auto)
+        self.assertFalse(get()["paused"])
+        self.assertTrue(handoff(control).startswith("running"))
+        click(True, version, 409)
+        next_run = self.root / "cloudphone-m3-codex-20261223-130000/control"
+        other = self.root / "cloudphone-m4-codex-20261223-130000/control"
+        self.assertEqual(manual_handoff(next_run), enabled["manual_version"])
+        self.assertTrue(handoff(other).startswith("paused"))
+        first = handoff(control)
+        manual = click(True, enabled["manual_version"])
+        set_paused(control, True, expected=auto_handoff(control))
+        set_paused(control, False, expected=auto_handoff(control))
+        self.assertTrue(get()["paused"])
+        self.assertFalse(get()["auto_paused"])
+        self.assertTrue(handoff(next_run).startswith("paused"))
+        self.assertFalse(click(False, manual["manual_version"])["paused"])
+        self.assertNotEqual(first, handoff(control))
+
     def test_retry_writes_one_directive(self):
         class H(live_view.Handler):
             state = live_view.RunState(self.root, self.root/"control")

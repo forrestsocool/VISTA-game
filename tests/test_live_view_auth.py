@@ -283,9 +283,19 @@ class LiveViewAuthTests(unittest.TestCase):
             Image.new("RGB", (160, 90), "green").save(buf, "JPEG")
             feed.frame = buf.getvalue()
             page.wait_for_function("document.querySelector('#stream').naturalWidth === 160")
-            from vista.benchmarks.cloudphone.liveness import set_paused
+            from vista.benchmarks.cloudphone.liveness import auto_handoff, set_paused
             control = root / "control"
-            self.assertEqual(page.locator("#pauseBtn").count(), 0)
+            page.wait_for_selector('#handoffStatus.running:has-text("AI 自动操作中")')
+            page.get_by_role("button", name="暂停", exact=True).click()
+            page.wait_for_selector('#handoffStatus:has-text("人工暂停")')
+            page.reload()
+            page.wait_for_selector('#manualBtn:has-text("启动")')
+            set_paused(control, True, expected=auto_handoff(control))
+            page.wait_for_selector('#handoffStatus:has-text("人工暂停 + 自动暂停")')
+            page.get_by_role("button", name="启动", exact=True).click()
+            page.wait_for_selector('#manualBtn:has-text("暂停")')
+            self.assertTrue(live_view.handoff(control).startswith("paused"))
+            set_paused(control, False, expected=auto_handoff(control))
             page.wait_for_selector('#handoffStatus.running:has-text("AI 自动操作中")')
             self.assertFalse(page.is_visible("#status"))
             for action in ("pause", "resume"):
@@ -293,7 +303,7 @@ class LiveViewAuthTests(unittest.TestCase):
                                              data={"action": action})
                 self.assertEqual(response.status, 400)
                 previous = page.locator("#stream").evaluate("img => img.currentSrc")
-                set_paused(control, action == "pause", expected=live_view.handoff(control))
+                set_paused(control, action == "pause", expected=auto_handoff(control))
                 label = "AI 已暂停" if action == "pause" else "AI 自动操作中"
                 page.wait_for_selector(f'#handoffStatus:has-text("{label}")')
                 page.wait_for_function("""previous => {

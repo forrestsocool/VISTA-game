@@ -432,6 +432,11 @@ class CaptureGeometryTests(unittest.TestCase):
         self.assertEqual(len(waits), 2)
         self.assertTrue(180 <= waits[0] <= 320, waits)
         self.assertTrue(290 <= waits[1] <= 510, waits)
+        env.input_allowed = lambda: not taps
+        taps.clear()
+        skipped = env._apply_action("tap_sequence", {"steps": [{"x": 1, "y": 1}, {"x": 2, "y": 2}]})
+        self.assertEqual(skipped, "control changed during tap sequence")
+        self.assertEqual(taps, [(1, 1, 0)])
 
         with self.assertRaises(ValueError):
             env._apply_action("tap_sequence", {"steps": [{"x": 1, "y": 1}]})
@@ -556,6 +561,14 @@ class CaptureGeometryTests(unittest.TestCase):
             set_paused(control, False, expected=handoff(control))
             session._act("tap", {"x": 10, "y": 20})
             runtime.act.assert_called_with("tap", {"x": 10, "y": 20})
+            from vista.benchmarks.cloudphone.liveness import manual_handoff, set_manual_paused
+            runtime.act.reset_mock()
+            set_manual_paused(control, True, expected="")
+            session._act("tap", {"x": 10, "y": 20})
+            runtime.act.assert_not_called()
+            set_manual_paused(control, False, expected=manual_handoff(control))
+            session._act("tap", {"x": 10, "y": 20})
+            runtime.act.assert_called_once_with("wait", {"ms": 250})
 
     def test_no_change_streak_emits_universal_highlight_diagnostic(self) -> None:
         class StaticRuntime(FakeRuntime):

@@ -23,7 +23,7 @@ from vista.core.runtime import BudgetExhausted, TaskRuntime
 from vista.core.user_directives import UserDirectiveLedger, format_user_directives
 
 from .auditor import parse_focus_goal_text
-from .liveness import handoff, set_paused
+from .liveness import auto_handoff, handoff, set_paused
 from .environment import (
     DEFAULT_FRAME_INTERVAL_MS,
     DEFAULT_MAX_DECISIONS,
@@ -631,10 +631,16 @@ def run_task(
         control_dir = root.parent / "control"
         control_dir.mkdir(parents=True, exist_ok=True)
         previous = os.getenv("VISTA_PREVIOUS_RUN")
-        prior = handoff(Path(previous) / "control") if previous else ""
+        prior = auto_handoff(Path(previous) / "control") if previous else ""
         if prior.startswith("paused"):
             set_paused(control_dir, True, expected="")
         session.control_dir = control_dir
+        if isinstance(browser, CloudPhoneBrowser):
+            def input_allowed():
+                current = handoff(control_dir)
+                return not current.startswith("paused") and current == session._handoff_token
+
+            browser.input_allowed = input_allowed
         if monitor:
             monitor.current_event = lambda: runtime.context.current_event
             session.start_survival()

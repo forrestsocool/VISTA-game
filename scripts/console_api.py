@@ -18,7 +18,7 @@ if __package__:
 else:
     from console_index import ConsoleIndex
 
-from vista.benchmarks.cloudphone.liveness import handoff
+from vista.benchmarks.cloudphone.liveness import auto_handoff, manual_handoff, set_manual_paused
 
 
 def encoded(data, status=200):
@@ -201,9 +201,34 @@ def create_app(handler, html, max_body, mime_types):
 
     @app.get("/api/handoff")
     def control():
-        token = handoff(state.control_dir)
+        token = auto_handoff(state.control_dir)
+        manual = manual_handoff(state.control_dir)
+        auto_paused = token.startswith("paused")
+        manual_paused = manual.startswith("paused")
         stamp, reason = handler.monitor.pause_detail if handler.monitor else ("","")
-        return encoded(dict(paused=token.startswith("paused"),reason=reason if stamp==token else ""))
+        return encoded(dict(paused=auto_paused or manual_paused, auto_paused=auto_paused,
+                            manual_paused=manual_paused, manual_version=manual,
+                            reason=reason if auto_paused and stamp==token else ""))
+
+    @app.post("/api/handoff")
+    async def manual_control(request: Request):
+        if request.headers.get("x-vista-manual") != "1":
+            return Response(status_code=403)
+        try:
+            if not 0 < int(request.headers.get("content-length", "0")) <= 512:
+                raise ValueError()
+            payload = orjson.loads(await asyncio.wait_for(request.body(), 5))
+            if (not isinstance(payload, dict) or set(payload) != {"manual_paused", "manual_version"}
+                    or type(payload["manual_paused"]) is not bool
+                    or not isinstance(payload["manual_version"], str)):
+                raise ValueError()
+        except (ValueError, TimeoutError):
+            return Response(status_code=400)
+        changed = await run_in_threadpool(set_manual_paused, state.control_dir,
+                                          payload["manual_paused"], expected=payload["manual_version"])
+        if not changed:
+            return Response(status_code=409)
+        return await run_in_threadpool(control)
 
     @app.get("/api/frame/{digest}")
     @app.get("/api/wentian/frame/{digest}")
