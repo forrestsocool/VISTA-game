@@ -304,7 +304,7 @@ class SessionTests(unittest.TestCase):
                 x=33,
                 y=42,
                 hp=[80, 100],
-                hp_confidence=98,
+                hp_confidence=95,
                 rescue="escape",
                 text="private",
             )
@@ -316,10 +316,10 @@ class SessionTests(unittest.TestCase):
         rows = {r["kind"]: r for r in map(json.loads, raw.splitlines())}
         self.assertEqual(rows["request"]["args"]["x"], 33)
         self.assertEqual(rows["request"]["sha256"], rows["evidence"]["sha256"])
-        self.assertEqual(rows["request"]["args"]["hp_confidence"], 98)
+        self.assertEqual(rows["request"]["args"]["hp_confidence"], 95)
         self.assertEqual(rows["evidence"]["selected"], "llm")
         self.assertEqual(rows["evidence"]["effective"], 80)
-        self.assertEqual(rows["evidence"]["threshold"], 96)
+        self.assertEqual(rows["evidence"]["threshold"], 95)
         self.assertEqual(rows["vitals"]["status"], "died")
         self.assertIn("result", rows)
 

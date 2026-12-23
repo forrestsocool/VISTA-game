@@ -292,7 +292,8 @@ def read_hp(image, gauges):
     return Reading(statistics.median(bars), "gauge", bars)
 
 
-HP_CONFIDENCE_MIN = 96
+# Live play clusters at the lower edge of the prompt's clear-both-views band.
+HP_CONFIDENCE_MIN = 95
 
 
 def select_hp(reported, confidence, local):

@@ -21,7 +21,7 @@ down or left. For evenly spaced frames only, --interval sets the spacing in
 seconds and enables trend estimation. Optional --digits keeps the HUD crop
 geometry and legacy maximum for compatibility. It does not recognize digits.
 Player actions provide hp_confidence (0–100) for the same-frame fraction.
-Accept a valid pair at 96 or higher. Otherwise use the local gauge, or unknown
+Accept a valid pair at 95 or higher. Otherwise use the local gauge, or unknown
 if neither reading is usable. Video monitoring remains local. Validate low, full,
 overlay, death and revival frames independently.
 
