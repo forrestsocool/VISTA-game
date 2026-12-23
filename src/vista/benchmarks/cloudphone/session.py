@@ -466,6 +466,7 @@ class CloudPhoneSession:
             if self.survival and self.survival.active:
                 arguments = dict(arguments)
                 hp = arguments.pop("hp", False)
+                confidence = arguments.pop("hp_confidence", None)
                 rescue = arguments.pop("rescue", None)
                 if hp is not None and not (
                     isinstance(hp, list) and len(hp) == 2
@@ -477,7 +478,7 @@ class CloudPhoneSession:
                     # Without automatic input a video alert leaves the current
                     # action reference intact. Let the guard evaluate the rescue.
                     pending = self.survival.before_action(
-                        self.decisions, hp, name, rescue, self._last_frame_png, arguments
+                        self.decisions, hp, name, rescue, self._last_frame_png, arguments, confidence=confidence
                     )
                     self.survival.pending = ""
             reason = "player reconnected" if resumed else pending or self._guard(name, arguments)

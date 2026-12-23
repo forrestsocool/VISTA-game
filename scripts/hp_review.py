@@ -121,6 +121,7 @@ function draw(p){
  if(r.thumb)i.src=r.thumb;i.alt='缺图';i.loading='lazy';
  d.style.whiteSpace='pre-line';d.textContent=[r.id+'  #'+r.event,
  '模型 '+r.reported+' / 本地 '+r.local+' ('+r.local_source+') / 最终 '+r.effective,
+ ...(r.selected ? ['置信度 '+(r.hp_confidence??'未知')+' / 阈值 '+r.threshold+' / 采用 '+r.selected] : []),
  r.reasons.join(' · ')+'   '+({ok:'≥45%',low:'低血',unknown:'无法判读'}[r.label]||(r.fraction?'已核数字':'待复核'))+' '].join('\\n');
  if(r.fraction)d.append(document.createTextNode(' 模型 '+(r.hp?.join('/')||'未读出')+' / 核对 '+r.fraction.join('/')+' '));
  b.textContent=r.wrong?'误判 '+r.wrong:'';d.append(b);

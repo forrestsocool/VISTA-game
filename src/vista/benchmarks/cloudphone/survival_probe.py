@@ -13,7 +13,7 @@ from logging.handlers import RotatingFileHandler
 
 _current = ContextVar("hp_probe", default=None)
 _FIELDS = frozenset(
-    "x y x1 y1 x2 y2 ms duration_ms hold_ms delay_ms intent key hp rescue event zone status safe in_safe_zone supply auto activity power".split()
+    "x y x1 y1 x2 y2 ms duration_ms hold_ms delay_ms intent key hp hp_confidence rescue event zone status safe in_safe_zone supply auto activity power".split()
 )
 
 

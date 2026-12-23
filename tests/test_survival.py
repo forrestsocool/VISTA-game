@@ -18,29 +18,6 @@ def frame(hp, color="lime", y=10):
 
 
 class GaugeTests(unittest.TestCase):
-    def test_consensus_requires_two_sources_on_same_side(self):
-        from vista.benchmarks.cloudphone.survival_vision import vote_hp
-
-        self.assertIsNone(vote_hp(44, 46, None))
-        self.assertIsNone(vote_hp(None, None, 2))
-        self.assertEqual(vote_hp(100, 12, 11), 11)
-        self.assertEqual(vote_hp(15, 14, 90), 14)
-        self.assertIsNone(vote_hp(18, 31, 50))
-
-    def test_ocr_retries_truncated_leading_digit_within_budget(self):
-        from unittest.mock import patch
-
-        from vista.benchmarks.cloudphone import survival_vision as vision
-
-        with (
-            patch.object(vision.shutil, "which", return_value="tesseract"),
-            patch.object(vision, "_read_digits", side_effect=[1.8, 11.14]) as recognize,
-        ):
-            self.assertEqual(
-                vision.ocr_hp(frame(12), [80, 10, 90, 12, 5348], bar=12), 11.14
-            )
-            self.assertEqual(recognize.call_count, 2)
-
     def test_adjacent_full_resource_never_replaces_low_player_health(self):
         from vista.benchmarks.cloudphone.survival_vision import hp_tracks
 
@@ -58,35 +35,6 @@ class GaugeTests(unittest.TestCase):
                 self.assertAlmostEqual(read_hp(hud(value), tracks).pct, value, delta=2)
             self.assertIsNone(read_hp(frame(100, "blue", 27), tracks).pct)
 
-    def test_ocr_missing_digit_cannot_override_visible_half_bar(self):
-        from unittest.mock import patch
-
-        from vista.benchmarks.cloudphone.survival_vision import decision_hp
-
-        g = Gauge.learn(frame(100), (20, 10, 200, 12), 100)
-        panel = frame(52)
-        ImageDraw.Draw(panel).rectangle((0, 0, 319, 9), fill="white")
-        ImageDraw.Draw(panel).rectangle((0, 22, 319, 99), fill="white")
-        self.assertEqual(read_hp(panel, [g], digits=5.24).source, "conflict")
-        with patch(
-            "vista.benchmarks.cloudphone.survival_vision.ocr_hp", return_value=5.24
-        ):
-            self.assertEqual(decision_hp(panel, [g], None, recent=51.44).pct, 51.44)
-            self.assertEqual(decision_hp(frame(5), [g], None, recent=51.44).pct, 5.24)
-
-    def test_fraction_follows_small_vertical_hud_shift_only_with_two_edges(self):
-        from vista.benchmarks.cloudphone.survival_vision import digit_box
-
-        region = [10, 20, 80, 11, 6466]
-        img = Image.new("L", (160, 80), 100)
-        draw = ImageDraw.Draw(img)
-        draw.line((10, 24, 89, 24), fill=10)
-        self.assertEqual(digit_box(img, region), (10, 20, 90, 31))
-        draw.line((10, 34, 89, 34), fill=10)
-        self.assertEqual(digit_box(img, region), (10, 24, 90, 35))
-        # A replacement calibration with excess padding around the fraction.
-        self.assertEqual(digit_box(img, [0, 22, 100, 14, 6466]), (10, 24, 90, 35))
-
     def test_dimmed_bar_on_changed_panel_can_disprove_low_hp_only(self):
         from vista.benchmarks.cloudphone.survival_vision import decision_hp
 
@@ -94,24 +42,13 @@ class GaugeTests(unittest.TestCase):
         for hp in (24, 75):
             panel = Image.eval(frame(hp), lambda v: v // 3)
             self.assertIsNone(gauge.measure(panel))
-            reading = decision_hp(panel, [gauge], None)
+            reading = decision_hp(panel, [gauge])
             if hp < 45:
                 self.assertIsNone(reading.pct)
             else:
                 self.assertAlmostEqual(reading.pct, hp, delta=2)
         flat = Image.new("RGB", panel.size, "#005500")
-        self.assertIsNone(decision_hp(flat, [gauge], None).pct)
-
-    def test_changed_max_needs_repeated_independent_agreement(self):
-        from vista.benchmarks.cloudphone.survival_vision import MaximumCheck
-
-        check = MaximumCheck()
-        for t in (1, 6, 11):
-            self.assertIsNone(check.verify(6238, [(15, 6466)], 100, t))
-        for t in (16, 21):
-            self.assertIsNone(check.verify(6238, [(6466, 6466)], 100, t))
-        self.assertEqual(check.verify(6238, [(6400, 6466)], 99, 26), 6466)
-        self.assertIsNone(check.verify(6466, [(231, 4293)], None, 31))
+        self.assertIsNone(decision_hp(flat, [gauge]).pct)
 
     def test_only_hidden_extent_would_cross_threshold(self):
         full = frame(100)
@@ -121,7 +58,6 @@ class GaugeTests(unittest.TestCase):
         panel = full.copy()
         ImageDraw.Draw(panel).rectangle((99, 10, 219, 21), fill="#080809")
         self.assertIsNone(gauge.measure(panel))
-        self.assertEqual(read_hp(panel, [gauge], digits=51).pct, 51)
 
     def test_empty_track_supports_obscured_edge_but_faint_fill_does_not(self):
         full = frame(100)
@@ -138,13 +74,6 @@ class GaugeTests(unittest.TestCase):
         panel = frame(25)
         ImageDraw.Draw(panel).rectangle((142, 10, 144, 21), fill="lime")
         self.assertIsNone(g.measure(panel))
-
-    def test_three_way_conflicts(self):
-        g = Gauge.learn(frame(100), (20, 10, 200, 12), 100)
-        reading = read_hp(frame(20), [g], digits=21, reported=80)
-        self.assertEqual(reading.source, "conflict")
-        self.assertIsNone(reading.pct)
-        self.assertEqual(read_hp(frame(20), [g], 21, reported=19).pct, 21)
 
     def test_warm_track_is_not_red_fill(self):
         red = (250, 91, 91)
@@ -201,7 +130,6 @@ class GaugeTests(unittest.TestCase):
         known = Gauge.learn(frame(100), (20, 10, 200, 12), 100)
         # 48% is above the emergency threshold but the tip hides behind text.
         self.assertIsNone(read_hp(frame(48), [known]).pct)
-        self.assertEqual(read_hp(frame(48), [known], digits=48).pct, 48)
 
     def test_learns_from_visible_fill_and_rejects_occlusion(self):
         gauge = Gauge.learn(frame(100), (20, 10, 200, 12), 100)
@@ -209,17 +137,11 @@ class GaugeTests(unittest.TestCase):
             self.assertAlmostEqual(read_hp(frame(hp), [gauge]).pct, hp, delta=3)
         self.assertIsNone(read_hp(Image.new("RGB", (320, 100), "lime"), [gauge]).pct)
 
-    def test_other_layout_and_conflicting_digits(self):
+    def test_other_layout(self):
         a = Gauge.learn(frame(100), (20, 10, 200, 12), 100)
         b = Gauge.learn(frame(100, "orange", 55), (20, 55, 200, 12), 100)
         low = frame(20, "orange", 55).resize((640, 200))
         self.assertAlmostEqual(read_hp(low, [a, b]).pct, 20, delta=2)
-        self.assertEqual(read_hp(low, [a, b], digits=94).source, "conflict")
-        from vista.benchmarks.cloudphone.survival_vision import parse_fraction
-
-        self.assertAlmostEqual(parse_fraction(" 581 / 6,238\n", 6238), 9.31, places=1)
-        for invalid in ("581", "581/628", "6721/6238", "581/6238 100/100"):
-            self.assertIsNone(parse_fraction(invalid, 6238))
 
 
 class RiskTests(unittest.TestCase):
@@ -334,6 +256,33 @@ class Browser:
 
 
 class SessionTests(unittest.TestCase):
+    def test_model_confidence_wins_and_unknown_falls_back(self):
+        from vista.benchmarks.cloudphone.survival_vision import (
+            HP_CONFIDENCE_MIN,
+            Reading,
+            select_hp,
+        )
+
+        for current, maximum, bar in [(432, 1255, 85), (578, 1305, 56.5)]:
+            pct = round(100 * current / maximum, 2)
+            local = Reading(bar, "gauge")
+            self.assertEqual(select_hp(pct, HP_CONFIDENCE_MIN, local), (pct, "llm"))
+            for score in (None, True, -1, 101, HP_CONFIDENCE_MIN - 1):
+                self.assertEqual(select_hp(pct, score, local), (bar, "gauge"))
+            self.assertEqual(select_hp(None, 100, local), (bar, "gauge"))
+            self.assertEqual(select_hp(pct, 20, Reading()), (None, "unknown"))
+        self.create("guard")
+        m = self.monitor
+        m.gauges = [Gauge.learn(frame(100), (20, 10, 200, 12), 100)]
+        png = browser_step(85).frames[0].png
+        self.assertTrue(
+            m.before_action(1, [432, 1255], "tap", None, png, confidence=99)
+        )
+        self.assertFalse(
+            m.before_action(2, [432, 1255], "tap", "escape", png, confidence=99)
+        )
+        self.assertTrue(m.danger)
+
     def test_temporary_probe_links_actions_and_death_without_text(self):
         import json
         import os
@@ -350,7 +299,16 @@ class SessionTests(unittest.TestCase):
             self.monitor.probe = Probe(run)
         self.monitor.gauges = [Gauge.learn(frame(100), (20, 10, 200, 12), 100)]
         tap = next(t.handler for t in self.session.tools if t.spec.name == "tap")
-        tap(dict(x=33, y=42, hp=[80, 100], rescue="escape", text="private"))
+        tap(
+            dict(
+                x=33,
+                y=42,
+                hp=[80, 100],
+                hp_confidence=98,
+                rescue="escape",
+                text="private",
+            )
+        )
         self.session.update_vitals_state(dict(status="died", zone="woods"))
         self.monitor.probe.close()
         raw = (run / "hp-trace.jsonl").read_text()
@@ -358,6 +316,10 @@ class SessionTests(unittest.TestCase):
         rows = {r["kind"]: r for r in map(json.loads, raw.splitlines())}
         self.assertEqual(rows["request"]["args"]["x"], 33)
         self.assertEqual(rows["request"]["sha256"], rows["evidence"]["sha256"])
+        self.assertEqual(rows["request"]["args"]["hp_confidence"], 98)
+        self.assertEqual(rows["evidence"]["selected"], "llm")
+        self.assertEqual(rows["evidence"]["effective"], 80)
+        self.assertEqual(rows["evidence"]["threshold"], 96)
         self.assertEqual(rows["vitals"]["status"], "died")
         self.assertIn("result", rows)
 
@@ -379,22 +341,6 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(
                 len(self.session._bundle(frames, 3).observations[-1].views), 1
             )
-
-    def test_low_fraction_after_level_change_does_not_rewrite_maximum(self):
-        from unittest.mock import patch
-
-        self.create("guard")
-        m = self.monitor
-        m.gauges = [Gauge.learn(frame(100), (20, 10, 200, 12), 100)]
-        m.digits = [90, 10, 50, 12, 7111]
-        with patch(
-            "vista.benchmarks.cloudphone.survival_monitor.ocr_hp", return_value=11.14
-        ) as ocr:
-            m.before_action(1, [596, 5348], "tap", None, browser_step(82).frames[0].png)
-            self.assertEqual(ocr.call_args.args[1][-1], 5348)
-        self.assertTrue(m.danger)
-        self.assertEqual(m.digits[-1], 7111)
-        self.assertFalse(self.browser.calls)
 
     def create(self, mode):
         import tempfile
@@ -510,7 +456,9 @@ class SessionTests(unittest.TestCase):
         self.browser.hp = 26
         self.assertFalse(executor.execute("wait", {"ms": 30000}, "missing").success)
         self.assertFalse(self.browser.calls)
-        result = executor.execute("wait", {"ms": 30000, "hp": [100, 100]}, "c")
+        result = executor.execute(
+            "wait", {"ms": 30000, "hp": [100, 100], "hp_confidence": 99}, "c"
+        )
         self.assertTrue(result.success, result.text)
         self.assertIn("Disengage", result.text)
         self.assertEqual(len(result.images), 2)
@@ -523,13 +471,14 @@ class SessionTests(unittest.TestCase):
         for name, binding in tools.items():
             if name != "report_survival":
                 self.assertIn("hp", binding.spec.input_schema["required"])
+                self.assertIn("hp_confidence", binding.spec.input_schema["required"])
         tap = tools["tap"].handler
         for pair in ([1, 0], [12, 10], [-1, 2], [False, 1], [1], "1/2"):
             self.assertFalse(tap(dict(x=10, y=10, hp=pair)).success)
         self.assertFalse(self.browser.calls)
         self.browser.hp = 30
         for pair in ([1716, 4293], None, [886, 4293]):
-            self.assertFalse(tap(dict(x=10, y=10, hp=pair)).success)
+            self.assertFalse(tap(dict(x=10, y=10, hp=pair, hp_confidence=99)).success)
         self.monitor.reset(stream_lost=True)
         self.assertFalse(tap(dict(x=10, y=10, hp=None)).success)
         self.assertTrue(all(t == "wait" for t, _ in self.browser.calls))
@@ -542,22 +491,6 @@ class SessionTests(unittest.TestCase):
         self.monitor.observe(self.browser.start().frames[0].png, origin="video")
         self.monitor.observe(self.browser.start().frames[0].png, origin="video")
         self.assertTrue(tap(dict(x=10, y=10, hp=[100, 100])).success)
-
-    def test_same_frame_fraction_can_resolve_a_false_high_veto(self):
-        from unittest.mock import patch
-
-        self.create("guard")
-        m = self.monitor
-        m.gauges = [Gauge.learn(frame(100), (20, 10, 200, 12), 100)]
-        m.digits = [90, 10, 50, 12, 5348]
-        png = browser_step(82).frames[0].png
-        with patch(
-            "vista.benchmarks.cloudphone.survival_monitor.ocr_hp", return_value=11.14
-        ):
-            self.assertTrue(m.before_action(1, [596, 5348], "tap", None, png))
-            self.assertTrue(m.danger)
-            self.assertFalse(m.before_action(2, [596, 5348], "tap", "escape", png))
-        self.assertFalse(self.browser.calls)
 
     def test_anchor_without_digit_calibration_interrupts_guard_wait(self):
         from vista.core.hud_anchor import HudAnchorMonitor
@@ -603,11 +536,9 @@ class SessionTests(unittest.TestCase):
         self.assertTrue(reply.success)
         self.assertIn("HP conflict", reply.text)
         self.assertFalse(m.danger)
-        self.assertIsNone(m.model_max)
         self.assertNotIn("HP conflict", wait(dict(ms=500, hp=[6250, 6466])).text)
 
     def test_overlapping_model_boxes_cannot_replace_working_calibration(self):
-        from unittest.mock import patch
 
         self.create("guard")
         m = self.monitor
@@ -623,22 +554,14 @@ class SessionTests(unittest.TestCase):
             bar=[19, 10, 200, 12],
             digits=[78, 8, 80, 16, 6466],
         )
-        with patch(
-            "vista.benchmarks.cloudphone.survival_monitor.ocr_hp", return_value=100
-        ):
-            m.observe(png, origin="video")
-            self.assertTrue(m.report(args, png).success)
+        m.observe(png, origin="video")
+        self.assertTrue(m.report(args, png).success)
         self.assertEqual(m.digits, [90, 10, 50, 12, 6466])
         self.assertEqual([g.box for g in m.gauges], [(20, 10, 200, 12)])
         m.current_event = lambda: 2
-        with patch(
-            "vista.benchmarks.cloudphone.survival_monitor.ocr_hp", return_value=None
-        ):
-            self.assertTrue(
-                m.report(
-                    dict(args, event=2, digits=[40, 10, 50, 12, 6466]), png
-                ).success
-            )
+        self.assertTrue(
+            m.report(dict(args, event=2, digits=[40, 10, 50, 12, 6466]), png).success
+        )
         self.assertEqual(m.digits, [90, 10, 50, 12, 6466])
 
     def test_single_disputed_bar_at_text_edge_does_not_latch(self):
@@ -650,30 +573,6 @@ class SessionTests(unittest.TestCase):
         self.assertIn("conflict", m.correction)
         m.before_action(2, [55, 100], "tap", None, browser_step(15).frames[0].png)
         self.assertTrue(m.danger)
-
-    def test_recent_ocr_needs_visible_support_on_this_frame(self):
-        import io
-        from unittest.mock import patch
-
-        self.create("guard")
-        m = self.monitor
-        m.gauges = [Gauge.learn(frame(100), (20, 10, 200, 12), 100)]
-        m.digits = [1, 1, 30, 10, 6466]
-        with patch(
-            "vista.benchmarks.cloudphone.survival_monitor.ocr_hp", return_value=52
-        ):
-            m.observe(browser_step(48).frames[0].png, origin="video")
-        with patch(
-            "vista.benchmarks.cloudphone.survival_vision.ocr_hp", return_value=None
-        ):
-            for hp in (52, 22):
-                panel = frame(hp)
-                ImageDraw.Draw(panel).rectangle((0, 0, 319, 9), fill="white")
-                ImageDraw.Draw(panel).rectangle((0, 22, 319, 99), fill="white")
-                buf = io.BytesIO()
-                panel.save(buf, "PNG")
-                m.before_action(1, [2400, 6466], "tap", None, buf.getvalue())
-                self.assertEqual(m.danger, hp < 45)
 
     def test_low_hp_allows_only_an_isolated_x_as_unmarked_ui_tap(self):
         import io
@@ -693,11 +592,17 @@ class SessionTests(unittest.TestCase):
         tap = next(t.handler for t in self.session.tools if t.spec.name == "tap")
         for x, intent in [(20, "ui"), (80, "ui"), (150, "world")]:
             self.assertFalse(
-                tap(dict(x=x, y=60, hp=[2758, 6466], intent=intent)).success
+                tap(
+                    dict(x=x, y=60, hp=[2758, 6466], hp_confidence=99, intent=intent)
+                ).success
             )
         # A video warning with no automated input must not cost a rescue turn.
         self.monitor.pending = "survival alert: HP 43%"
-        self.assertTrue(tap(dict(x=150, y=60, hp=[2758, 6466], intent="ui")).success)
+        self.assertTrue(
+            tap(
+                dict(x=150, y=60, hp=[2758, 6466], hp_confidence=99, intent="ui")
+            ).success
+        )
         self.assertFalse(self.monitor.pending)
         self.assertTrue(self.monitor.danger)
         self.assertEqual(self.browser.calls[-1][0], "tap")

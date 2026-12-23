@@ -22,15 +22,14 @@ from .liveness import handoff, publication_lock
 from .survival import Decision, Ledger, Risk
 from .survival_probe import Probe, emit, fields, traced
 from .survival_vision import (
+    HP_CONFIDENCE_MIN,
     Gauge,
-    MaximumCheck,
     Reading,
     close_icon,
     decision_hp,
     hp_tracks,
-    ocr_hp,
     read_hp,
-    vote_hp,
+    select_hp,
 )
 
 log = logging.getLogger(__name__)
@@ -104,7 +103,6 @@ class Monitor:
         self.gauges = []
         self.anchors = None
         self.digits = None
-        self.verified_layout = False
         self.last = Decision()
         self.seen = 0
         self.activity = None
@@ -121,21 +119,16 @@ class Monitor:
         self.correction = ""
         self.handled = False
         self.inputs = threading.RLock()
-        self.last_ocr = -1
-        self.maximum_check = MaximumCheck()
         self.danger = False
         self.previous_hp = None
         self.healthy_reports = 0
-        self.model_max = None
         self.screen = None, Reading()
-        self.video_digits = None
         if self.config.exists():
             try:
                 config = json.loads(self.config.read_text(encoding="utf8"))
                 self.gauges = [Gauge(**g) for g in config["gauges"][:8]]
                 self.digits = config.get("digits")
                 self.gauges = hp_tracks(self.gauges, self.digits)
-                self.verified_layout = config.get("verified_layout", False)
             except (OSError, KeyError, TypeError, ValueError):
                 log.warning("Ignoring invalid HP calibration; recalibration needed")
 
@@ -146,6 +139,8 @@ class Monitor:
             route=bool(self.escape),
             gauges=[g.box for g in self.gauges],
             digits=self.digits,
+            threshold=HP_CONFIDENCE_MIN,
+            policy="llm_or_gauge",
         )
         if self.worker or not hasattr(session.runtime, "survival_frame"):
             return
@@ -226,11 +221,7 @@ class Monitor:
                 checked=now < self.risk.checked_until,
                 reason=self.last.reason,
             )
-            if (
-                not self.escape
-                or now >= self.risk.checked_until
-                or not (self.gauges or self.digits)
-            ):
+            if not self.escape or now >= self.risk.checked_until or not self.gauges:
                 self.handled = True
                 return
             # Pin a fresh browser action reference, then verify danger and
@@ -267,10 +258,7 @@ class Monitor:
                 self.danger = False
             self.previous_hp = None
             self.healthy_reports = 0
-            self.model_max = None
             self.screen = None, Reading()
-            self.video_digits = None
-            self.maximum_check = MaximumCheck()
             self.video_streak = 0
             self.wake.set()
             self.risk.reset()
@@ -287,8 +275,7 @@ class Monitor:
             try:
                 image = Image.open(io.BytesIO(png))
                 # Model boxes drift across reports. Keep a corroborated layout
-                # stable. MaximumCheck handles stat changes independently.
-                if self.verified_layout and any(
+                if self.gauges and any(
                     tuple(g.size) == image.size for g in self.gauges
                 ):
                     args = dict(args)
@@ -297,14 +284,8 @@ class Monitor:
                         for g in self.gauges
                     ):
                         args.pop("bar")
-                    if "digits" in args and self.digits:
-                        # A genuinely different fraction must be legible before
-                        # it can displace a verified OCR region.
-                        if (
-                            same_region(args["digits"], self.digits)
-                            or ocr_hp(image, args["digits"]) is None
-                        ):
-                            args.pop("digits")
+                    if self.digits:
+                        args.pop("digits", None)
                 gauge = None
                 if "bar" in args:
                     gauge = Gauge.learn(
@@ -325,14 +306,12 @@ class Monitor:
                         raise ValueError("Invalid HP fraction region")
                 self.ledger.add(args["event"], args, time.time())
                 if gauge or "digits" in args:
-                    self.verified_layout = False
                     if gauge:
                         self.gauges = [gauge] + [
                             g for g in self.gauges if list(g.box) != list(gauge.box)
                         ][:7]
                     if "digits" in args:
                         self.digits = args["digits"]
-                        self.maximum_check = MaximumCheck()
                     self.gauges = hp_tracks(self.gauges, self.digits)
                     atomic_write_text(
                         self.config,
@@ -446,7 +425,7 @@ class Monitor:
         self.trend.append((now, pct))
 
     def track_health(self, pct, now, *, local=True):
-        """Bridge short gaps between OCR samples. This cannot trigger an auto tap."""
+        """Bridge short gaps between health samples. This cannot trigger an auto tap."""
         if pct is None:
             return
         if local:
@@ -461,21 +440,19 @@ class Monitor:
             self.healthy_reports = 0
         self.previous_hp = now, pct
 
-    def _screen_evidence(self, png, reported, escape, maximum=None):
+    def _screen_evidence(self, png, reported, escape):
         # Reuse the exact displayed frame. A newer video read must not
         # replace it, and an old decision must not advance the video clock.
         with self.lock:
             frame, local = self.screen
             gauges = self.gauges
-            region = self.digits
-            video = self.video_digits
         image = None
         if png is not frame:
             local = Reading()
             if png and gauges:
                 image = Image.open(io.BytesIO(png))
                 local = read_hp(image, gauges)
-            elif png and not region and self.anchors:
+            elif png and self.anchors:
                 measured = self.anchors.measure(png)
                 if measured and measured.get("hp_ratio") is not None:
                     local = Reading(round(measured["hp_ratio"] * 100, 2), "anchor")
@@ -483,46 +460,6 @@ class Monitor:
         # alone cannot cancel a low report or veto a rescue.
         if local.source == "anchor" and local.pct >= 45:
             local = Reading()
-        checked = False
-        # A second resource can remain full while HP falls. Check the actual
-        # fraction before vetoing a rescue. This never authorizes a host tap.
-        if (
-            png
-            and region
-            and reported is not None
-            and maximum
-            and (
-                (reported < 45 and (local.pct is None or local.pct >= 30))
-                or (
-                    reported >= 45
-                    and local.pct is not None
-                    and 30 <= local.pct < 45
-                    and len(local.bars) == 1
-                )
-            )
-        ):
-            image = image or Image.open(io.BytesIO(png))
-            half = reported < 45 and any(g.supports_half(image) for g in gauges)
-            disputed = local.pct is None or (local.pct < 45) != (reported < 45)
-            if not disputed and not half:
-                return local, image
-            # A level change can invalidate the stored maximum. Test the new
-            # denominator on this frame only. Never write it to calibration.
-            digits = ocr_hp(image, [*region[:4], maximum], bar=local.pct)
-            if digits is not None and digits >= 45 and half:
-                return Reading(digits, "digits", local.bars, digits, reported), image
-            agreed = vote_hp(local.pct, digits, reported)
-            emit("vote", bar=local.pct, digits=digits, model=reported, agreed=agreed)
-            if disputed and agreed is not None:
-                if agreed < 45:
-                    source = "fraction_and_report" if reported < 45 else "digits"
-                    return Reading(digits, source, local.bars, digits, reported), image
-                if local.pct is not None and local.pct >= 45:
-                    return Reading(
-                        digits, "digits", local.bars, digits, reported
-                    ), image
-            # Avoid repeating the OCR subprocess in decision_hp below.
-            checked = True
         # The leading edge of overlaid numbers can resemble a half-empty
         # track. Seek a second source before latching on one disputed edge.
         uncertain_edge = (
@@ -541,21 +478,15 @@ class Monitor:
         disputed = escape or (reported is not None and 0 < reported < 45)
         if (
             png
-            and (gauges or region)
+            and gauges
             and (
                 uncertain_edge
-                or (disputed and (local.pct is None or 45 <= local.pct < 48))
+                or local.pct is None
+                or (disputed and 45 <= local.pct < 48)
             )
         ):
-            recent = (
-                video[1]
-                if video
-                and 0 <= time.monotonic() - video[0] <= 6
-                and video[2] == region
-                else None
-            )
             image = image or Image.open(io.BytesIO(png))
-            check = decision_hp(image, gauges, None if checked else region, recent)
+            check = decision_hp(image, gauges)
             if check.pct is not None:
                 local = check
             elif uncertain_edge:
@@ -563,41 +494,43 @@ class Monitor:
         return local, image
 
     @traced
-    def before_action(self, event, hp, name, rescue, png=None, arguments=None):
+    def before_action(
+        self, event, hp, name, rescue, png=None, arguments=None, confidence=None
+    ):
         reported = round(100 * hp[0] / hp[1], 2) if hp else None
         low = reported is not None and reported < 45
-        local, image = self._screen_evidence(
-            png, reported, rescue == "escape", hp[1] if hp else None
+        local, image = self._screen_evidence(png, reported, rescue == "escape")
+        pct, selected = select_hp(reported, confidence, local)
+        disagreement = (
+            local.pct is not None and reported is not None and (local.pct < 45) != low
         )
-        # Exact current/max text can resolve a dispute closer to the threshold
-        if self.probe.enabled:
-            emit("evidence", event=event, frame=png, model=hp, reading=asdict(local))
-        # than the estimated pixel endpoint. Keep the margin for bar-only reads.
         conflict = (
-            local.pct is not None
-            and local.pct >= (45 if local.source == "digits" else 48)
+            selected != "llm"
+            and local.pct is not None
+            and local.pct >= 45
             and (low or (reported is None and rescue == "escape" and local.pct >= 70))
         )
-        pct = local.pct if local.pct is not None else reported
-        if low and not conflict and (local.pct is None or local.pct >= 45):
-            pct = reported
-        if local.source == "conflict" and not low:
-            pct = None
+        if self.probe.enabled:
+            emit(
+                "evidence",
+                event=event,
+                frame=png,
+                model=hp,
+                reading=asdict(local),
+                hp_confidence=confidence,
+                threshold=HP_CONFIDENCE_MIN,
+                selected=selected,
+                effective=pct,
+                disagreement=disagreement,
+            )
         with self.lock:
-            if hp and not conflict:
-                self.model_max = hp[1]
             recent = time.monotonic() - self.last_video < 3
             if pct is not None and pct < 45:
                 self.danger = True
                 self.risk.safe_until = -1
                 self.video_streak = 0
             # A weak corroboration may veto a false alarm, never clear a prior one.
-            healthy = (
-                pct is not None
-                and pct >= 70
-                and not low
-                and local.source != "recent_ocr_and_fill"
-            )
+            healthy = pct is not None and pct >= 70
             self.healthy_reports = self.healthy_reports + 1 if healthy else 0
             if (
                 self.danger
@@ -639,6 +572,10 @@ class Monitor:
                 event=event,
                 hp=hp,
                 reported=reported,
+                hp_confidence=confidence,
+                threshold=HP_CONFIDENCE_MIN,
+                selected=selected,
+                disagreement=disagreement,
                 local=local.pct,
                 local_source=local.source,
                 effective=pct,
@@ -656,7 +593,7 @@ class Monitor:
                 if conflict
                 else ""
             )
-            if local.source == "conflict":
+            if local.source == "conflict" and selected != "llm":
                 self.correction = (
                     "HP conflict. Verify the player fraction and bar before proceeding."
                 )
@@ -676,39 +613,13 @@ class Monitor:
         started = time.monotonic()
         with self.lock:
             gauges = self.gauges
-            interval = 1.5 if self.last.urgent or self.last.reason else 5
-            region = None
-            if self.digits and (
-                origin in ("report", "recheck")
-                or origin == "video"
-                and started - self.last_ocr > interval
-            ):
-                self.last_ocr = started
-                region = self.digits
-        # Let normal steps publish fresh frames while a background OCR runs.
-        candidates = []
-        emit("sample", frame=png, origin=origin, region=region, reported=reported)
+        emit("sample", frame=png, origin=origin, reported=reported)
         try:
             image = Image.open(io.BytesIO(png))
-            reading = read_hp(image, gauges, reported=reported)
+            reading = read_hp(image, gauges)
             if origin == "video" and reading.pct is not None and reading.pct < 70:
                 self.wake.set()
-                # A fast fall must not wait for a subprocess before the next
-                # video sample. Keep OCR for uncertain edges and rechecks.
-                if reading.pct < 30 and reading.bars:
-                    region = None
-            if region:
-                digits = ocr_hp(
-                    image,
-                    region,
-                    candidates=candidates,
-                    bar=reading.pct if reading.bars else None,
-                )
-                if digits is not None:
-                    reading = read_hp(
-                        image, gauges, digits, reported, bars=reading.bars
-                    )
-            if not gauges and not self.digits and self.anchors:
+            if not gauges and self.anchors:
                 measured = self.anchors.measure(png)
                 emit("anchor", result=measured)
                 if measured and measured.get("hp_ratio") is not None:
@@ -719,31 +630,9 @@ class Monitor:
             if origin in ("step", "wait"):
                 self.screen = png, reading
             if origin == "video" and self.seen > started:
-                emit("discard", reason="newer frame", candidates=candidates)
+                emit("discard", reason="newer frame")
                 return Decision()
-            if region and region == self.digits and reading.bars:
-                if reading.digits is not None and reading.pct is not None:
-                    self.verified_layout = True
-                changed = self.maximum_check.verify(
-                    region[4], candidates, reading.pct, started
-                )
-                if changed and (
-                    self.model_max == changed
-                    or (
-                        self.model_max is None
-                        and region[4] / 2 <= changed <= region[4] * 2
-                    )
-                ):
-                    self.digits = [*region[:4], changed]
-                    self.write(
-                        origin="maximum_verified", previous=region[4], maximum=changed
-                    )
             self.seen = time.monotonic()
-            if origin == "video" and reading.pct is not None:
-                if reading.digits is not None:
-                    self.video_digits = started, reading.digits, region
-                elif reading.pct < 45:
-                    self.video_digits = None
             if (
                 self.active
                 and reading.pct is not None
@@ -777,7 +666,6 @@ class Monitor:
                 self.wait_for_target = False
             self.write(
                 origin=origin,
-                ocr_attempt=bool(region),
                 processing_ms=round((self.seen - started) * 1000),
                 **asdict(reading),
                 **asdict(self.last),

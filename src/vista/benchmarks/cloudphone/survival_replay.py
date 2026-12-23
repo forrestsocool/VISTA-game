@@ -10,7 +10,7 @@ from pathlib import Path
 from PIL import Image
 
 from .survival import Risk
-from .survival_vision import Gauge, ocr_hp, read_hp
+from .survival_vision import Gauge, read_hp
 
 
 def replay(
@@ -32,7 +32,7 @@ def replay(
     risk = Risk()
     for index, path in enumerate(frames):
         with Image.open(path) as image:
-            reading = read_hp(image, [gauge], ocr_hp(image, digits))
+            reading = read_hp(image, [gauge])
         # Unlabelled archive frames are independent, not one second apart.
         if interval is None:
             risk.reset()

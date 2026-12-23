@@ -2,17 +2,11 @@
 
 from __future__ import annotations
 
-import io
-import os
-import re
-import shutil
 import statistics
-import subprocess
-import time
 from dataclasses import dataclass
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image
 
 from .survival_probe import emit
 
@@ -22,8 +16,6 @@ class Reading:
     pct: float | None = None
     source: str = "unknown"
     bars: tuple[float, ...] = ()
-    digits: float | None = None
-    reported: float | None = None
 
 
 def hp_tracks(gauges, digits):
@@ -163,9 +155,24 @@ class Gauge:
         if not runs.size or runs[0] > 12:
             return None
         tip = int(runs[-1]) + 5
+        if not dimmed and tip >= 140 and self.hidden:
+            # A delayed damage trail can retain the same hue. Require a
+            # bright end cap and a long gap before a distinctly dimmer tail.
+            ref = np.array(self.color) - np.mean(self.color)
+            signal = crop @ (ref / max(1, ref @ ref))
+            bright = (signal > 1.15).mean(axis=0) >= 0.16
+            caps = np.flatnonzero(np.convolve(bright.astype(int), np.ones(5), "valid") >= 4)
+            if caps.size:
+                end = int(caps[-1]) + 5
+                if (
+                    30 <= end < 80 and columns[10:end].mean() > .85
+                    and columns[end+6:100].mean() < .1
+                    and np.percentile(signal[:, 120:tip], 95) < .76
+                ):
+                    return end / 2
         if trim_changed and not dimmed and 55 <= tip < 90:
             # Under a panel even the weak fill can disappear behind the
-            # numbers. A short apparent bar then needs independent OCR.
+            # numbers. A short apparent bar then needs independent evidence.
             if np.percentile(crop[:, 86:106] @ strength, 80) > 0.025:
                 return None
         if not dimmed and 50 <= tip < 90 and self.hidden:
@@ -219,21 +226,6 @@ class Gauge:
                     return None
         return tip / 2
 
-    def supports_half(self, image):
-        """Weak colour between overlaid digits can corroborate a recent OCR."""
-        if abs(image.width / image.height / (self.size[0] / self.size[1]) - 1) > 0.03:
-            return False
-        crop, border = self.parts(image)
-        ref = np.array(self.color) - np.mean(self.color)
-        strength = ref / max(1, ref @ ref)
-        if (
-            self.columns(crop[:, 10:50]).mean() < 0.8
-            or np.median(border @ strength) > 0.3
-        ):
-            return False
-        # Between 45% and 52% on the normalized 200-column track.
-        return (crop[:, 90:104] @ strength > 0.10).mean() >= 0.4
-
     def columns(self, crop):
         # Compare the colour component separately from brightness for gradients.
         hue = crop - crop.mean(axis=2, keepdims=True)
@@ -247,183 +239,6 @@ class Gauge:
             np.ptp(crop, axis=2) >= 0.45 * np.ptp(self.color)
         )
         return (match & (alignment >= 0.92)).mean(axis=0) >= 0.30
-
-
-def _fraction(text):
-    match = re.fullmatch(r"(\d+)/(\d+)", re.sub(r"[,\s]", "", text))
-    if match and 0 <= int(match[1]) <= int(match[2]) and int(match[2]) > 0:
-        return int(match[1]), int(match[2])
-    return None
-
-
-def parse_fraction(text, maximum):
-    pair = _fraction(text)
-    if pair and pair[1] == maximum:
-        return round(100 * pair[0] / maximum, 2)
-    return None
-
-
-class MaximumCheck:
-    """Only rebase after three separately sampled readings agree with visible fill."""
-
-    def __init__(self):
-        self.observations = []
-
-    def verify(self, maximum, candidates, bar, now):
-        self.observations = [(t, m) for t, m in self.observations if 0 <= now - t <= 90]
-        if bar is None or bar < 60:
-            return None
-        matches = {m for n, m in candidates if m > 0 and abs(100 * n / m - bar) <= 6}
-        if maximum in matches or len(matches) > 1:
-            self.observations.clear()
-            return None
-        if not matches or (self.observations and now - self.observations[-1][0] < 1):
-            return None
-        candidate = matches.pop()
-        if self.observations and self.observations[-1][1] != candidate:
-            self.observations.clear()
-        self.observations.append((now, candidate))
-        if len(self.observations) >= 3:
-            self.observations.clear()
-            return candidate
-        return None
-
-
-def digit_box(image, region):
-    """Follow small HUD shifts only with two strong, aligned dark outlines."""
-    x, y, w, h, _ = region
-    pad = min(h // 2, 8, y, image.height - y - h)
-    if pad >= 2:
-        inset = w // 10
-        strip = image.crop((x + inset, y - pad, x + w - inset, y + h + pad)).convert(
-            "L"
-        )
-        profile = np.percentile(np.asarray(strip), 90, axis=1)
-        edges = (profile[:-2] + profile[2:]) / 2 - profile[1:-1]
-        top = edges[: 2 * pad - 1]
-        score = top[pad - 1] + edges[pad + h - 2] + 25
-        box = x, y, x + w, y + h
-        # Permit a little extra padding in a replacement calibration, while
-        # preserving the fraction's aspect ratio and horizontal center.
-        for height in range(h, h - h // 4 - 1, -1):
-            bottom = edges[height - 1 : height - 1 + len(top)]
-            scores = top + bottom
-            best = int(scores.argmax())
-            if min(top[best], bottom[best]) >= 12 and scores[best] > score:
-                score = scores[best]
-                margin = w * (h - height) // (2 * h)
-                start = y + best - pad + 1
-                box = x + margin, start, x + w - margin, start + height
-        return box
-    return x, y, x + w, y + h
-
-
-def vote_hp(bar, digits, model):
-    """One vote per modality. Never average across the retreat threshold."""
-    votes = [v for v in (bar, digits, model) if v is not None]
-    for v in (model, digits, bar):
-        if (
-            v is not None
-            and sum((u < 45) == (v < 45) and abs(u - v) <= 7 for u in votes) >= 2
-        ):
-            return v
-    return None
-
-
-def ocr_hp(image, region, *, candidates=None, bar=None):
-    """Optional independent check. Never accept a guessed denominator."""
-    if not region or not shutil.which("tesseract"):
-        return None
-    x, y, w, h, maximum = region
-    if (
-        not 0 < w <= 512
-        or not 0 < h <= 128
-        or min(x, y) < 0
-        or x + w > image.width
-        or y + h > image.height
-    ):
-        return None
-    # The least bright channel keeps white numbers while removing coloured fill
-    # and highlights. Preserve the full fraction when the edges clipped a glyph.
-    patch = image.crop((x, y, x + w, y + h)).convert("RGB")
-    white = Image.fromarray(np.asarray(patch).min(axis=2))
-    mono = ImageOps.autocontrast(white.resize((6 * w, 6 * h), Image.Resampling.LANCZOS))
-    high_contrast = ImageOps.expand(ImageOps.invert(mono), border=16, fill=255)
-    deadline = time.monotonic() + 1.5
-
-    def attempt(pixels, variant):
-        emit("ocr_input", variant=variant, region=region, bar=bar)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None
-        return _read_digits(pixels, maximum, candidates, timeout=min(remaining, 0.5))
-
-    value = attempt(high_contrast, "contrast")
-    if value is not None and (bar is None or vote_hp(bar, value, None) is not None):
-        return value
-    if bar is not None:
-        # Digits at the left edge can disappear under a highlight. Retry with
-        # extra outline context, then suppress the coloured background.
-        padded = image.crop(
-            (max(0, x - 2), max(0, y - 1), min(image.width, x + w + 2), y + h)
-        ).convert("RGB")
-        gray = Image.fromarray(np.asarray(padded).min(axis=2))
-        gray = ImageOps.autocontrast(
-            gray.resize((6 * gray.width, 6 * gray.height), Image.Resampling.LANCZOS)
-        )
-        for label, variant in zip(
-            ("padded", "white_threshold"),
-            (
-                ImageOps.invert(gray),
-                mono.point(lambda v: 255 if v < 115 else 0),
-            ),
-        ):
-            candidate = attempt(ImageOps.expand(variant, border=16, fill=255), label)
-            if vote_hp(bar, candidate, None) is not None:
-                return candidate
-            if value is None:
-                value = candidate
-        # Keep disagreement visible to read_hp instead of silently accepting the bar.
-        if value is not None:
-            return value
-    crop = image.crop(digit_box(image, region)).convert("L")
-    enlarged = ImageOps.autocontrast(crop.resize((4 * crop.width, 4 * crop.height)))
-    raw = attempt(enlarged, "gray")
-    if raw is not None:
-        return raw
-    clean = ImageOps.expand(
-        enlarged.point(lambda v: 255 if v < 117 else 0), border=8, fill=255
-    )
-    return attempt(clean, "binary")
-
-
-def _read_digits(image, maximum, candidates, *, timeout=0.5):
-    stream = io.BytesIO()
-    image.save(stream, format="PNG")
-    try:
-        result = subprocess.run(
-            [
-                "tesseract",
-                "stdin",
-                "stdout",
-                "--psm",
-                "7",
-                "-c",
-                "tessedit_char_whitelist=0123456789,/",
-            ],
-            input=stream.getvalue(),
-            env={**os.environ, "OMP_THREAD_LIMIT": "1"},
-            capture_output=True,
-            timeout=timeout,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        emit("ocr", error=type(exc).__name__, maximum=maximum)
-        return None
-    text = result.stdout.decode("ascii", "ignore")
-    emit("ocr", raw=text[:80], maximum=maximum, pct=parse_fraction(text, maximum))
-    if candidates is not None and (pair := _fraction(text)):
-        candidates.append(pair)
-    return parse_fraction(text, maximum)
 
 
 def close_icon(image, x, y):
@@ -458,38 +273,36 @@ def close_icon(image, x, y):
     return True
 
 
-def decision_hp(image, gauges, region, recent=None):
+def decision_hp(image, gauges):
     """Secondary evidence for a disputed action, never for automated input."""
     bars = tuple(p for g in gauges if (p := g.measure(image, dimmed=True)) is not None)
     if bars and max(bars) - min(bars) <= 9:
         return Reading(min(bars), "visible_fill", bars)
-    digits = ocr_hp(image, region)
-    if (digits is None or digits < 25) and any(g.supports_half(image) for g in gauges):
-        if recent is not None and recent >= 50:
-            return Reading(recent, "recent_ocr_and_fill")
-        return Reading()
-    return read_hp(image, (), digits)
+    return Reading()
 
 
-def read_hp(image, gauges, digits=None, reported=None, *, bars=None):
-    if bars is None:
-        raw = tuple(g.measure(image) for g in gauges)
-        emit("tracks", values=raw)
-        bars = tuple(pct for pct in raw if pct is not None)
-    estimates = [pct for pct in (*bars, digits, reported) if pct is not None]
-    if not estimates:
+def read_hp(image, gauges):
+    raw = tuple(g.measure(image) for g in gauges)
+    emit("tracks", values=raw)
+    bars = tuple(pct for pct in raw if pct is not None)
+    if not bars:
         return Reading()
-    if max(estimates) - min(estimates) > 9 or (
-        not bars
-        and digits is not None
-        and digits < 25
-        and any(g.supports_half(image) for g in gauges)
+    if max(bars) - min(bars) > 9:
+        return Reading(None, "conflict", bars)
+    return Reading(statistics.median(bars), "gauge", bars)
+
+
+HP_CONFIDENCE_MIN = 96
+
+
+def select_hp(reported, confidence, local):
+    """Model confidence concerns the current fraction, never previous frames."""
+    if (
+        reported is not None
+        and type(confidence) is int
+        and HP_CONFIDENCE_MIN <= confidence <= 100
     ):
-        return Reading(None, "conflict", bars, digits, reported)
-    return Reading(
-        digits if digits is not None else statistics.median(bars) if bars else reported,
-        "digits" if digits is not None else "gauge" if bars else "screen",
-        bars,
-        digits,
-        reported,
-    )
+        return reported, "llm"
+    if local.pct is not None:
+        return local.pct, local.source
+    return None, "unknown"

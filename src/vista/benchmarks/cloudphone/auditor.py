@@ -517,7 +517,7 @@ request a read-only panel check. Opening a panel does not prove action eligibili
    surrounding frames for actual loops. Distinguish productive timed combat
    from idle waits. Track game-agnostic visual scalars via record_fact/record_asset/record_vitals
    (level, stage, power/rating, HP %, supply count, zone safety, idle bound
-   containers) even when automatic HUD OCR is empty, and compare progress per minute.
+   containers) even when automatic HUD measurement is empty, and compare progress per minute.
    - Non-custom HP anchor, emergency retreat & safe waits: if `recent_behavior.hp_bar_anchored`
      is false and a clear main-screen HP bar is visible, ask System-1 to call
      `register_hud_anchor(kind="hp_bar", ...)` once (supports up to 3 positions
@@ -561,7 +561,7 @@ request a read-only panel check. Opening a panel does not prove action eligibili
    positive before/after delta. Separate successful checks from actual gains.
    Keep spending and upgrades separate from earning. Never count a one-off
    reward as a farming rate. Verify reported measurements against HUD samples.
-   hud_estimates are noisy OCR hints. First/last are [event,value,time].
+   hud_estimates are noisy visual hints. First/last are [event,value,time].
    Confirm large jumps [from_event,to_event,delta] in screenshots. Outside
    jumps is the residual net, not necessarily recurring income. Bar widths
    are pixels, not XP. Check exact values on screen. Resolve low HP before AFK.

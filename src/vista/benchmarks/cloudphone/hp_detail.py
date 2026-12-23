@@ -10,8 +10,11 @@ PROMPT = (
     "screen for coordinates. Identify the PLAYER health row by its position, "
     "icon and fill, excluding mana, target and companion rows. Read the current "
     "and maximum digits independently, keeping leading digits and removing "
-    "thousands separators. Cross-check the ratio against the fill. If obscured, "
-    "inconsistent or ambiguous return hp=null. Never infer digits from fill."
+    "thousands separators. The fill may lag damage. Never infer digits from fill. "
+    "Always give hp_confidence as an integer 0-100 for the exact digit pair. "
+    "95-100 only when every digit is clear and verified on both views, "
+    "80-94 for one clear view, below 80 for uncertain digits. If the HUD is "
+    "absent, obscured or unreadable use hp=null and hp_confidence=0. Never reuse prior HP."
 )
 
 

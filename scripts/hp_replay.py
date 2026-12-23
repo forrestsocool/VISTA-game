@@ -42,6 +42,9 @@ def replay(root, config):
                     item["action"],
                     item["rescue"] or None,
                     buf.getvalue(),
+                    confidence=int(item["hp_confidence"])
+                    if item.get("hp_confidence")
+                    else None,
                 )
                 decision = json.loads(guard.trace.read_text().splitlines()[-1])
             results.append(dict(id=item["id"], label=item["label"], replay=decision))

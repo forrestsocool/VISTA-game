@@ -17,8 +17,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     iproute2 \
     procps \
-    tesseract-ocr \
-    tesseract-ocr-eng \
     xz-utils \
     python3.12 \
     python3.12-venv \

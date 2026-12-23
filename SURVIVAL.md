@@ -18,12 +18,11 @@ python -m vista.benchmarks.cloudphone.survival_replay full.png frame*.png \
 The output file is created exclusively. Without --output the command writes
 only JSON lines to stdout. For vertical or reversed bars set --direction to up,
 down or left. For evenly spaced frames only, --interval sets the spacing in
-seconds and enables trend estimation. For legible numeric HP, optional --digits
-takes x, y, width, height and the verified denominator. OCR uses a local Tesseract
-executable. Treat unknown, conflicting, or occluded images as unverified.
-Recalibrate after layout or character changes. The live monitor can also
-update maximum HP in memory after three separate OCR samples within 90 s
-agree with visible fill of at least 60%. Validate low, full,
+seconds and enables trend estimation. Optional --digits keeps the HUD crop
+geometry and legacy maximum for compatibility. It does not recognize digits.
+Player actions provide hp_confidence (0–100) for the same-frame fraction.
+Accept a valid pair at 96 or higher. Otherwise use the local gauge, or unknown
+if neither reading is usable. Video monitoring remains local. Validate low, full,
 overlay, death and revival frames independently.
 
 ## Observation and enforcement
@@ -74,9 +73,8 @@ current/max text for `digits`. When the numbers sit on a horizontal track,
 the monitor excludes nearby stacked resources on other rows. It combines
 agreeing endpoints by median. On semi-transparent panels, the fill and the
 empty tail must both remain visible. Missing or conflicting observations
-interrupt long waits. If the model reports low HP against a high bar, a
-same-frame OCR fraction with a matching maximum can corroborate the report
-before the host vetoes a rescue.
+interrupt long waits. Decision logs include hp_confidence, threshold, selected,
+disagreement, raw model HP, individual bar readings in the probe, and effective HP.
 
 When no gauge or fraction is configured, `register_hud_anchor` provides a
 fallback for guard waits. An anchor alone cannot authorize a host tap.
