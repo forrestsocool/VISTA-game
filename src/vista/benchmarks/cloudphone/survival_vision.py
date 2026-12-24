@@ -8,7 +8,6 @@ from dataclasses import dataclass
 import numpy as np
 from PIL import Image
 
-from .survival_probe import emit
 
 
 @dataclass(frozen=True)
@@ -288,7 +287,6 @@ def decision_hp(image, gauges):
 
 def read_hp(image, gauges):
     raw = tuple(g.measure(image) for g in gauges)
-    emit("tracks", values=raw)
     bars = tuple(pct for pct in raw if pct is not None)
     if not bars:
         return Reading()

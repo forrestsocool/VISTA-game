@@ -1842,6 +1842,8 @@ INDEX_HTML = r'''<!doctype html>
   <div class="between"><h2 id="versionTitle">系统版本与更新日志</h2><form method="dialog"><button class="ghost">关闭</button></form></div>
   <small>按代码更新时间排列 · 北京时间</small>
   <!-- Newest version first. Keep the time and a short user-facing summary together. -->
+  <article><b>v26.12.24.1</b><time>2026-12-24 09:44</time>
+    <p>结束血量、撤离和死亡专项日志采集。保留血量识别、低血量保护和常规运行记录。</p></article>
   <article><b>v26.12.23.1</b><time>2026-12-23 17:27</time>
     <p>顶部新增启动和暂停按钮。人工暂停后只有点击启动才能解除。人工和自动暂停都解除后，AI 才能操作。</p></article>
   <article><b>v26.12.20.10</b><time>2026-12-20 22:15</time>

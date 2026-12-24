@@ -13,8 +13,6 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from .survival_probe import emit
-
 
 @dataclass(frozen=True)
 class Target:
@@ -65,9 +63,8 @@ class Escape:
         return cls([target(s) for s in data["steps"]], target(data["safe"]))
 
     def execute(self, session, step, valid):
-        for index, target in enumerate(self.steps):
+        for target in self.steps:
             png = step.frames[-1].png
-            emit("escape_target", index=index, box=target.box, frame=png)
             image = Image.open(io.BytesIO(png))
             if not target.matches(image) or self.safe.matches(image):
                 return "escape target absent"

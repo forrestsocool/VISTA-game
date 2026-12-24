@@ -290,46 +290,6 @@ class SessionTests(unittest.TestCase):
         )
         self.assertTrue(m.danger)
 
-    def test_temporary_probe_links_actions_and_death_without_text(self):
-        import json
-        import os
-        from unittest.mock import patch
-
-        from vista.benchmarks.cloudphone.survival_probe import Probe
-
-        self.create("guard")
-        run = self.root / "cloudphone-m3-test"
-        run.mkdir()
-        with patch.dict(os.environ, VISTA_REDFINGER_PAD_NAME="m3"):
-            self.assertFalse(Probe(run).enabled)
-            (self.root / ".hp-trace-m3").touch()
-            self.monitor.probe = Probe(run)
-        self.monitor.gauges = [Gauge.learn(frame(100), (20, 10, 200, 12), 100)]
-        tap = next(t.handler for t in self.session.tools if t.spec.name == "tap")
-        tap(
-            dict(
-                x=33,
-                y=42,
-                hp=[80, 100],
-                hp_confidence=95,
-                rescue="escape",
-                text="private",
-            )
-        )
-        self.session.update_vitals_state(dict(status="died", zone="woods"))
-        self.monitor.probe.close()
-        raw = (run / "hp-trace.jsonl").read_text()
-        self.assertNotIn("private", raw)
-        rows = {r["kind"]: r for r in map(json.loads, raw.splitlines())}
-        self.assertEqual(rows["request"]["args"]["x"], 33)
-        self.assertEqual(rows["request"]["sha256"], rows["evidence"]["sha256"])
-        self.assertEqual(rows["request"]["args"]["hp_confidence"], 95)
-        self.assertEqual(rows["evidence"]["selected"], "llm")
-        self.assertEqual(rows["evidence"]["effective"], 80)
-        self.assertEqual(rows["evidence"]["threshold"], 90)
-        self.assertTrue(rows["evidence"]["hud_visible"])
-        self.assertEqual(rows["vitals"]["status"], "died")
-        self.assertIn("result", rows)
 
     def test_detail_only_for_latest_frame_and_optional(self):
         import os

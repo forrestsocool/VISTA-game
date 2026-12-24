@@ -38,7 +38,6 @@ from .liveness import handoff, publication_lock
 from .profiles import action_specs
 from .progress import ProgressMonitor, TapHistory
 from .survival_monitor import REPORT, Monitor
-from .survival_probe import emit, fields, traced
 
 VIEW = "screen"
 SCREEN_PROMPT = "Cloud-phone screen: use this image's exact pixel dimensions for coordinates.\n"
@@ -362,8 +361,6 @@ class CloudPhoneSession:
             self._last_anchor_hp = monitor.measure(self._last_frame_png, kind="hp_bar")
 
     def update_vitals_state(self, state: dict[str, Any]) -> None:
-        if self.survival and self.survival.probe.enabled:
-            self.survival.probe.record("vitals", decision=self.decisions, frame=self._last_frame_png, **fields(state))
         self._vitals_state = dict(state)
         age = max(0, time.time() - state.get("saved", time.time()))
         self._safe_until = time.monotonic() + max(0, 30 - age) if state.get("in_safe_zone") else -1
@@ -450,7 +447,6 @@ class CloudPhoneSession:
         actual = {**arguments, "ms": elapsed}
         return step, actual, interrupt_alert
 
-    @traced
     def _execute(self, name: str, arguments: Any, token: str = "") -> ToolReply:
         self.action_warning = ""
         if self.finished:
@@ -458,8 +454,6 @@ class CloudPhoneSession:
         if not isinstance(arguments, dict):
             return ToolReply("Invalid action arguments.", success=False)
         interrupt_alert = ""
-        if self.survival and self.survival.probe.enabled:
-            emit("request",event=self.decisions, action=name, args=fields(arguments),frame=self._last_frame_png)
         try:
             resumed = token != self._handoff_token
             pending = self.survival.pending if self.survival else ""
@@ -514,15 +508,12 @@ class CloudPhoneSession:
                 else:
                     step = self.runtime.act(name, actual)
         except Exception as exc:
-            emit("failed",event=self.decisions, error=type(exc).__name__)
             self._taps.reset()
             self._reset_no_change_taps()
             return ToolReply(
                 f"The browser action failed: {type(exc).__name__}: {exc}",
                 success=False,
             )
-        emit("result",event=self.decisions,frame=step.frames[-1].png if step.frames else None,
-             guard=reason, skipped=step.state.get("skipped"), ended=step.ended)
         bundle = self._advance({"name": name, "arguments": arguments}, step)
         self.hud = self.layout.read(step.frames[-1].png)
         alert = self.progress.observe(self.decisions, time.monotonic(), self.hud)
